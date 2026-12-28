@@ -24,6 +24,10 @@ class PilotError(ValueError):
     """A diagnostic that may be printed without showing response bodies or secrets."""
 
 
+class Unpassed(PilotError):
+    """A correctly authenticated receipt that cannot unlock a descendant."""
+
+
 def require(condition, reason):
     if not condition:
         raise PilotError(reason)
@@ -97,8 +101,9 @@ def verify(view, request, key, kid):
             and re.fullmatch(r"[a-zA-Z0-9_:.\-]{1,128}", receipt["worker_id"]), "invalid worker")
     detail = receipt["detail"]
     require(detail is None or (isinstance(detail, str) and len(detail.encode()) <= 4096), "invalid detail")
-    require(receipt["trusted"] is True and receipt["outcome"] == "passed"
-            and receipt["failure_class"] is None, "goal did not pass")
+    if not (receipt["trusted"] is True and receipt["outcome"] == "passed"
+            and receipt["failure_class"] is None):
+        raise Unpassed("goal did not pass")
     return {"attempts": view["attempts"], "receipt_sha256": hashlib.sha256(payload).hexdigest()}
 
 
