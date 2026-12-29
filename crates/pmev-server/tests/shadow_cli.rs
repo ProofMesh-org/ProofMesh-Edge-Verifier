@@ -214,6 +214,60 @@ fn strict_cli_defaults_effective_floor_to_compared_and_coverage_counts_only_agre
 }
 
 #[test]
+fn strict_cli_never_counts_a_thousand_non_verdicts_as_agreements() {
+    for (primary, candidate, class, kind, category, counter) in [
+        (
+            "fault:timeout",
+            "fault:timeout",
+            "match",
+            "verdict",
+            "common_fault",
+            "common_faults",
+        ),
+        (
+            "not_run",
+            "not_run",
+            "match",
+            "verdict",
+            "common_fault",
+            "common_faults",
+        ),
+        (
+            "not_run",
+            "passed",
+            "expected",
+            "primary_undecided",
+            "single_sided_no_verdict",
+            "single_sided_no_verdict",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = create_journal(dir.path());
+        connection
+            .execute(
+                "WITH RECURSIVE ids(n) AS (
+                     VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1000
+                 )
+                 INSERT INTO jobs (lane, request_id, primary_verdict, candidate_verdict,
+                                   class, kind, effective_category, at_ms)
+                 SELECT 'L1', 'test-' || n, ?1, ?2, ?3, ?4, ?5, 0 FROM ids",
+                params![primary, candidate, class, kind, category],
+            )
+            .unwrap();
+        drop(connection);
+
+        let (code, report) = run_json(dir.path(), &["--strict", "--json"]);
+        assert_eq!(code, 4, "{primary} / {candidate}");
+        assert_eq!(report[counter], 1_000);
+        assert_eq!(report["effective_same_verdicts"], 0);
+        assert_eq!(report["coverage"]["numerator"], 0);
+        assert_eq!(report["coverage"]["denominator"], 1_000);
+        assert_eq!(report["gate"]["passed"], false);
+        assert_eq!(report["gate"]["reason"], "insufficient_effective");
+    }
+}
+
+#[test]
 fn strict_cli_keeps_a_nonzero_effective_floor_when_compared_is_zero() {
     let dir = tempfile::tempdir().unwrap();
     let connection = create_journal(dir.path());
