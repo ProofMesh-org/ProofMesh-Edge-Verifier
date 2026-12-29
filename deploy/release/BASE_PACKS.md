@@ -7,14 +7,12 @@ worker 只使用由足够多的密钥签名、且与信任根相符的 `.ltoc` �
 cargo build --release --locked -p pmev-cas --features publisher --bin pmev-pack --bin pmev-relocate
 ```
 
-这里的密钥和信任根与 [worker 自动升级](README.md)用的是两套，不要共用同一把私钥。两者的私钥文件格式相同，
-可以用同一个命令生成：`cargo run -q -p xtask -- release keygen --out 私钥文件`，再用 `pmev-pack public 私钥文件` 查看公钥。
-密钥的保管要求见该文档的“密钥”一节。
+基座包与 [worker 自动升级](README.md#密钥) 使用独立的密钥和信任根。请按下节生成基座密钥，勿跨用途复用。已有私钥可用 `pmev-pack public 私钥文件` 查看公钥。
 
 所有输出文件必须事先不存在。同一份文档有三个阶段：`NAME.draft`（未签名）、`NAME.part`（含一把密钥的签名）、`NAME`（成品）。
 前两种都通不过 worker 的验签，不能发布。
 
-### 不编译 Rust，用 OpenSSL 离线生成基座密钥
+## 用 OpenSSL 离线生成基座密钥
 
 在仓库根目录执行，输出目录须位于 Git 工作区外且仅自己可写。使用支持 Ed25519 的 OpenSSL 3。成功时标准输出只有 64 位十六进制公钥。私钥是明文，勿上传或开启调试跟踪。每位持钥人独立生成并保管，脚本不修改信任根。
 
