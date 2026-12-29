@@ -14,6 +14,27 @@ cargo build --release --locked -p pmev-cas --features publisher --bin pmev-pack 
 所有输出文件必须事先不存在。同一份文档有三个阶段：`NAME.draft`（未签名）、`NAME.part`（含一把密钥的签名）、`NAME`（成品）。
 前两种都通不过 worker 的验签，不能发布。
 
+### 不编译 Rust，用 OpenSSL 离线生成基座密钥
+
+在仓库根目录执行，输出目录须位于 Git 工作区外且仅自己可写。使用支持 Ed25519 的 OpenSSL 3。成功时标准输出只有 64 位十六进制公钥。私钥是明文，勿上传或开启调试跟踪。每位持钥人独立生成并保管，脚本不修改信任根。
+
+Linux / WSL（Bash、GNU coreutils，建议使用 Linux 家目录）：
+
+```bash
+mkdir -p ~/.pmev/keys
+chmod 700 ~/.pmev/keys
+bash deploy/scripts/pmev-keygen.sh ~/.pmev/keys/base.key
+```
+
+Windows（PowerShell 7.4+、NTFS，openssl.exe 在 PATH 中）：
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME/.pmev/keys" | Out-Null
+./deploy/scripts/pmev-keygen.ps1 "$HOME/.pmev/keys/base.key"
+```
+
+脚本拒绝覆盖。Windows 版为新文件设置仅当前用户的 ACL，非 Windows 的 pwsh 调用 Bash 版。签包仍使用上面的 pmev-pack。可运行 `bash deploy/scripts/test-keygen.sh`（另需 Python 3）或 `pwsh -File deploy/scripts/test-keygen.ps1`，PATH 中有 pmev-pack 时还会交叉检查公钥。
+
 ## 信任根
 
 建议用 3 把基座密钥，门限 2。
