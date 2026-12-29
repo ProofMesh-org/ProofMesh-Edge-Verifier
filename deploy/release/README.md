@@ -18,9 +18,23 @@ worker 只安装满足以下条件的新版本：清单由足够多的发布密�
 - 私钥文件没有口令保护，请放在加密的介质上，并各留一份离线备份。
 - 丢失的根密钥多于 1 把就无法再轮换，已安装的 worker 只能重装。
 
-```sh
-rel keygen --out /media/key/root-a.key     # 标准输出是公钥，交给负责人
+### 用 OpenSSL 离线生成密钥
+
+从仓库根目录执行，使用支持 Ed25519 的 OpenSSL 3。以下以根密钥 A 为例，请将输出路径换成自己独占的加密目录（须已存在且位于 Git 工作区外）。发布密钥持有人另选文件名，例如 `release-p.key`。根密钥、发布密钥和基座包密钥须分别生成。
+
+Linux / WSL（Bash、GNU coreutils）：
+
+```bash
+bash deploy/scripts/pmev-keygen.sh /media/key/root-a.key
 ```
+
+Windows（PowerShell 7.4+、NTFS，openssl.exe 在 PATH 中）：
+
+```powershell
+./deploy/scripts/pmev-keygen.ps1 'E:\keys\root-a.key'
+```
+
+只把标准输出的 64 位十六进制公钥交给负责人。后续 `rel sign --key` 使用本机实际私钥路径。
 
 ## 首版信任根（只做一次）
 
