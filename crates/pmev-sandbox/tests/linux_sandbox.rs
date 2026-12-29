@@ -101,9 +101,13 @@ struct Job {
 
 impl Job {
     fn new(probe: &str) -> Self {
+        Self::new_in(probe, &std::env::temp_dir())
+    }
+
+    fn new_in(probe: &str, base: &Path) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pmev-test-{}-{id}", std::process::id()));
+        let dir = base.join(format!("pmev-test-{}-{id}", std::process::id()));
         fs::create_dir_all(dir.join("scratch")).unwrap();
         let program = std::env::current_exe().unwrap();
         let mut limits = Limits::new(256 * MIB, Duration::from_secs(20));
@@ -329,16 +333,15 @@ fn growth_watchdog_fires_below_the_hard_limit() {
 #[test]
 #[ignore = "run by delegated_suite"]
 fn sustained_pressure_is_reported_as_such() {
-    let mut job = Job::new("thrash");
-    // Page cache is charged to whoever reads it first, so drop our own copy.
+    // /tmp can be tmpfs: its pages cannot be reclaimed without swap. Use the
+    // build filesystem and let the sandbox make the first page-cache charges.
+    let exe = std::env::current_exe().unwrap();
+    let mut job = Job::new_in("thrash", exe.parent().unwrap());
     let big = job.dir.join("big");
-    let mut file = fs::File::create(&big).unwrap();
-    for _ in 0..200 {
-        file.write_all(&vec![3u8; MIB as usize]).unwrap();
-    }
-    file.sync_all().unwrap();
-    // SAFETY: valid descriptor; the call is advisory.
-    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    fs::File::create_new(&big)
+        .unwrap()
+        .set_len(200 * MIB)
+        .unwrap();
     job.spec.read_only.push(big.clone());
     job.limits.memory_bytes = 64 * MIB;
     job.limits.scratch_bytes = 8 * MIB;
