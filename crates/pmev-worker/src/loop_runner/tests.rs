@@ -10,6 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
+mod claim_gate;
 mod r2;
 
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
@@ -33,8 +34,12 @@ pub(crate) struct Inner {
     pub starts: Vec<LeaseRef>,
     /// 记下开工之后、答复之前等待的时间。
     pub start_delay: Duration,
+    /// 模拟中心分配后、成功响应到达前的网络延迟。
+    pub claim_response_delay: Duration,
+    pub claim_responses_pending: usize,
     pub renews: Vec<ExecutionPhase>,
     pub declines: Vec<DeclineReason>,
+    pub decline_response_delay: Duration,
     /// 原始请求体与解出的元数据。
     pub submissions: Vec<(Vec<u8>, SubmitResultRequest)>,
     /// 断网：不答复就关闭连接，也不处理请求。
@@ -290,7 +295,7 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
             state.pending_claims += 1;
             state.peak_claims = state.peak_claims.max(state.pending_claims);
             let until = Instant::now() + Duration::from_millis(state.poll_ms);
-            loop {
+            let encoded = loop {
                 let next = state.jobs.iter().position(|job| {
                     offer.is_none_or(|cap| job.execution_spec.memory_cap_mb <= cap)
                 });
@@ -300,7 +305,17 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                     if let Some(cap) = offer {
                         job.execution_spec.memory_cap_mb = cap;
                     }
-                    break job.encode();
+                    let delay = state.claim_response_delay;
+                    if !delay.is_zero() {
+                        state.claim_responses_pending += 1;
+                    }
+                    let encoded = job.encode();
+                    drop(state);
+                    thread::sleep(delay);
+                    if !delay.is_zero() {
+                        lock(inner).claim_responses_pending -= 1;
+                    }
+                    break encoded;
                 }
                 if Instant::now() >= until {
                     state.pending_claims -= 1;
@@ -309,7 +324,8 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 drop(state);
                 thread::sleep(Duration::from_millis(5));
                 state = lock(inner);
-            }
+            };
+            encoded
         }
         PATH_START => {
             let lease = StartRequest::decode(body).unwrap().lease;
@@ -344,6 +360,9 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 return Err(EdgeErrorCode::AlreadyStarted);
             }
             state.declines.push(request.reason);
+            let delay = state.decline_response_delay;
+            drop(state);
+            thread::sleep(delay);
             return Ok(None);
         }
         PATH_KPROOF_UPLOAD_TICKET => {
