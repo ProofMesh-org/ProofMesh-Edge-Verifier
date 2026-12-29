@@ -8,6 +8,7 @@
 use super::p2p_directory::P2pDirectory;
 use super::EdgeLane;
 use crate::http_util::{stopped, ApiError, BlockingGate};
+use crate::internal_api::CapacityReports;
 use crate::metrics::{CanaryStock, Metrics};
 use crate::now_ms;
 use pmev_arbiter::guard_v2::{guard, GuardInput};
@@ -235,6 +236,7 @@ pub struct CanaryDesk {
     entries: Mutex<BTreeMap<String, CheckerEntry>>,
     p2p: Option<Arc<P2pDirectory>>,
     metrics: Arc<Metrics>,
+    capacity_reports: CapacityReports,
     stock_poke: Arc<Notify>,
     judge_poke: Arc<Notify>,
 }
@@ -249,6 +251,7 @@ impl CanaryDesk {
         lanes: &[EdgeLane],
         checkers: Checkers,
         metrics: Arc<Metrics>,
+        capacity_reports: CapacityReports,
         judge_poke: Arc<Notify>,
     ) -> Self {
         let mut entries = BTreeMap::new();
@@ -290,6 +293,7 @@ impl CanaryDesk {
             entries: Mutex::new(entries),
             p2p: None,
             metrics,
+            capacity_reports,
             stock_poke: Arc::new(Notify::new()),
             judge_poke,
         }
@@ -473,6 +477,7 @@ impl CanaryDesk {
             counter.add(1);
         }
         if is_false_pass {
+            self.capacity_reports.set_center_draining(&worker_id, true);
             // Immediately remove quarantined worker from P2P seeder pool (D37 / Audit MEDIUM #7).
             if let Some(p2p) = &self.p2p {
                 p2p.remove(&worker_id);

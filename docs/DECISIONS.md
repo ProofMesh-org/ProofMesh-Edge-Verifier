@@ -570,3 +570,9 @@ Issue #30 的容量字段继续通过可选的心跳头协商，避免向 `deny_
 中心根据 Worker 报告的 `effective_slots`、`available_slots`、活动租约和本地安全上限计算可接槽位。Worker 详情按 `worker_id` 去重，`effective_kinds` 是能力集合，当前 `capability` 和 `environment_id` 仍表示所属 lane。存储层的 `total_slots` 只表示已经被真实租约占用的槽位，空闲容量由协商报告补足。这样同一节点跨 lane 切换时不会因为两个 lane 各自添加一个空闲槽而放大池容量。
 
 `/v1/stats` 增加完整 lane 队列摘要、行数与字节裁剪的返回数量和原因，以及 `historical_counters: "uncollected"`。这些字段是向后兼容的附加字段，既有 Host 字段和 `jobs_reported` 保留。
+
+## D63　中心 drain 门禁、全 lane 队列和跨 lane 槽位快照
+
+容量报告保留中心发出的 drain/quarantine 门禁。heartbeat 只能更新 worker 自报的容量，不能清除中心门禁。quarantine heartbeat 和 canary false-pass 会设置门禁，只有明确的 `lift_center_draining` 转换才解除，因此旧的 `capacity_reason: "ok"` 心跳不会重新开放领单。
+
+`/v1/stats` 的顶层队列字段与同一份全 lane `lanes[]` 快照求和。Worker 统计仍保留 lane 归属，pool-wide `busy_slots` 使用每个 worker 跨所有 lane 的活动租约去重汇总。空闲槽位由同一 worker 容量报告扣除全量活动租约后计算，避免跨 lane 运行时低估或重复计算槽位。

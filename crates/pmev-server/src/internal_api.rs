@@ -162,6 +162,7 @@ pub struct ReportedCapacity {
 pub struct CapacityReports {
     entries: Arc<Mutex<HashMap<String, ReportedCapacity>>>,
     expired_workers: Arc<Mutex<HashSet<String>>>,
+    center_draining_workers: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CapacityReports {
@@ -177,6 +178,11 @@ impl CapacityReports {
         now_ms: u64,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let center_draining = self
+            .center_draining_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(worker_id);
         entries.insert(
             worker_id.to_owned(),
             ReportedCapacity {
@@ -184,7 +190,7 @@ impl CapacityReports {
                 effective_kinds,
                 trusted,
                 expires_at_ms: now_ms.saturating_add(Self::LEASE_MS),
-                center_draining: false,
+                center_draining,
                 expired: false,
             },
         );
@@ -195,6 +201,16 @@ impl CapacityReports {
     }
 
     pub fn set_center_draining(&self, worker_id: &str, draining: bool) {
+        let mut workers = self
+            .center_draining_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if draining {
+            workers.insert(worker_id.to_owned());
+        } else {
+            workers.remove(worker_id);
+        }
+        drop(workers);
         if let Some(entry) = self
             .entries
             .lock()
@@ -206,6 +222,18 @@ impl CapacityReports {
     }
 
     pub fn clear(&self, worker_id: &str) {
+        if self
+            .center_draining_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(worker_id)
+        {
+            self.expired_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(worker_id);
+            return;
+        }
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -221,6 +249,13 @@ impl CapacityReports {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(worker_id)
+    }
+
+    /// Explicit operator or quarantine-release transition. Heartbeats never
+    /// clear a center-issued drain because an older in-flight heartbeat could
+    /// otherwise reopen admission after the transition.
+    pub fn lift_center_draining(&self, worker_id: &str) {
+        self.set_center_draining(worker_id, false);
     }
 
     pub fn get(&self, worker_id: &str, now_ms: u64) -> Option<ReportedCapacity> {
@@ -327,7 +362,7 @@ impl LaneState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_pool(
+    pub fn for_pool(
         config: &LaneConfig,
         lanes: &[LaneConfig],
         store: Store,
@@ -939,11 +974,7 @@ fn stats_answer(
     let mut headroom = 0u64;
     let mut trusted_workers = 0u64;
     let mut draft_workers = 0u64;
-    for worker in stats
-        .capacity_workers
-        .iter()
-        .filter(|worker| worker.owned && worker.ready)
-    {
+    for worker in stats.capacity_workers.iter().filter(|worker| worker.ready) {
         let Some(capacity) = capacities.get(&worker.worker_id) else {
             continue;
         };
@@ -982,6 +1013,12 @@ fn stats_answer(
     }
     let total_slots = stats.busy_slots.saturating_add(headroom);
     let workers_truncated = stats.total_workers > stats.workers.len() as u64;
+    let queued_trusted_jobs = lanes.iter().map(|lane| lane.formal_queued).sum();
+    let queued_draft_jobs = lanes.iter().map(|lane| lane.draft_queued).sum();
+    let leased_jobs = lanes
+        .iter()
+        .map(|lane| lane.formal_leased + lane.draft_leased)
+        .sum();
     let mut rows = Vec::with_capacity(stats.workers.len());
     for worker in stats.workers {
         let capacity = capacities
@@ -1018,10 +1055,10 @@ fn stats_answer(
         available_trusted_slots: capacity_known.then_some(trusted_free),
         available_draft_slots: capacity_known.then_some(draft_free),
         capacity_partial,
-        queued_jobs: stats.formal.queued + stats.draft.queued,
-        queued_trusted_jobs: stats.formal.queued,
-        queued_draft_jobs: stats.draft.queued,
-        leased_jobs: stats.formal.leased + stats.draft.leased,
+        queued_jobs: queued_trusted_jobs + queued_draft_jobs,
+        queued_trusted_jobs,
+        queued_draft_jobs,
+        leased_jobs,
         jobs_reported: false,
         historical_counters: "uncollected",
         workers_truncated,

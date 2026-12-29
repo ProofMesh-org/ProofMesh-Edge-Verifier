@@ -11,8 +11,8 @@
   "available_trusted_slots": 3,
   "available_draft_slots": 3,
   "capacity_partial": false,
-  "queued_jobs": 2,
-  "queued_trusted_jobs": 1,
+  "queued_jobs": 3,
+  "queued_trusted_jobs": 2,
   "queued_draft_jobs": 1,
   "leased_jobs": 1,
   "jobs_reported": false,
@@ -60,7 +60,11 @@
       "available_slots": 3,
       "available_trusted_slots": 3,
       "available_draft_slots": 3,
-      "effective_kinds": ["L1", "L1_MATHLIB", "L1_DRAFT"],
+      "effective_kinds": [
+        "L1",
+        "L1_MATHLIB",
+        "L1_DRAFT"
+      ],
       "capacity_reason": "ok",
       "capacity_expires_at": 1767000030,
       "jobs_reported": false,

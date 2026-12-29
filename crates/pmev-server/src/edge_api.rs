@@ -901,6 +901,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             &served,
             hooks.checkers,
             metrics.clone(),
+            metrics.capacity_reports(),
             judge.clone(),
         )
         .with_p2p(p2p.clone()),
@@ -1772,6 +1773,11 @@ async fn heartbeat(
     })
     .await?;
     let now = now_ms();
+    if state == Some(TrustState::Quarantined) {
+        // This transition is center-owned. A later report from an older
+        // in-flight heartbeat must retain the drain until an explicit release.
+        capacity_reports.set_center_draining(&capacity_worker_id, true);
+    }
     if state.is_some() && state != Some(TrustState::Quarantined) {
         if let Some(report) = capacity_report {
             capacity_reports.report(

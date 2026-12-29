@@ -640,6 +640,51 @@ async fn negotiated_capacity_limits_claims_and_legacy_heartbeat_clears_it() {
 }
 
 #[tokio::test]
+async fn quarantined_worker_keeps_center_drain_through_a_stale_ok_heartbeat() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let report = CapacityReport {
+        configured_slots: 2,
+        effective_slots: 2,
+        active_slots: 0,
+        available_slots: 2,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    assert_eq!(node.heartbeat_report(false, Some(&report)).await.0 .0, 200);
+    rig.store
+        .quarantine_worker(
+            pmev_store::QuarantineOrder {
+                worker_id: node.worker_id.clone(),
+                reason: "adversarial test".into(),
+                canary_kind: None,
+                sample_request_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+
+    // This is an old worker heartbeat carrying an apparently healthy report.
+    // The center's quarantine transition must win over it.
+    let (answer, _) = node.heartbeat_report(false, Some(&report)).await;
+    assert_eq!(answer.0, 200);
+    let stored = rig.capacity_reports.get(&node.worker_id, now_ms()).unwrap();
+    assert!(stored.center_draining);
+    rig.enqueue("quarantined-capacity-job");
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 403);
+
+    // Release is an explicit center transition. A later healthy heartbeat can
+    // claim only after the capacity gate is lifted as well.
+    assert!(rig.store.release_quarantine(&node.worker_id).unwrap());
+    rig.capacity_reports.lift_center_draining(&node.worker_id);
+    assert_eq!(node.heartbeat_report(false, Some(&report)).await.0 .0, 200);
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 200);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_reported_pass_waits_for_the_central_review() {
     let rig = rig().await;
     let node = rig.node(1).await;

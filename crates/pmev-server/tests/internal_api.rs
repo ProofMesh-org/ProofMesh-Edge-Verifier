@@ -7,7 +7,7 @@ use pmev_contract::edge_v2::{CapacityReport, TrustState};
 use pmev_contract::pm_v1::{FailureClass, Outcome, Receipt, Request};
 use pmev_server::app::lane_signer;
 use pmev_server::config::ServerConfig;
-use pmev_server::internal_api::{router as internal_router, LaneState, StoreGates};
+use pmev_server::internal_api::{router as internal_router, LaneState, StatusWaiters, StoreGates};
 use pmev_server::metrics::Metrics;
 use pmev_server::now_ms;
 use pmev_store::{
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 fn request_head(path: &str, token: Option<&str>, length: usize) -> String {
     let auth = token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
@@ -726,6 +726,24 @@ async fn stats_describe_queue_and_workers() {
         (&stats["queued_jobs"], &stats["leased_jobs"]),
         (&json!(1), &json!(1))
     );
+    let lane_queued: u64 = stats["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lane| {
+            lane["formal_queued"].as_u64().unwrap() + lane["draft_queued"].as_u64().unwrap()
+        })
+        .sum();
+    let lane_leased: u64 = stats["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lane| {
+            lane["formal_leased"].as_u64().unwrap() + lane["draft_leased"].as_u64().unwrap()
+        })
+        .sum();
+    assert_eq!(stats["queued_jobs"].as_u64().unwrap(), lane_queued);
+    assert_eq!(stats["leased_jobs"].as_u64().unwrap(), lane_leased);
     assert_eq!(stats["workers"][0]["worker_id"], "edge-1");
     assert_eq!(stats["workers"][0]["status"], "PROBING");
     assert!(stats["workers"][0].get("worker_version").is_none());
@@ -802,13 +820,17 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
         true,
         now_ms(),
     );
-    let lane = LaneState::new(
+    let lane = LaneState::for_pool(
         lane_config,
+        &server_config.lanes,
         store.clone(),
         gates,
         server_config.limits.body_timeout,
         metrics.clone(),
         Arc::new(Notify::new()),
+        None,
+        StatusWaiters::new(),
+        watch::channel(false).1,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -842,6 +864,89 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
         true,
     );
     assert_capacity(&read_stats(&host).await, 0, 4, 0, 4);
+    metrics.formal_limit(
+        pmev_server::metrics::FormalLimit::Certificates,
+        "member-capacity-worker",
+        false,
+    );
+
+    // The same four-slot worker has one active lease in each lane. The pool
+    // snapshot must count both leases once, regardless of the stats listener.
+    for (lane_id, body) in [
+        ("L1", payload("cross-l1")),
+        ("AXIOMS", axioms_payload("cross-axioms")),
+    ] {
+        store
+            .enqueue(
+                NewJob {
+                    lane_id: lane_id.into(),
+                    payload: serde_json::from_value(body).unwrap(),
+                    request_envelope: None,
+                    schedule: JobSchedule::default(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let cross_l1 = store
+        .claim(
+            ClaimFilter {
+                lane_id: "L1".into(),
+                worker_id: "capacity-worker".into(),
+                capabilities: vec!["lean4:l1".into()],
+                ip_prefix_16: "203.0".into(),
+                environment_ids: vec!["env-v1".into()],
+                start_ttl_ms: 30_000,
+                trusted: true,
+                memory_cap_mb: 8_192,
+                request_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+    let cross_axioms = store
+        .claim(
+            ClaimFilter {
+                lane_id: "AXIOMS".into(),
+                worker_id: "capacity-worker".into(),
+                capabilities: vec!["lean4:axioms".into()],
+                ip_prefix_16: "203.0".into(),
+                environment_ids: vec!["env-ax".into()],
+                start_ttl_ms: 30_000,
+                trusted: true,
+                memory_cap_mb: 8_192,
+                request_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+    let cross_stats = read_stats(&host).await;
+    assert_eq!(cross_stats["busy_slots"], 2);
+    assert_eq!(cross_stats["available_slots"], 2);
+    assert_eq!(cross_stats["total_slots"], 4);
+    store
+        .decline(
+            &cross_l1.lease.lease_ref(),
+            "capacity-worker",
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    store
+        .decline(
+            &cross_axioms.lease.lease_ref(),
+            "capacity-worker",
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    metrics.formal_limit(
+        pmev_server::metrics::FormalLimit::Certificates,
+        "member-capacity-worker",
+        true,
+    );
 
     for index in 0..8 {
         let id = format!("capacity-{index}");
@@ -1213,8 +1318,8 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
     assert_eq!(right["workers"][0]["worker_id"], "busy");
     assert_eq!(right["workers"][0]["active_jobs"], 2);
     assert_eq!(right["total_workers"], 1);
-    assert_eq!(left["busy_slots"], 1);
-    assert_eq!(right["busy_slots"], 1);
+    assert_eq!(left["busy_slots"], 2);
+    assert_eq!(right["busy_slots"], 2);
     for sources in [[&left, &right], [&right, &left]] {
         let mut ids = std::collections::BTreeSet::new();
         for source in sources {
@@ -1230,9 +1335,9 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         };
         assert_eq!(sum("total_workers"), 10_000);
         assert_eq!(sum("online_workers"), 4_000);
-        assert_eq!(sum("total_slots"), 2);
-        assert_eq!(sum("busy_slots"), 2);
-        assert_eq!(sum("leased_jobs"), 2);
+        assert_eq!(sum("total_slots"), 4);
+        assert_eq!(sum("busy_slots"), 4);
+        assert_eq!(sum("leased_jobs"), 4);
     }
     running.stop().await;
 }
@@ -1254,28 +1359,40 @@ fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: 
         assert_eq!(worker["effective_kinds"], json!([]));
         assert_eq!(worker["jobs_reported"], false);
         assert_eq!(worker["participant_shared_drafts"], true);
-        let sum = |key: &str| {
-            sources
-                .iter()
-                .map(|s| s[key].as_u64().unwrap())
-                .sum::<u64>()
-        };
-        assert_eq!(sum("online_workers"), 1);
-        assert_eq!(sum("total_workers"), 1);
-        assert_eq!(sum("total_slots"), busy);
-        assert_eq!(sum("busy_slots"), busy);
-        assert_eq!(sum("queued_jobs"), queued);
-        assert_eq!(sum("leased_jobs"), leased);
-        let claimed = sources
+        let worker_totals = sources
             .iter()
-            .map(|s| {
-                s["leased_jobs"]
-                    .as_u64()
-                    .unwrap()
-                    .max(s["busy_slots"].as_u64().unwrap())
-            })
+            .map(|source| source["online_workers"].as_u64().unwrap())
             .sum::<u64>();
-        assert_eq!(claimed, leased);
+        let listed_totals = sources
+            .iter()
+            .map(|source| source["total_workers"].as_u64().unwrap())
+            .sum::<u64>();
+        assert_eq!(worker_totals, 1);
+        assert_eq!(listed_totals, 1);
+        for source in sources {
+            assert_eq!(source["total_slots"], busy);
+            assert_eq!(source["busy_slots"], busy);
+            assert_eq!(source["queued_jobs"], queued);
+            assert_eq!(source["leased_jobs"], leased);
+            let lane_queued: u64 = source["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|lane| {
+                    lane["formal_queued"].as_u64().unwrap() + lane["draft_queued"].as_u64().unwrap()
+                })
+                .sum();
+            let lane_leased: u64 = source["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|lane| {
+                    lane["formal_leased"].as_u64().unwrap() + lane["draft_leased"].as_u64().unwrap()
+                })
+                .sum();
+            assert_eq!(lane_queued, queued);
+            assert_eq!(lane_leased, leased);
+        }
     }
 }
 
@@ -1310,9 +1427,9 @@ async fn stats_count_shared_worker_once_across_lanes_and_central_review() {
     let (left, right) = snapshot().await;
     assert_shared_worker(&left, &right, 2, 0, 2);
     for source in [&left, &right] {
-        assert_eq!(source["leased_jobs"], 1);
-        assert_eq!(source["busy_slots"], 1);
-        assert_eq!(source["total_slots"], 1);
+        assert_eq!(source["leased_jobs"], 2);
+        assert_eq!(source["busy_slots"], 2);
+        assert_eq!(source["total_slots"], 2);
     }
 
     let report = || WorkerReport::KproofUploaded {
@@ -1323,8 +1440,8 @@ async fn stats_count_shared_worker_once_across_lanes_and_central_review() {
     let (left, right) = snapshot().await;
     assert_shared_worker(&left, &right, 1, 0, 2);
     assert_eq!(left["total_workers"], 1);
-    assert_eq!(right["busy_slots"], 0);
-    assert_eq!(right["leased_jobs"], 1);
+    assert_eq!(right["busy_slots"], 1);
+    assert_eq!(right["leased_jobs"], 2);
     submit(store, &l1_job, report());
     let (left, right) = snapshot().await;
     assert_shared_worker(&left, &right, 0, 0, 2);

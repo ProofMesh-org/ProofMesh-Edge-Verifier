@@ -728,11 +728,11 @@ fn host_stats_limits_owned_details_after_counting_the_whole_window() {
     assert_eq!(local.workers[0].record.profile.worker_id, "b");
     assert_eq!(local.total_workers, 2);
     assert_eq!(local.online_workers, 1);
-    assert_eq!((local.busy_slots, local.total_slots), (1, 1));
+    assert_eq!((local.busy_slots, local.total_slots), (2, 2));
     let other = snapshot("ax", 1);
     assert_eq!(other.workers[0].record.profile.worker_id, "a");
     assert_eq!(other.workers[0].active_jobs, 2);
-    assert_eq!((other.busy_slots, other.total_slots), (1, 1));
+    assert_eq!((other.busy_slots, other.total_slots), (2, 2));
     for (lane, mut full) in [(LANE, local), ("ax", other)] {
         assert_eq!(full.formal.leased, 1);
         full.workers.clear();

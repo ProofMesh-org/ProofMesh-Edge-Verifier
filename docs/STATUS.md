@@ -1,5 +1,9 @@
 # 当前状态
 
+## Issue #30 P1 修复（2026-12-29）
+
+已修复中心 drain/quarantine 门禁可被旧 heartbeat 覆盖、顶层队列与全 lane 摘要不一致、跨 lane 活动租约导致槽位低估的问题。新增回归覆盖 stale `ok` heartbeat、显式解除 drain、全 lane 队列求和，以及 4 槽 worker 在两个 lane 各有一个活动租约时的 `2/4` busy/total 统计。
+
 ## Issue #30 容量与 `/v1/stats`（2026-12-29）
 
 已在隔离 worktree 中补齐容量快照的中心安全上限、真实租约占用、lane 摘要、裁剪元数据和历史计数未采集标识。最终限定测试实际通过 792 项，失败 0 项，另有 20 项因真实 Lean、外部凭据或实机条件默认忽略。固定契约样本为 [`docs/stats-v1.json`](stats-v1.json)。物理家用机吞吐、真实旧 `pm-worker` 混跑和线上 Host/Web 联验仍未在本次工作区验证。

@@ -493,7 +493,7 @@ impl Store {
                  SELECT COUNT(*) FILTER (WHERE owned),
                         COUNT(*) FILTER (WHERE owned AND ready),
                         COUNT(*) FILTER (WHERE owned AND quarantined),
-                        COALESCE(SUM(active_here) FILTER (WHERE ready), 0)
+                        COALESCE(SUM(active_lease_count) FILTER (WHERE ready), 0)
                  FROM pool"
             ))?;
             let mut stats = totals.query_row(
