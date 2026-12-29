@@ -2783,3 +2783,38 @@ async fn grayhat_40pct_dropper_loses_w8_cap_on_first_fault_and_is_paused_by_d33(
         "honest worker with 1 transient fault must continue receiving formal work"
     );
 }
+
+#[tokio::test]
+async fn split_sized_offers_backfill_two_jobs_on_each_large_tier() {
+    for (tier, total, sandbox, free, expected) in [
+        (MemoryTier::T2_32G, 32_768, 16_384, 6_827, 4_096),
+        (MemoryTier::T3_64G, 65_536, 32_768, 13_654, 8_192),
+        // Dedicated T4 workers offer free RAM directly; home tiers use 60% of it.
+        (MemoryTier::T4_128G, 131_072, 65_536, 16_384, 16_384),
+    ] {
+        let rig = rig().await;
+        let node = rig.stranger(1, "trusted_verifier");
+        let mut beat = heartbeat(&node.worker_id, true);
+        let mut profile = beat.profile.take().unwrap();
+        profile.memory_tier = tier;
+        profile.total_ram_mb = total;
+        profile.sandbox_cap_ram_mb = sandbox;
+        profile.cpu_logical_cores = 24;
+        beat.profile = Some(profile);
+        assert_eq!(node.json(PATH_HEARTBEAT, &beat).await.0, 200);
+
+        rig.enqueue("slot-budget-a");
+        rig.enqueue("slot-budget-b");
+        for _ in 0..2 {
+            let mut request = claim_request(&node.worker_id, 0, "lean4:l1");
+            request.memory_tier = tier;
+            request.free_ram_mb = free;
+            let answer = node.json(PATH_CLAIM, &request).await;
+            assert_eq!(answer.0, 200, "tier {tier:?}: {:?}", code(&answer));
+            let assignment = ClaimAssignment::decode(&answer.1).unwrap();
+            assert_eq!(assignment.execution_spec.memory_cap_mb, expected);
+            assert_eq!(node.start(&lease_of(&assignment)).await.0, 200);
+        }
+        rig.shutdown().await;
+    }
+}

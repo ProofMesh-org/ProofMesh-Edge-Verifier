@@ -204,6 +204,9 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     drop(token);
     install_signal_handler()?;
     host::lower_priority();
+    let cores = logical_cores();
+    let slots = runtime_slots(config.slots, cores);
+    let threads = runtime_threads(config.lean_threads, cores, slots);
 
     let store = open_store(dirs, config)?;
     let p2p = start_p2p(&config.p2p, store.clone());
@@ -228,7 +231,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
                 }
             },
             trust_root_base_url: config.trust_root_base_url.clone(),
-            threads: lean_threads(config),
+            threads,
             home: dirs.config.ancestors().nth(2).map(Path::to_owned),
         },
         sandbox,
@@ -278,7 +281,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
         policy: config.yield_policy.clone(),
     };
     let settings = Settings {
-        slots: config.slots,
+        slots,
         max_memory_mb: config.max_memory_mb,
         status_file: Some(dirs.state.join("status.json")),
         ..Settings::default()
@@ -489,21 +492,46 @@ fn logical_cores() -> u16 {
 
 const MAX_AUTO_LEAN_THREADS: u16 = 8;
 
-fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
-    let cores = cores.max(1);
-    let slots = slots.max(1);
-    let share = (cores / 2 / slots).clamp(1, MAX_AUTO_LEAN_THREADS);
-    configured.unwrap_or(share).clamp(1, cores)
+fn effective_slots(configured: u16, cores: u16) -> u16 {
+    configured.max(1).min(cores.max(1))
 }
 
-fn lean_threads(config: &Config) -> u16 {
-    let threads = lean_threads_for(config.lean_threads, logical_cores(), config.slots);
-    if config.lean_threads.is_some() && threads > MAX_AUTO_LEAN_THREADS {
+fn runtime_slots(configured: u16, cores: u16) -> u16 {
+    let slots = effective_slots(configured, cores);
+    if slots < configured {
+        log!("configured slots={configured} is limited to {slots} on {cores} available CPUs");
+    }
+    slots
+}
+
+fn lean_threads_for(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
+    let cores = cores.max(1);
+    let slots = effective_slots(slots, cores);
+    let share = (cores / 2 / slots).clamp(1, MAX_AUTO_LEAN_THREADS);
+    let per_slot_budget = (cores / slots).max(1);
+    configured.unwrap_or(share).clamp(1, per_slot_budget)
+}
+
+fn runtime_threads(configured: Option<u16>, cores: u16, slots: u16) -> u16 {
+    let threads = lean_threads_for(configured, cores, slots);
+    if let Some(configured) = configured.filter(|configured| *configured > threads) {
+        log!(
+            "explicit lean_threads={configured} is limited to {threads} per slot for {} slots on {cores} available CPUs",
+            effective_slots(slots, cores)
+        );
+    }
+    if configured.is_some() && threads > MAX_AUTO_LEAN_THREADS {
         log!(
             "warning: explicit lean_threads={threads} exceeds recommended cap ({MAX_AUTO_LEAN_THREADS}); high Lean thread counts can hit sandbox/container pids limits"
         );
     }
     threads
+}
+
+fn lean_threads(config: &Config) -> u16 {
+    let cores = logical_cores();
+    let slots = runtime_slots(config.slots, cores);
+    runtime_threads(config.lean_threads, cores, slots)
 }
 
 fn profile(config: &Config) -> Result<NodeProfile, String> {
@@ -830,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn lean_threads_auto_caps_at_safe_default_while_honoring_explicit_override() {
+    fn lean_threads_fit_the_per_slot_cpu_budget() {
         assert_eq!(lean_threads_for(None, 48, 1), MAX_AUTO_LEAN_THREADS);
         assert_eq!(lean_threads_for(None, 48, 2), MAX_AUTO_LEAN_THREADS);
         assert_eq!(lean_threads_for(None, 12, 1), 6);
@@ -838,6 +866,13 @@ mod tests {
         assert_eq!(lean_threads_for(None, 1, 1), 1);
         assert_eq!(lean_threads_for(Some(16), 48, 1), 16);
         assert_eq!(lean_threads_for(Some(64), 48, 1), 48);
+        assert_eq!(lean_threads_for(Some(64), 48, 2), 24);
+        assert_eq!(lean_threads_for(Some(24), 24, 8), 3);
+        // A partial cgroup CPU quota exposed as six effective CPUs still gets
+        // a bounded explicit value and the one-thread automatic minimum.
+        assert_eq!(effective_slots(8, 6), 6);
+        assert_eq!(lean_threads_for(Some(24), 6, 8), 1);
+        assert_eq!(lean_threads_for(None, 6, 8), 1);
         assert_eq!(lean_threads_for(Some(1), 48, 1), 1);
     }
 }

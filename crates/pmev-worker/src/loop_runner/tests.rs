@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
 mod r2;
+mod slot_budget;
 
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
 pub(crate) const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -789,19 +790,19 @@ fn home_offers_split_only_when_both_jobs_fit() {
     let center = Center::new();
     let engine = FakeEngine::new(until_cancelled);
     let shutdown = AtomicBool::new(false);
-    for (total, free, slots, first, second) in [
-        (8_192, 8_192, 2, 4_096, 0),
-        (8_192, 6_200, 2, 3_162, 0),
-        (16_384, 16_384, 1, 8_192, 0),
-        (16_384, 16_384, 2, 4_096, 4_096),
-        (16_384, 15_000, 2, 4_096, 3_554),
-        (16_384, 13_000, 2, 3_558, 3_072),
-        (16_384, 12_048, 2, 3_072, 3_072),
-        (16_384, 12_047, 2, 6_143, 0),
-        (16_384, 12_000, 2, 6_120, 0),
-        (32_768, 32_768, 4, 16_384, 0),
-        (65_536, 65_536, 4, 32_768, 0),
-        (131_072, 131_072, 4, 65_536, 0),
+    for (total, free, slots, first, second, whole) in [
+        (8_192, 8_192, 2, 4_096, 0, 4_096),
+        (8_192, 6_200, 2, 3_162, 0, 3_162),
+        (16_384, 16_384, 1, 8_192, 0, 8_192),
+        (16_384, 16_384, 2, 4_096, 4_096, 8_192),
+        (16_384, 15_000, 2, 4_096, 3_554, 7_650),
+        (16_384, 13_000, 2, 3_558, 3_072, 6_630),
+        (16_384, 12_048, 2, 3_072, 3_072, 6_144),
+        (16_384, 12_047, 2, 6_143, 0, 6_143),
+        (16_384, 12_000, 2, 6_120, 0, 6_120),
+        (32_768, 32_768, 4, 4_096, 4_096, 16_384),
+        (65_536, 65_536, 4, 8_192, 8_192, 32_768),
+        (131_072, 131_072, 4, 16_384, 16_384, 65_536),
     ] {
         let host = FakeHost {
             total_mb: AtomicU64::new(total.into()),
@@ -826,20 +827,27 @@ fn home_offers_split_only_when_both_jobs_fit() {
         let offer = runner.claim_offer(false);
         assert_eq!(center_cap(&node, offer.free_ram_mb), first);
         assert_eq!(offer.split, second != 0);
-        assert_eq!(runner.claim_offer(true).cap_mb, first + second);
+        assert_eq!(runner.claim_offer(true).cap_mb, whole);
         if !offer.split {
-            // 单槽、8 GiB、可用额度不足或较高档位，不因另一个小预留而触发排空。
+            // 单槽或预算不足时，另一个小预留不改变排空判断。
             let _small = runner.reserve(256).unwrap();
             assert!(!runner.claim_offer(false).split);
         }
-        let _first = runner.reserve(first).unwrap();
+        let mut reservations = vec![runner.reserve(first).unwrap()];
         let rest = runner.claim_offer(false);
         assert_eq!(rest.cap_mb, second);
         assert_eq!(rest.split, second != 0);
-        if second > 0 {
-            let _second = runner.reserve(second).unwrap();
-            assert_eq!(runner.claim_offer(false).cap_mb, 0);
+        if rest.cap_mb > 0 {
+            reservations.push(runner.reserve(rest.cap_mb).unwrap());
         }
+        while reservations.len() < usize::from(slots) {
+            let next = runner.claim_offer(false);
+            if next.cap_mb == 0 {
+                break;
+            }
+            reservations.push(runner.reserve(next.cap_mb).unwrap());
+        }
+        assert_eq!(runner.claim_offer(false).cap_mb, 0);
     }
 }
 
@@ -884,7 +892,15 @@ fn an_empty_split_poll_gets_one_full_budget_poll_then_splits_again() {
                 .map(|claim| center_cap(&node, claim.free_ram_mb))
                 .collect();
             assert_eq!(caps, [4_096, 8_192, 4_096]);
-            assert!(inner.claims.iter().all(|claim| claim.wait_secs == 1));
+            assert_eq!(
+                inner
+                    .claims
+                    .iter()
+                    .take(3)
+                    .map(|claim| claim.wait_secs)
+                    .collect::<Vec<_>>(),
+                [1, 0, 1]
+            );
             assert_eq!(inner.peak_claims, 1);
         });
     });
@@ -969,7 +985,7 @@ fn sixteen_split_leases_drain_then_retry_a_full_offer_before_refilling() {
             assert_eq!(&offers[..16], &[(4_096, 2); 16]);
             for &(cap, wait) in &offers[16..18] {
                 assert_eq!(cap, 8_192);
-                assert!((MAX_CLAIM_WAIT_SECS - 4..=MAX_CLAIM_WAIT_SECS).contains(&wait));
+                assert_eq!(wait, 0, "center applies its 1s minimum to this short probe");
             }
             assert_eq!(offers[18], (4_096, 2));
             assert_eq!(inner.starts[16].lease_id, job(101).lease.lease_id);

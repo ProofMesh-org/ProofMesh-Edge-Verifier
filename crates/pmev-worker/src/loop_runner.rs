@@ -740,11 +740,9 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let parts = u32::from(remaining).min(room / HOME_LEAF_ESTIMATE_MB);
         let tier_cap = self.profile.memory_tier.sandbox_ram_mb();
         let full_cap = room.min(tier_cap);
-        // Keep automatic slot splitting on home nodes. Larger tiers keep their
-        // full offer for heavy work, even when more than one slot is configured.
-        let can_split = self.profile.memory_tier == MemoryTier::T1_16G
-            && self.settings.slots > 1
-            && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
+        // Offer independent slots on every tier when both ordinary jobs fit.
+        // Empty split polls and the periodic whole offer preserve access to heavy jobs.
+        let can_split = self.settings.slots > 1 && budget >= 2 * HOME_LEAF_ESTIMATE_MB;
         let cap_mb = if can_split && parts >= 2 && !whole {
             // 优先给当前任务 4 GiB，同时为其余可用槽保留普通任务所需的额度。
             (room / parts)
@@ -1004,7 +1002,11 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                     continue;
                 }
             };
-            let wait_secs = if offer.split {
+            let wait_secs = if whole {
+                // The center clamps this to its 1-second minimum. A short full-budget
+                // probe serves a waiting heavy job without a long light-job wait.
+                0
+            } else if offer.split {
                 self.settings.claim_wait_secs.min(SPLIT_CLAIM_WAIT_SECS)
             } else if self.settings.claim_wait_secs >= 10 {
                 // Phase-desync jitter `[w-4, w]` breaks 200-worker 25.0s lockstep waves
