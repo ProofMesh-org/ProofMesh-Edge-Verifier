@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 use tower::ServiceExt;
@@ -185,6 +185,26 @@ impl BlockingGate {
             Ok(Ok(permit)) => permit,
             _ => return Err(ApiError::BUSY),
         };
+        Self::run_permitted(permit, work).await
+    }
+
+    /// Best-effort reads never queue behind normal requests.
+    pub(crate) async fn try_run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::BUSY)?;
+        Self::run_permitted(permit, work).await
+    }
+
+    async fn run_permitted<T: Send + 'static>(
+        permit: OwnedSemaphorePermit,
+        work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()

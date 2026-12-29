@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
-use tokio::time::Instant;
 
 /// Jobs become eligible again as time passes, without any notification.
 const TICK: Duration = Duration::from_secs(1);
@@ -148,8 +147,7 @@ impl Dispatcher {
     pub async fn wait(
         &self,
         demand: Arc<Demand>,
-        until: Instant,
-        shutdown: &mut watch::Receiver<bool>,
+        end_wait: impl std::future::Future<Output = ()>,
     ) -> Option<Offer> {
         let (reply, mut offer) = oneshot::channel();
         {
@@ -165,8 +163,7 @@ impl Dispatcher {
         tokio::select! {
             biased;
             found = &mut offer => return found.ok(),
-            () = stopped(shutdown) => {}
-            () = tokio::time::sleep_until(until) => {}
+            () = end_wait => {}
         }
         // An offer made at the last moment still counts.
         offer.close();

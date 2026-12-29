@@ -1488,6 +1488,7 @@ impl Edge {
         Ok(message)
     }
 
+    /// Also report whether a formal lane matches before applying member limits.
     fn filters(
         &self,
         caller: &Caller,
@@ -1495,9 +1496,11 @@ impl Edge {
         formal: bool,
         memory_cap_mb: u32,
         private_packs: bool,
-    ) -> Vec<ClaimFilter> {
+    ) -> (Vec<ClaimFilter>, bool) {
         let wanted = |name: &str| request.capabilities.contains(name);
-        self.lanes
+        let mut formal_lane = false;
+        let filters = self
+            .lanes
             .iter()
             .filter(|lane| private_packs || !lane.private_packs)
             .filter(|lane| match lane.capability.as_str() {
@@ -1517,8 +1520,11 @@ impl Edge {
             })
             .filter_map(|lane| {
                 let mut capabilities = Vec::new();
-                if formal && wanted(&lane.capability) {
-                    capabilities.push(lane.capability.clone());
+                if wanted(&lane.capability) {
+                    formal_lane = true;
+                    if formal {
+                        capabilities.push(lane.capability.clone());
+                    }
                 }
                 if lane.drafts && wanted(DRAFT_CAPABILITY) {
                     capabilities.push(DRAFT_CAPABILITY.to_owned());
@@ -1535,7 +1541,8 @@ impl Edge {
                     request_id: None,
                 })
             })
-            .collect()
+            .collect();
+        (filters, formal_lane)
     }
 
     /// Replace the handle a node knows by the request id it stands for. An unknown
@@ -1856,7 +1863,8 @@ async fn claim(
         edge.metrics
             .node_toolchains(&caller.identity.worker_id, Some(&request.toolchains));
     }
-    let until = Instant::now() + Duration::from_secs(u64::from(request.wait_secs.max(1)));
+    let started = Instant::now();
+    let until = started + Duration::from_secs(u64::from(request.wait_secs.max(1)));
     let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
     let capacity_reports = edge.metrics.capacity_reports();
     let member_id = caller.identity.member_id.clone();
@@ -1958,24 +1966,23 @@ async fn claim(
             "central member exceeded invalid certificate threshold; keeping formal claims enabled"
         );
     }
+    let invalid_limit = !central && invalid >= MAX_INVALID_CERTIFICATES;
+    let pending_limit = !central && pending_certs >= pending_certs_cap;
+    let fault_limit = !central && faulty;
+    let eligible = caller.identity.trusted && !invalid_limit && !fault_limit;
+    let formal = eligible && !pending_limit;
     let limits = [
         // The center spends minutes on each certificate, valid or not. Central
         // machines are never auto-locked out of formal claims (see alert above).
-        (
-            FormalLimit::Certificates,
-            !central && (invalid >= MAX_INVALID_CERTIFICATES || pending_certs >= pending_certs_cap),
-        ),
+        (FormalLimit::Certificates, invalid_limit || pending_limit),
         // The center keeps its own machines in order, and their results are final.
-        (FormalLimit::Faults, faulty && !central),
+        (FormalLimit::Faults, fault_limit),
     ];
-    let mut formal = caller.identity.trusted;
     for (reason, limited) in limits {
-        let limited = caller.identity.trusted && limited;
         let member_id = &caller.identity.member_id;
         if caller.identity.trusted && edge.metrics.formal_limit(reason, member_id, limited) {
             tracing::warn!(%member_id, ?reason, "a member gets no formal jobs for a while");
         }
-        formal &= !limited;
     }
     let profile = record.profile;
     if profile.memory_tier != request.memory_tier {
@@ -2007,30 +2014,35 @@ async fn claim(
     } else {
         until
     };
+    let (filters, formal_lane) =
+        edge.filters(&caller, &request, formal, memory_cap_mb, private_packs);
+    let has_room = active < slots && memory_cap_mb >= MIN_MEMORY_CAP_MB;
+    let recheck = has_room && eligible && pending_limit && formal_lane;
+    let end_wait = || async {
+        let mut shutdown = edge.shutdown.clone();
+        tokio::select! {
+            biased;
+            () = stopped(&mut shutdown) => {}
+            () = tokio::time::sleep_until(until) => {}
+            () = edge.pending_slot(&caller.identity, pending_certs_cap, started, until), if recheck => {}
+        }
+    };
+    if !has_room || filters.is_empty() {
+        // A formal-only poll at the cap has no place in the dispatch queue.
+        end_wait().await;
+        return Ok(no_content());
+    }
     let demand = Arc::new(Demand {
         memory_class,
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
-        filters: edge.filters(&caller, &request, formal, memory_cap_mb, private_packs),
+        filters,
         memory_cap_mb,
         idle_cap_mb,
         active_leases: active,
         slots,
     });
-    let mut shutdown = edge.shutdown.clone();
-    if active >= demand.slots || memory_cap_mb < MIN_MEMORY_CAP_MB || demand.filters.is_empty() {
-        // Answering at once would make the node ask again at once.
-        tokio::select! {
-            () = stopped(&mut shutdown) => {}
-            () = tokio::time::sleep_until(until) => {}
-        }
-        return Ok(no_content());
-    }
-    while let Some(offer) = edge
-        .dispatcher
-        .wait(demand.clone(), until, &mut shutdown)
-        .await
-    {
+    while let Some(offer) = edge.dispatcher.wait(demand.clone(), end_wait()).await {
         // The wait may have been long. This applies to every job alike, so the check
         // reveals nothing about the job. An early return gives the lease back.
         let identity = edge
@@ -2082,6 +2094,35 @@ enum Prepared {
 }
 
 impl Edge {
+    /// A lower count only ends the wait. The next claim checks all limits anew,
+    /// including a cap that may have fallen after a rejection. Keep the original
+    /// schedule even if an unusable draft makes the same request wait again.
+    async fn pending_slot(&self, identity: &Identity, cap: u32, started: Instant, until: Instant) {
+        let jitter = Duration::from_millis(u64::from(Sha256::digest(&identity.worker_id)[0]));
+        for secs in [1, 3, 7, 15] {
+            let at = started + Duration::from_secs(secs) + jitter;
+            if at >= until {
+                break;
+            }
+            if at <= Instant::now() {
+                continue;
+            }
+            tokio::time::sleep_until(at).await;
+            let (store, member) = (self.store.clone(), identity.member_id.clone());
+            let released = self
+                .reads
+                .try_run(move || {
+                    Ok(Instant::now() < until
+                        && store.pending_certificates(&member).is_ok_and(|n| n < cap))
+                })
+                .await;
+            if matches!(released, Ok(true)) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
     async fn prepare(
         self: &Arc<Self>,
         offer: &Offer,
