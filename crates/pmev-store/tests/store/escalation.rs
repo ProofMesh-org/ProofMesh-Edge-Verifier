@@ -484,12 +484,13 @@ fn scheduler_snapshot_uses_live_allocations_and_schema_seven() {
         ActiveAllocation {
             worker_id: "a".into(),
             memory_cap_mb: 4096,
-            release_ms: T0 + 30_100,
+            release_ms: lease.expires_at_ms,
             submitter_member_id: Some("Author".into()),
             canary: false,
         }
     );
-    assert_eq!(active[1].release_ms, long.expires_at_ms);
+    assert_eq!(active[1].release_ms, long.acquired_at_ms + 180_000);
+    assert!(active[1].release_ms > long.expires_at_ms);
     f.store
         .give_back(&long.lease_ref(), "b", 0, T0 + 300)
         .unwrap();

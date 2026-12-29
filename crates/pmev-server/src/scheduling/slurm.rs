@@ -5,12 +5,13 @@ use pmev_contract::edge_v2::MemoryClass;
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_contract::tier::MemoryTier;
 use pmev_scheduler::chbl_router::JobDemand;
-use pmev_store::{ActiveAllocation, WaitingCursor, WaitingJob};
+use pmev_store::{ActiveAllocation, WaitingCursor, WaitingJob, WorkerProfile};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
 const HALF_LIFE_MS: f64 = 300_000.0;
 const MAX_AGE_SECS: u64 = 600;
+const WHOLE_TTL_MS: u64 = 300_000;
 
 #[derive(Default)]
 struct Usage {
@@ -33,14 +34,63 @@ fn owner(member: Option<&str>) -> String {
 #[derive(Default)]
 pub(super) struct Policy {
     recent: HashMap<String, Usage>,
-    reserved: HashMap<String, Reservation>,
+    // One entry per registered CHBL node, removed on router eviction.
+    workers: HashMap<String, WorkerPlan>,
+}
+
+#[derive(Default)]
+struct WorkerPlan {
+    // The cache reporter starts a new incarnation on each worker boot.
+    profile: Option<(u64, MemoryTier, u32, u32)>,
+    whole: Option<WholeOffer>,
+    reserved: Option<Reservation>,
+}
+
+struct WholeOffer {
+    cap_mb: u32,
+    observed_ms: u64,
+}
+
+impl WorkerPlan {
+    fn heartbeat(&mut self, incarnation: u64, tier: MemoryTier, total_mb: u32, sandbox_mb: u32) {
+        let profile = (incarnation, tier, total_mb, sandbox_mb);
+        if self
+            .profile
+            .replace(profile)
+            .is_some_and(|old| old != profile)
+        {
+            self.whole = None;
+            self.reserved = None;
+        }
+    }
+
+    fn observe(&mut self, class: Option<MemoryClass>, cap_mb: u32, now: u64) {
+        if class == Some(MemoryClass::Whole) {
+            self.whole = Some(WholeOffer {
+                cap_mb,
+                observed_ms: now,
+            });
+        } else if self.whole.as_ref().is_some_and(|last| cap_mb > last.cap_mb) {
+            // Even a single slot can now exceed the previous Whole offer.
+            self.whole = None;
+        }
+    }
+
+    fn idle_cap(&self, offer: &Demand, now: u64) -> u32 {
+        self.whole
+            .as_ref()
+            .filter(|last| {
+                offer.memory_class == Some(MemoryClass::Split)
+                    && now.saturating_sub(last.observed_ms) < WHOLE_TTL_MS
+            })
+            .map_or(offer.idle_cap_mb, |last| offer.idle_cap_mb.min(last.cap_mb))
+    }
 }
 
 struct Reservation {
     lane: String,
     cursor: WaitingCursor,
     until_ms: u64,
-    seen_ms: u64,
 }
 
 impl Policy {
@@ -52,14 +102,39 @@ impl Policy {
 
     pub(super) fn sweep(&mut self, now: u64) {
         self.recent.retain(|_, usage| usage.at(now) >= 0.001);
-        self.reserved
-            .retain(|_, r| now.saturating_sub(r.seen_ms) < super::MAX_SILENCE_MS);
+    }
+
+    pub(super) fn forget(&mut self, worker: &str) {
+        self.workers.remove(worker);
+    }
+
+    pub(super) fn heartbeat(&mut self, profile: &WorkerProfile, incarnation: u64) {
+        self.workers
+            .entry(profile.worker_id.clone())
+            .or_default()
+            .heartbeat(
+                incarnation,
+                profile.memory_tier,
+                profile.total_ram_mb,
+                profile.sandbox_cap_ram_mb,
+            );
+    }
+
+    pub(super) fn observe(&mut self, offer: &Demand, now: u64) {
+        self.workers
+            .entry(offer.worker_id.clone())
+            .or_default()
+            .observe(offer.memory_class, offer.memory_cap_mb, now);
     }
 
     pub(super) fn heads(&self, seekers: &[Seeker<'_>]) -> HashMap<String, Vec<WaitingCursor>> {
         let mut heads = HashMap::<_, Vec<_>>::new();
         for s in seekers {
-            if let Some(r) = self.reserved.get(&s.demand.worker_id) {
+            if let Some(r) = self
+                .workers
+                .get(&s.demand.worker_id)
+                .and_then(|w| w.reserved.as_ref())
+            {
                 heads.entry(r.lane.clone()).or_default().push(r.cursor);
             }
         }
@@ -101,8 +176,14 @@ pub(crate) fn finishes_by(now: u64, timeout_secs: u32, until: u64) -> bool {
 /// Leases are sorted by estimated release time. Split workers must drain
 /// completely for an exclusive offer. Older workers quote a live cap and
 /// may regain enough memory after only some of their leases have ended.
-fn horizon(offer: &Demand, job: &JobDemand, leases: &[(u64, u32)], now: u64) -> Option<u64> {
-    if job.peak_ram_mb > offer.idle_cap_mb {
+fn horizon(
+    offer: &Demand,
+    idle_cap_mb: u32,
+    job: &JobDemand,
+    leases: &[(u64, u32)],
+    now: u64,
+) -> Option<u64> {
+    if job.peak_ram_mb > idle_cap_mb {
         return None;
     }
     if offer.memory_class == Some(MemoryClass::Split) && job.memory_class == MemoryClass::Whole {
@@ -171,7 +252,11 @@ impl State {
             };
             let tier = spec.tier;
             tiers.insert(tier);
-            let prior = self.policy.reserved.remove(id);
+            let Some(worker) = self.policy.workers.get_mut(id) else {
+                continue;
+            };
+            let idle_cap_mb = worker.idle_cap(offer, now);
+            let prior = worker.reserved.take();
             let leases = allocations.get_mut(id);
             // Only busy machines create reservations. Once drained, keep
             // an existing split guard until the worker probes Whole. An
@@ -187,7 +272,7 @@ impl State {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, job)| {
-                    let until = horizon(offer, job, leases, now)?;
+                    let until = horizon(offer, idle_cap_mb, job, leases, now)?;
                     self.router
                         .eligible_when_idle(id, job)
                         .then(|| (score(i, tier), i, until))
@@ -203,15 +288,11 @@ impl State {
             } else {
                 reservations += 1;
             }
-            self.policy.reserved.insert(
-                id.clone(),
-                Reservation {
-                    lane: (*lane).to_owned(),
-                    cursor: job.cursor,
-                    until_ms: until,
-                    seen_ms: now,
-                },
-            );
+            worker.reserved = Some(Reservation {
+                lane: (*lane).to_owned(),
+                cursor: job.cursor,
+                until_ms: until,
+            });
             guards.insert(id.as_str(), (head_rank, until));
         }
 
@@ -283,6 +364,39 @@ mod tests {
     }
 
     #[test]
+    fn whole_ceiling_expires_and_resets_on_capacity_profile_or_boot_change() {
+        let tier = MemoryTier::T2_32G;
+        let mut worker = WorkerPlan::default();
+        let mut offer = Demand {
+            worker_id: "w".into(),
+            trusted: false,
+            filters: vec![],
+            memory_cap_mb: 3072,
+            idle_cap_mb: 16_384,
+            memory_class: Some(MemoryClass::Split),
+            active_leases: 1,
+            slots: 4,
+        };
+        worker.heartbeat(1, tier, 32_768, 16_384);
+        worker.observe(Some(MemoryClass::Whole), 13_260, 0);
+        worker.heartbeat(1, tier, 32_768, 16_384);
+        worker.observe(offer.memory_class, offer.memory_cap_mb, WHOLE_TTL_MS - 1);
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS - 1), 13_260);
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS), 16_384);
+        worker.observe(Some(MemoryClass::Whole), 13_260, WHOLE_TTL_MS);
+        worker.observe(Some(MemoryClass::Whole), 15_360, WHOLE_TTL_MS);
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS), 15_360);
+        offer.memory_class = None;
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS), 16_384);
+        offer.memory_class = Some(MemoryClass::Split);
+        worker.heartbeat(2, tier, 32_768, 16_384);
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS), 16_384);
+        worker.observe(Some(MemoryClass::Whole), 13_260, WHOLE_TTL_MS);
+        worker.heartbeat(2, tier, 36_864, 16_384);
+        assert_eq!(worker.idle_cap(&offer, WHOLE_TTL_MS), 16_384);
+    }
+
+    #[test]
     fn reserve_first_sufficient_release_or_drain_for_exclusive_work() {
         let mut offer = Demand {
             worker_id: "w".into(),
@@ -297,15 +411,24 @@ mod tests {
         let mut job = JobDemand::new(Arc::new(Closure::empty()), MemoryTier::T2_32G);
         let leases = [(31_000, 4096), (91_000, 4096), (110_000, 4096)];
         job.peak_ram_mb = 12_288;
-        assert_eq!(horizon(&offer, &job, &leases, 1000), Some(91_000));
+        assert_eq!(
+            horizon(&offer, offer.idle_cap_mb, &job, &leases, 1000),
+            Some(91_000)
+        );
         assert!(finishes_by(1_000, 30, 91_000));
         assert!(finishes_by(1_000, 90, 91_000));
         assert!(!finishes_by(1_001, 90, 91_000));
         assert!(!finishes_by(1_000, 180, 91_000));
         assert!(!finishes_by(u64::MAX, u32::MAX, u64::MAX));
         offer.memory_class = Some(MemoryClass::Split);
-        assert_eq!(horizon(&offer, &job, &leases, 1000), Some(110_000));
+        assert_eq!(
+            horizon(&offer, offer.idle_cap_mb, &job, &leases, 1000),
+            Some(110_000)
+        );
         job.peak_ram_mb += 4097;
-        assert_eq!(horizon(&offer, &job, &leases, 1000), None);
+        assert_eq!(
+            horizon(&offer, offer.idle_cap_mb, &job, &leases, 1000),
+            None
+        );
     }
 }

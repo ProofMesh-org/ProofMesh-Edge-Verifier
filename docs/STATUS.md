@@ -1,6 +1,12 @@
 # 当前状态
 
-## PR-S4 边缘调度（2026-12-30）
+## PR-S4 二轮修正（2026-12-30）
+
+本地 Linux 上，`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --locked -p pmev-store -p pmev-server` 通过。服务端 348 项通过、20 项默认忽略，存储层 189 项通过，合计 0 项失败。临时 SQLite 库实读 `user_version = 7`，本轮未改表结构、迁移或协议。
+
+回环 HTTP 测试通过 `/v1/enqueue-lean` 提交全部任务。300 秒作业持有 120 秒租约时，180 秒叶子能回填，另一份 300 秒作业在续租前后都不能回填。另用两台模拟 T2 节点分别探测 13,260 MiB 的整额额度，面对 15,360 MiB 作业各连续两轮填满四个分槽，整额报价升到 15,360 MiB 后立即领到该作业。Host 身份和领单客户端为模拟，使用真实中心与 SQLite，分槽测试通过暂缓作业释放租约。未测物理机、真实 Lean 耗时或旧二进制退版。全工作区测试数据见下方初版记录。
+
+## PR-S4 边缘调度初版（2026-12-30）
 
 本地 Linux 上，`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo run --locked -p xtask -- check-layers` 均通过。`cargo test --workspace --locked` 共 1,284 项通过，0 项失败，69 项默认忽略。其中 `pmev-store` 189 项通过，`pmev-server` 345 项通过、20 项忽略。临时库实读 `user_version = 7`，未修改建表或迁移文件。
 

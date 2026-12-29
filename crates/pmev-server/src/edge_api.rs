@@ -1982,7 +1982,11 @@ async fn claim(
         // The next heartbeat brings the new profile.
         return Err(EdgeError::busy(5));
     }
-    let idle_cap_mb = memory_cap_mb(&profile, profile.total_ram_mb);
+    // The validated profile only bounds a future idle offer. The scheduler
+    // narrows this ceiling with observed Whole probes for Split placement.
+    let idle_cap_mb = profile
+        .sandbox_cap_ram_mb
+        .min(profile.memory_tier.sandbox_ram_mb());
     let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
     // Capability negotiation only. Authentication and lane permissions still
     // apply even for workers that explicitly opt in.

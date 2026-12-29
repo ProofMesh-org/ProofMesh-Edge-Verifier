@@ -857,7 +857,7 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         est_peak_ram_mb: 3072,
         ..JobSchedule::default()
     };
-    rig.enqueue("running", "env-a", "other", light(180));
+    rig.enqueue("running", "env-a", "other", light(90));
     let running = rig.claim(&worker, "running").unwrap().lease.lease_ref();
     rig.store
         .start(&running, &worker.worker_id, 90_000, rig.now())

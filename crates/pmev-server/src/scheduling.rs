@@ -322,7 +322,9 @@ impl State {
         if now_ms.saturating_sub(self.evicted_ms) >= EVICT_INTERVAL_MS {
             self.evicted_ms = now_ms;
             self.policy.sweep(now_ms);
-            self.router.evict_stale(now_ms, MAX_SILENCE_MS);
+            for worker in self.router.evict_stale(now_ms, MAX_SILENCE_MS) {
+                self.policy.forget(&worker);
+            }
             let router = &self.router;
             self.central
                 .retain(|worker, _| router.spec(worker).is_some());
@@ -542,7 +544,11 @@ impl Scheduler {
         let (silent, passed, need_baseline, due) = {
             let mut state = self.state();
             state.admit(&record, trusted, now_ms);
-            state.router.set_in_flight(worker_id, active);
+            if state.router.set_in_flight(worker_id, active) {
+                state
+                    .policy
+                    .heartbeat(&record.profile, request.cache.incarnation);
+            }
             let mut passed = None;
             if let Some(response) = &request.custody_response {
                 if let Some(nonce) = hash_of(&response.nonce) {
@@ -854,7 +860,11 @@ impl Scheduler {
                 state.router.touch(id, now_ms);
                 state.router.set_slots(id, seeker.slots.clamp(1, MAX_SLOTS));
                 state.router.set_in_flight(id, seeker.active_leases);
-                state.router.set_offer(id, offer);
+                // A Whole probe is useful even when the queue is empty or
+                // the node cannot take any of its jobs.
+                if state.router.set_offer(id, offer) {
+                    state.policy.observe(seeker.demand, now_ms);
+                }
             }
             silent
         };

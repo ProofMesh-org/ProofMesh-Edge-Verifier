@@ -30,7 +30,7 @@ use crate::{
     quorum_repo::has_quorum,
 };
 use pmev_contract::{
-    edge_v2::{LeaseRef, SubmitDisposition},
+    edge_v2::{LeaseRef, SubmitDisposition, MAX_EDGE_TIMEOUT_SECS},
     pm_v1::{
         format_lease_id, is_valid_identifier, is_valid_lease_id, is_valid_sha256_hex,
         is_valid_worker_id, DraftResult, EnqueueAck, EnqueueStatus, ExecutionLease, FailureClass,
@@ -2012,8 +2012,10 @@ impl Store {
     }
 
     /// One indexed snapshot per nonempty plan, independent of lease history.
-    /// Use the earlier of expiry and the execution estimate. Setup, renewals
-    /// and upload grace must not buy more time for a backfill.
+    /// Expiry fences liveness, but the renewable lease can be much shorter
+    /// than the execution budget. Anchor the estimate to start (or claim
+    /// during setup), with the live expiry as a floor. The planner pins
+    /// the first reservation so later renewals cannot extend the window.
     pub fn active_allocations(&self, now_ms: u64) -> Result<Vec<ActiveAllocation>> {
         let now = int(now_ms)?;
         self.read_single(|conn| {
@@ -2030,11 +2032,11 @@ impl Store {
             let mut active = Vec::new();
             while let Some(r) = rows.next()? {
                 let start = uint(r.get(3)?);
-                let timeout = u64::from(small(r.get(4)?)) * 1_000;
+                let timeout = u64::from(small(r.get(4)?).min(MAX_EDGE_TIMEOUT_SECS)) * 1_000;
                 active.push(ActiveAllocation {
                     worker_id: r.get(0)?,
                     memory_cap_mb: small(r.get(1)?),
-                    release_ms: uint(r.get(2)?).min(start.saturating_add(timeout)),
+                    release_ms: uint(r.get(2)?).max(start.saturating_add(timeout)),
                     submitter_member_id: r.get(5)?,
                     canary: r.get(6)?,
                 });
