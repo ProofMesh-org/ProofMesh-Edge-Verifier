@@ -797,7 +797,7 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     let capacity_reports = metrics.capacity_reports();
     capacity_reports.report(
         "capacity-worker",
-        report,
+        report.clone(),
         vec!["L1".into(), "L1_MATHLIB".into()],
         true,
         now_ms(),
@@ -843,7 +843,7 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     );
     assert_capacity(&read_stats(&host).await, 0, 4, 0, 4);
 
-    for index in 0..4 {
+    for index in 0..8 {
         let id = format!("capacity-{index}");
         let payload = serde_json::from_value(payload(&id)).unwrap();
         store
@@ -929,6 +929,66 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     }
     assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
 
+    capacity_reports.report(
+        "capacity-worker",
+        report.clone(),
+        vec!["L1".into(), "L1_MATHLIB".into()],
+        true,
+        now_ms().saturating_sub(31_000),
+    );
+    let expired = read_stats(&host).await;
+    assert_eq!(expired["available_slots"], 0);
+    assert_eq!(expired["available_trusted_slots"], 0);
+    assert_eq!(expired["available_draft_slots"], 0);
+    assert_eq!(expired["capacity_partial"], true);
+    assert_eq!(
+        expired["workers"][0]["capacity_reason"],
+        "heartbeat_expired"
+    );
+    capacity_reports.report(
+        "capacity-worker",
+        report.clone(),
+        vec!["L1".into(), "L1_MATHLIB".into()],
+        true,
+        now_ms(),
+    );
+    assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
+
+    capacity_reports.set_center_draining("capacity-worker", true);
+    let center_draining = read_stats(&host).await;
+    assert_eq!(center_draining["available_slots"], 0);
+    assert_eq!(center_draining["workers"][0]["capacity_reason"], "draining");
+    capacity_reports.set_center_draining("capacity-worker", false);
+    assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
+
+    // A worker that explicitly reports a local admission block contributes no
+    // available slots, and restoring the same report restores exactly the
+    // original four-slot total.
+    for reason in ["paused", "draining", "insufficient_memory"] {
+        let mut blocked = small_capacity_report(4, 4, 0, 0, reason);
+        blocked.capabilities = ["lean4:l1".to_owned(), "lean4:l1-draft".to_owned()].into();
+        capacity_reports.report(
+            "capacity-worker",
+            blocked,
+            vec!["L1".into(), "L1_MATHLIB".into()],
+            true,
+            now_ms(),
+        );
+        let blocked_stats = read_stats(&host).await;
+        assert_eq!(blocked_stats["available_slots"], 0, "{reason}");
+        assert_eq!(blocked_stats["available_trusted_slots"], 0, "{reason}");
+        assert_eq!(blocked_stats["available_draft_slots"], 0, "{reason}");
+        assert_eq!(blocked_stats["workers"][0]["capacity_reason"], reason);
+        capacity_reports.report(
+            "capacity-worker",
+            report.clone(),
+            vec!["L1".into(), "L1_MATHLIB".into()],
+            true,
+            now_ms(),
+        );
+        assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
+    }
+
     // The pool summary counts the complete owner set, even after both the
     // SQL detail sample and the response byte limit trim worker rows.
     let now = now_ms();
@@ -980,8 +1040,69 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     assert_eq!(stats["trusted_workers"], 2_002);
     assert_eq!(stats["capacity_partial"], false);
     assert_eq!(stats["workers_truncated"], true);
+    assert_eq!(stats["worker_details_truncated"], true);
+    assert_eq!(stats["worker_details_total"], 2_002);
+    assert!(stats["worker_details_returned"].as_u64().unwrap() < 2_002);
+    assert!(matches!(
+        stats["worker_details_truncation_reason"].as_str(),
+        Some("row_limit") | Some("byte_limit")
+    ));
     assert!(stats["workers"].as_array().unwrap().len() < 2_002);
     task.abort();
+}
+
+fn small_capacity_report(
+    configured_slots: u16,
+    effective_slots: u16,
+    active_slots: u16,
+    available_slots: u16,
+    capacity_reason: &str,
+) -> CapacityReport {
+    CapacityReport {
+        configured_slots,
+        effective_slots,
+        active_slots,
+        available_slots,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: ["leanprover/lean4:v4.36.0".to_owned()].into(),
+        private_packs: false,
+        capacity_reason: capacity_reason.into(),
+    }
+}
+
+#[test]
+fn stats_contract_sample_is_checked_in_and_has_the_v1_shape() {
+    let sample: Value = serde_json::from_str(include_str!("../../../docs/stats-v1.json")).unwrap();
+    let object = sample.as_object().unwrap();
+    for key in [
+        "max_concurrency",
+        "available_slots",
+        "available_trusted_slots",
+        "available_draft_slots",
+        "capacity_partial",
+        "historical_counters",
+        "worker_details_total",
+        "worker_details_returned",
+        "worker_details_truncated",
+        "lanes",
+        "workers",
+    ] {
+        assert!(object.contains_key(key), "sample is missing {key}");
+    }
+    assert_eq!(sample["historical_counters"], "uncollected");
+    assert!(sample
+        .get("lanes")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|lane| {
+            lane.get("lane_id").is_some()
+                && lane.get("formal_queued").is_some()
+                && lane.get("formal_leased").is_some()
+                && lane.get("draft_queued").is_some()
+                && lane.get("draft_leased").is_some()
+        }));
 }
 
 #[test]

@@ -195,6 +195,24 @@ fn heartbeat() -> HeartbeatRequest {
     }
 }
 
+#[test]
+fn legacy_heartbeat_body_stays_compatible_with_the_capacity_extension() {
+    let encoded = heartbeat().encode().unwrap();
+    let value: Value = serde_json::from_slice(&encoded).unwrap();
+    assert!(value.get("capacity").is_none());
+    assert_eq!(HeartbeatRequest::decode(&encoded).unwrap(), heartbeat());
+
+    // The extension is negotiated in a header, so a strict legacy body reader
+    // continues to accept it. Adding the extension to the JSON body remains a
+    // protocol error and cannot silently change the legacy interpretation.
+    let mut extended = value.as_object().unwrap().clone();
+    extended.insert(
+        "capacity".into(),
+        json!({"configured_slots": 4, "effective_slots": 4}),
+    );
+    assert!(HeartbeatRequest::decode(&serde_json::to_vec(&extended).unwrap()).is_err());
+}
+
 fn claim() -> ClaimRequest {
     ClaimRequest {
         protocol_version: 2,

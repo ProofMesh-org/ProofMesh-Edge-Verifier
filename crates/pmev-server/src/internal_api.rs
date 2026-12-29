@@ -33,7 +33,7 @@ use pmev_store::{
     PRIORITY_NORMAL,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, Semaphore};
@@ -151,15 +151,22 @@ pub struct ReportedCapacity {
     pub effective_kinds: Vec<String>,
     pub trusted: bool,
     pub expires_at_ms: u64,
+    pub expired: bool,
+    /// A center-side drain takes effect immediately, while the worker's next
+    /// heartbeat may still be in flight. Keep it separate from the worker's
+    /// own reason so a stale `ok` report cannot add headroom after drain.
+    pub center_draining: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct CapacityReports {
     entries: Arc<Mutex<HashMap<String, ReportedCapacity>>>,
+    expired_workers: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CapacityReports {
     const LEASE_MS: u64 = 30_000;
+    const RETAIN_EXPIRED_MS: u64 = 5 * 60_000;
 
     pub fn report(
         &self,
@@ -177,8 +184,25 @@ impl CapacityReports {
                 effective_kinds,
                 trusted,
                 expires_at_ms: now_ms.saturating_add(Self::LEASE_MS),
+                center_draining: false,
+                expired: false,
             },
         );
+        self.expired_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(worker_id);
+    }
+
+    pub fn set_center_draining(&self, worker_id: &str, draining: bool) {
+        if let Some(entry) = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(worker_id)
+        {
+            entry.center_draining = draining;
+        }
     }
 
     pub fn clear(&self, worker_id: &str) {
@@ -186,6 +210,17 @@ impl CapacityReports {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(worker_id);
+        self.expired_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(worker_id);
+    }
+
+    pub fn expired(&self, worker_id: &str) -> bool {
+        self.expired_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(worker_id)
     }
 
     pub fn get(&self, worker_id: &str, now_ms: u64) -> Option<ReportedCapacity> {
@@ -194,7 +229,13 @@ impl CapacityReports {
             .get(worker_id)
             .is_some_and(|entry| entry.expires_at_ms <= now_ms)
         {
-            entries.remove(worker_id);
+            if let Some(entry) = entries.get_mut(worker_id) {
+                entry.expired = true;
+            }
+            self.expired_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(worker_id.to_owned());
             return None;
         }
         entries.get(worker_id).cloned()
@@ -202,8 +243,29 @@ impl CapacityReports {
 
     pub fn snapshot(&self, now_ms: u64) -> HashMap<String, ReportedCapacity> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, entry| entry.expires_at_ms > now_ms);
-        entries.clone()
+        entries.retain(|_, entry| {
+            entry.expires_at_ms.saturating_add(Self::RETAIN_EXPIRED_MS) > now_ms
+        });
+        {
+            let mut expired = self
+                .expired_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            expired.extend(
+                entries
+                    .iter()
+                    .filter(|(_, entry)| entry.expires_at_ms <= now_ms)
+                    .map(|(worker_id, _)| worker_id.clone()),
+            );
+        }
+        entries
+            .iter()
+            .map(|(worker_id, entry)| {
+                let mut entry = entry.clone();
+                entry.expired = entry.expires_at_ms <= now_ms;
+                (worker_id.clone(), entry)
+            })
+            .collect()
     }
 }
 
@@ -231,6 +293,9 @@ pub struct LaneState {
     status_waiters: Arc<StatusWaiters>,
     /// Bounds concurrent `/v1/status` long-polls per lane.
     long_poll_slots: Semaphore,
+    /// Stable pool ordering used by `/v1/stats` to expose every lane's queue
+    /// counts without making the lane selected by the URL special.
+    lane_ids: Vec<String>,
     /// Exits parked `/v1/status` long-polls immediately on server shutdown.
     shutdown: watch::Receiver<bool>,
 }
@@ -300,6 +365,7 @@ impl LaneState {
             settle,
             status_waiters,
             long_poll_slots: Semaphore::new(MAX_STATUS_LONG_POLLS),
+            lane_ids: lanes.iter().map(|lane| lane.id.clone()).collect(),
             shutdown,
         })
     }
@@ -758,6 +824,9 @@ struct WorkerRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     capacity_expires_at: Option<u64>,
     jobs_reported: bool,
+    /// Completion history is not persisted by this API. Keep this explicit so
+    /// consumers do not interpret the zero canary counters as collected data.
+    historical_counters: &'static str,
     canary_passed: u64,
     canary_failed: u64,
     quarantined: bool,
@@ -788,8 +857,25 @@ struct StatsAnswer {
     queued_draft_jobs: u64,
     leased_jobs: u64,
     jobs_reported: bool,
+    historical_counters: &'static str,
     workers_truncated: bool,
+    worker_details_total: u64,
+    worker_details_returned: u64,
+    worker_details_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_details_truncation_reason: Option<&'static str>,
+    lanes: Vec<LaneSummary>,
     workers: Vec<WorkerRow>,
+}
+
+#[derive(Serialize)]
+struct LaneSummary {
+    lane_id: String,
+    formal_queued: u64,
+    formal_leased: u64,
+    draft_queued: u64,
+    draft_leased: u64,
+    active_jobs: u64,
 }
 
 async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
@@ -811,7 +897,19 @@ async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError> {
                 )
                 .map_err(store_error)?;
             let capacities = reader.metrics.capacity_reports().snapshot(now);
-            encode_stats(stats_answer(&reader, stats, now, &capacities))
+            let mut lanes = Vec::with_capacity(reader.lane_ids.len());
+            for lane_id in &reader.lane_ids {
+                let lane_stats = reader.store.lane_stats(lane_id, now).map_err(store_error)?;
+                lanes.push(LaneSummary {
+                    lane_id: lane_id.clone(),
+                    formal_queued: lane_stats.formal.queued,
+                    formal_leased: lane_stats.formal.leased,
+                    draft_queued: lane_stats.draft.queued,
+                    draft_leased: lane_stats.draft.leased,
+                    active_jobs: lane_stats.active_by_worker.values().sum(),
+                });
+            }
+            encode_stats(stats_answer(&reader, stats, now, &capacities, lanes))
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
@@ -824,11 +922,15 @@ fn stats_answer(
     stats: HostStats,
     now: u64,
     capacities: &HashMap<String, ReportedCapacity>,
+    lanes: Vec<LaneSummary>,
 ) -> StatsAnswer {
-    let capacity_partial = stats
-        .capacity_workers
-        .iter()
-        .any(|worker| worker.owned && worker.ready && !capacities.contains_key(&worker.worker_id));
+    let capacity_partial = stats.capacity_workers.iter().any(|worker| {
+        worker.owned
+            && worker.ready
+            && capacities
+                .get(&worker.worker_id)
+                .is_none_or(|capacity| capacity.expired)
+    });
     let mut capacity_known = false;
     let mut max_concurrency = 0u64;
     let mut free_slots = 0u64;
@@ -856,17 +958,17 @@ fn stats_answer(
             .iter()
             .any(|kind| kind != LeanLane::L1Draft.name());
         draft_workers += u64::from(has_draft);
-        if capacity.effective_kinds.is_empty() {
-            continue;
-        }
         let max = capacity
             .report
             .effective_slots
             .min(worker.cpu_logical_cores.clamp(1, 16));
         let max = u64::from(max);
+        max_concurrency = max_concurrency.saturating_add(max);
+        if capacity.effective_kinds.is_empty() {
+            continue;
+        }
         let free = reported_free(capacity, worker.active_lease_count, max);
         let formal_limited = lane.metrics.formal_limited(&worker.member_id);
-        max_concurrency = max_concurrency.saturating_add(max);
         if (capacity.trusted && has_trusted_kind && !formal_limited) || has_draft {
             free_slots = free_slots.saturating_add(free);
         }
@@ -921,7 +1023,13 @@ fn stats_answer(
         queued_draft_jobs: stats.draft.queued,
         leased_jobs: stats.formal.leased + stats.draft.leased,
         jobs_reported: false,
+        historical_counters: "uncollected",
         workers_truncated,
+        worker_details_total: stats.total_workers,
+        worker_details_returned: rows.len() as u64,
+        worker_details_truncated: workers_truncated,
+        worker_details_truncation_reason: workers_truncated.then_some("row_limit"),
+        lanes,
         workers: rows,
     }
 }
@@ -934,7 +1042,7 @@ fn center_capacity(worker: &WorkerRecord, capacity: &ReportedCapacity) -> u16 {
 }
 
 fn reported_free(capacity: &ReportedCapacity, active_leases: u64, max: u64) -> u64 {
-    if capacity.effective_kinds.is_empty() {
+    if capacity.center_draining || capacity.expired || capacity.effective_kinds.is_empty() {
         return 0;
     }
     let newly_active = active_leases.saturating_sub(u64::from(capacity.report.active_slots));
@@ -1000,7 +1108,11 @@ fn worker_row(
         }
     });
     let capacity_reason = known_capacity.map(|capacity| {
-        if formal_limited && has_trusted_kind {
+        if capacity.expired {
+            "heartbeat_expired".to_owned()
+        } else if capacity.center_draining {
+            "draining".to_owned()
+        } else if formal_limited && has_trusted_kind {
             "formal_limited".to_owned()
         } else if effective_kinds.is_empty() {
             "no_effective_kind".to_owned()
@@ -1041,6 +1153,7 @@ fn worker_row(
         capacity_expires_at: known_capacity.map(|capacity| capacity.expires_at_ms / 1_000),
         // This server does not maintain complete per-worker completion history.
         jobs_reported: false,
+        historical_counters: "uncollected",
         canary_passed: worker.canary_passed.into(),
         canary_failed: worker.canary_failed.into(),
         quarantined,
@@ -1060,7 +1173,10 @@ fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
             return Err(ApiError::INTERNAL);
         }
         answer.workers_truncated = true;
+        answer.worker_details_truncated = true;
+        answer.worker_details_truncation_reason = Some("byte_limit");
         let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
         answer.workers.truncate(keep.min(answer.workers.len() - 1));
+        answer.worker_details_returned = answer.workers.len() as u64;
     }
 }

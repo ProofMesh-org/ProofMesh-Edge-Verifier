@@ -25,6 +25,12 @@
 - `pmev-worker status` 中 `slots` 为配置值，`effective_slots` 为 CPU 允许的槽位上限，`lean_threads` 为实际每份线程数，`reserved_memory_mb` 是预留量。心跳和本地状态的 `sandbox_slots_free` 还考虑剩余内存。`resource_constraint` 为 `memory_bound`、`thread_bound`、`single_slot_whole_budget` 或 `null`，当前仅写本地状态，留给容量接口使用。
 - 先升级中心，再升级 worker。旧中心会忽略新的领单过滤头，无法按轻重任务区分报价。升级前已排队的任务保留入队时的内存估计。
 
+### 心跳混合部署
+
+`/edge/v2/heartbeat` 的基础 JSON 保持旧字段和严格解析。容量扩展通过 `x-pmev-capacity-report` 请求头协商，worker 只在中心返回 `x-pmev-accept-capacity-report: v1` 后发送。旧中心会收到可解析的基础心跳，旧 worker 不发送扩展时中心把容量视为未知，并在 `/v1/stats` 中省略该 worker 的扩展容量字段。容量未知不会被解释成零槽。
+
+旧版 `pm-worker` 使用另一套协议和队列语义，不能直接接入 Edge v2。混合部署时先升级中心，确认扩展协商成功，再逐批升级 `pmev-worker`。回滚时 worker 会在下一次心跳看不到协商响应后停止发送扩展头，基础心跳和 Host v1 `/v1/stats` 继续可用。
+
 ## 常规测试
 
 ```

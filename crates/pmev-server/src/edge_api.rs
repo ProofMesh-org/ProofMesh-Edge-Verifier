@@ -1848,6 +1848,7 @@ async fn claim(
             let now = now_ms();
             let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
             let capacity = capacity_reports.get(&worker_id, now);
+            let expired_capacity = capacity_reports.expired(&worker_id);
             let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
             let invalid = store.invalid_certificates(&member_id, since)?;
             let pending_certs = store.pending_certificates(&member_id)?;
@@ -1862,10 +1863,33 @@ async fn claim(
                     .faults
                     .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
+            let active = store.active_leases(&worker_id, now)?;
             let cpu_slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let slots = capacity.map_or(cpu_slots, |capacity| {
-                cpu_slots.min(u32::from(capacity.report.effective_slots))
-            });
+            let slots = if expired_capacity {
+                0
+            } else {
+                capacity.map_or(cpu_slots, |capacity| {
+                    let effective = cpu_slots.min(u32::from(capacity.report.effective_slots));
+                    // The worker report is a snapshot. Discount leases acquired
+                    // after that snapshot, then use the remaining reported offer
+                    // as the center-side safety ceiling. This prevents a paused,
+                    // draining, or memory-starved worker from receiving a new
+                    // lease while retaining the independent CPU ceiling.
+                    let newly_active =
+                        u64::from(active).saturating_sub(u64::from(capacity.report.active_slots));
+                    let available =
+                        if capacity.center_draining || capacity.report.capacity_reason != "ok" {
+                            0
+                        } else {
+                            u64::from(capacity.report.available_slots).saturating_sub(newly_active)
+                        };
+                    effective.min(
+                        u64::from(active)
+                            .saturating_add(available)
+                            .min(u64::from(u32::MAX)) as u32,
+                    )
+                })
+            };
             let in_slow_or_cooldown =
                 invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
             // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
@@ -1896,7 +1920,6 @@ async fn claim(
             } else {
                 BASE_MAX_PENDING_CERTS
             };
-            let active = store.active_leases(&worker_id, now)?;
             Ok((
                 record,
                 active,

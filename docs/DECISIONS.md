@@ -562,3 +562,11 @@ D58 的测试机使用 `|/wsl-capture-crash %t %E %p %s`。一份 `leanchecker` 
 计划书第 6 章设想发送公共签名 `.olean`。当前没有跨机器字节兼容性结论，选择下发中心批准的定义源码、封口源码和公共产物摘要。Worker 在沙箱按拓扑顺序重编比对，额外侧车一律拒绝。中心保留原始定义和证明做完整闭包核验。未结作业同时绑定基座包版本，旧租约不能跨版本重解释。
 
 真实联调发现文件和标准输入生成的私有声明前缀不同。中心和 Worker 统一使用清单里的完整模块名，冻结题面按精确私有名称匹配。拒绝通过后缀、证书自报模块名或重试另一种名称完成匹配。常规单定理守卫与题面锁入口不变。见 [DAG 接线和实测](DAG_L2.md)。
+
+## D62　容量统计以同一快照去重并显式标记未知数据
+
+Issue #30 的容量字段继续通过可选的心跳头协商，避免向 `deny_unknown_fields` 的旧 Edge v2 JSON 增加字段。没有扩展头或容量租约过期时，中心保留独立的 CPU 与待审证书安全上限，但 `/v1/stats` 不把未知容量伪装成零或一个空闲槽。
+
+中心根据 Worker 报告的 `effective_slots`、`available_slots`、活动租约和本地安全上限计算可接槽位。Worker 详情按 `worker_id` 去重，`effective_kinds` 是能力集合，当前 `capability` 和 `environment_id` 仍表示所属 lane。存储层的 `total_slots` 只表示已经被真实租约占用的槽位，空闲容量由协商报告补足。这样同一节点跨 lane 切换时不会因为两个 lane 各自添加一个空闲槽而放大池容量。
+
+`/v1/stats` 增加完整 lane 队列摘要、行数与字节裁剪的返回数量和原因，以及 `historical_counters: "uncollected"`。这些字段是向后兼容的附加字段，既有 Host 字段和 `jobs_reported` 保留。
