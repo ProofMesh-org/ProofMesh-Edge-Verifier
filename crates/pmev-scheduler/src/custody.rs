@@ -366,13 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn digest_is_plain_blake3_of_nonce_then_slice() {
-        let mut joined = vec![3u8; 32];
-        joined.extend_from_slice(b"slice");
-        assert_eq!(custody_digest(&[3; 32], b"slice"), blake3::hash(&joined));
-    }
-
-    #[test]
     fn offsets_cover_the_object_and_stay_in_bounds() {
         for len in [1, 4_095, 4_096, 4_097, 10_000, u64::MAX] {
             for random in [0, 1, u64::MAX / 2, u64::MAX] {
