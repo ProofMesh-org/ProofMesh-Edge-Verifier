@@ -2,6 +2,8 @@
 
 边缘节点的源码在 `crates/pmev-worker`。`loop_runner.rs` 负责领单、续租和提交，`lean_engine.rs` 负责取包、拼工作区和运行 Lean，`verdict.rs` 把 Lean 的输出归类为结果。自升级见 `deploy/release/README.md`。
 
+如果矿机显示在线却接不到任务，先看 [离线体检和排查方法](diagnose.md)。`pmev-worker diagnose` 只读取本机资料，保留原有 `status` 和 `self-check` 的用途。
+
 ## 从旧 Verifier 迁移槽位和线程
 
 在 worker 的 JSON 配置文件里设置以下字段，再重启进程。worker 不读取旧环境变量。

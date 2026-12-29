@@ -3,6 +3,7 @@
 
 mod client;
 mod config;
+mod diagnostics;
 mod host;
 mod kproof_exporter;
 mod lean_engine;
@@ -44,6 +45,8 @@ const USAGE: &str = "\
   enroll        从标准输入读取访问令牌并保存为仅本人可读的文件
   start         连接中心并执行任务
   status        显示最近一次心跳时的状态
+  diagnose      离线体检，解释本机配置和历史接单能力
+                指定配置时请用本地 .json 文件的绝对路径，此时跳过历史记录
   benchmark     在沙箱里试运行每个工具链，报告耗时与峰值内存
   cache-clean   清空本地依赖缓存（需先停止 worker）
   upgrade       检查并安装已签名的新版本
@@ -57,7 +60,15 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 type Outcome = Result<(), String>;
 
 fn main() -> ExitCode {
-    match dispatch(std::env::args().skip(1).collect()) {
+    // args() 遇到无法解码的路径会 panic 并可能把原文写到终端。
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "无法识别命令行参数的文字编码".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>();
+    match args.and_then(dispatch) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("pmev-worker: {message}");
@@ -76,6 +87,9 @@ fn dispatch(args: Vec<String>) -> Outcome {
     if command == "help" {
         println!("{USAGE}");
         return Ok(());
+    }
+    if command == "diagnose" {
+        return diagnostics::run(config.as_deref());
     }
     #[cfg(target_os = "linux")]
     if matches!(command.as_str(), "start" | "benchmark") {
