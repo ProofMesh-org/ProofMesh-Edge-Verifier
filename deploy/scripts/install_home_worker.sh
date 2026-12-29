@@ -26,6 +26,29 @@ readonly MAX_COMPONENT_BYTES=$((512 * 1024 * 1024))
 readonly DISK_MARGIN=$((256 * 1024 * 1024))
 readonly SERVICE="pmev-worker.service"
 staging=""
+staging_ready=no
+operation=安装
+step=检查参数
+service_mode=none
+show_start=yes
+
+# 命令和重定向的错误可能含路径、代理或凭据。只把脚本自己的提示送到原输出流。
+output_failure=0
+exec {report_out}>&1 {report_err}>&2 >/dev/null 2>&1
+say() { printf '%s\n' "$@" >&"$report_out" || output_failure=$?; }
+warn() { printf '%s\n' "$@" >&"$report_err" || :; }
+
+# 原有的提示写入失败时，在同一步停止。错误汇总则不能覆盖原始退出码。
+notice() {
+  printf '%s\n' "$@" >&"$report_err" || { local code=$?; step=显示操作进度; exit "$code"; }
+}
+
+check_output() {
+  if ((output_failure != 0)); then
+    step=显示操作进度
+    exit "$output_failure"
+  fi
+}
 
 usage() {
   cat <<'EOF'
@@ -37,33 +60,78 @@ usage() {
   --version VERSION  核对程序自报的版本
   --component 角色,LEAN版本,SHA256,来源
                      一起安装的附件，来源是本地文件或 https:// 地址；与 --url 或 --file 同用，可重复。
-                     正式档任务需要 kproof-export，没有它只接草稿任务
-  --proxy URL        为下载和 systemd 用户服务配置代理，如 http://127.0.0.1:7890
+                     正式验证需要可用的 kproof-export，也可在配置中单独指定
+  --proxy URL        为下载和 systemd 用户服务配置代理
                      服务使用 pmev-worker.service.d/proxy.conf。请勿传入敏感凭据
   --server-url URL   首次写入中心边缘地址（HTTPS），须与 --toolchain 同用
   --toolchain 名称=目录
-                     例如 leanprover/lean4:v4.36.0=/opt/lean。已有配置不会被覆盖
+                     Lean 名称与安装目录。已有配置不会被覆盖
   --no-service       不安装 systemd 用户服务
   --skip-capability-check
-                     缺少沙箱所需的系统能力时仍安装；worker 在补齐之前不会执行任务
-  --uninstall        停止服务并删除程序，保留凭据、状态和缓存
-  --purge            与 --uninstall 同用，连同凭据、状态和缓存一起删除
+                     系统能力预检失败时仍继续安装，实际运行条件待确认
+  --uninstall        尝试停止服务并删除程序，保留配置、凭据、状态、缓存和代理设置
+  --purge            与 --uninstall 同用，清理默认目录中的上述数据和服务代理设置
   --help             显示本说明
 
-下载中断后重新运行会接着下载。
-节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。
+下载中断后重新运行可尝试续传。服务器不支持时会重新下载。
+新配置默认关闭节点互传（P2P）。旧配置沿用原设置，开启后其他节点可看到本机公网 IP。
 EOF
 }
 
 die() {
-  printf '错误：%s\n' "$*" >&2
+  warn "错误：$*"
   exit 1
 }
 
-cleanup() {
-  if [[ -n $staging ]]; then
-    rm -rf -- "$staging"
+next_steps() {
+  say 'PMEV 安装结果' '中心授权、后台运行、隔离条件和接单能力均待确认。' \
+    '新配置默认关闭节点互传（P2P）。旧配置沿用原设置，开启后其他节点可看到本机公网 IP。' \
+    '请先查看本次安装的程序支持哪些命令：' \
+    '  "$HOME/.local/share/pmev-worker/bin/pmev-worker" help' \
+    '只有帮助列出 diagnose 时，才把上面的 help 换成 diagnose 做离线体检。跑分会实际运行工具。'
+  if [[ $show_start == yes && $service_mode != none ]]; then
+    say '请先核对配置和身份。只有确认需要登记时，才按帮助用 enroll 交互输入令牌。' \
+      '请用私密终端，输入时可能显示令牌。粘贴后回车，再在空行按 Ctrl+D 结束输入。' \
+      '确认隔离条件满足、没有其他实例在运行后，如需启动可执行：'
+    if [[ $service_mode == enabled ]]; then
+      say '  systemctl --user start pmev-worker.service'
+    else
+      say '  systemd-run --user --scope -p Delegate=yes -- "$HOME/.local/share/pmev-worker/bin/pmev-worker" start'
+    fi
   fi
+}
+
+cleanup() {
+  local code=$?
+  # 初始化配置和写代理各有自己的子进程清理逻辑，只有主进程汇总一次。
+  if ((BASH_SUBSHELL)); then return "$code"; fi
+  # mktemp 成功后才允许清理它返回的目录。主流程已经失败时保留原退出码。
+  if [[ $staging_ready == yes && -n $staging ]]; then
+    rm -rf -- "$staging" || {
+      local cleanup_code=$?
+      warn '暂存目录清理失败，请检查当前用户的目录权限。'
+      if ((code == 0)); then
+        code=$cleanup_code
+        step=清理暂存目录
+      fi
+    }
+  fi
+  if ((code != 0)); then
+    warn "PMEV ${operation}未完成" "中断步骤：$step（退出码 $code）。"
+    case $step in
+      *用户服务*) warn '请先检查 systemd 用户实例和服务设置。后台可能仍在运行旧版，请核对状态，避免重复启动。' ;;
+      *目录* | *写入* | *清理* | *删除* | *权限* | *链接* | *配置* | *附件*)
+        warn '请核对已完成的步骤，检查当前用户的目录权限与磁盘空间。' ;;
+    esac
+    warn '后台运行和中心授权待确认。'
+  elif [[ $operation == 安装 ]]; then
+    next_steps
+  elif [[ $operation == 卸载 ]]; then
+    say 'PMEV 卸载结果' "$removal" \
+      '后台是否停止待确认，进程可能仍在运行。卸载不撤销中心授权，如需撤销请另行处理。'
+  fi
+  if ((code == 0 && output_failure != 0)); then code=$output_failure; fi
+  exit "$code"
 }
 
 have_user_systemd() {
@@ -104,13 +172,15 @@ check_glibc() {
   fi
   if [[ ! $current =~ ^[0-9]+\.[0-9]+$ ]] ||
     [[ $(printf '%s\n' "$required" "$current" | sort -V | head -n 1) != "$required" ]]; then
-    missing "glibc $required 或更新版本（当前 ${current:-未知}）。请使用满足要求的发行版"
+    [[ $current =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || current=未知
+    [[ $required =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || required=未知
+    missing "glibc $required 或更新版本（当前 $current）。请使用满足要求的发行版"
   fi
 }
 
 missing() {
   capabilities_ok=no
-  printf '缺少：%s\n' "$*" >&2
+  warn "预检未通过：$*"
 }
 
 # 沙箱要用到的系统能力。这里只检查并说明原因，不改任何系统设置。
@@ -123,35 +193,37 @@ check_capabilities() {
   release=$(uname -r)
   if [[ ! $release =~ ^([0-9]+)\.([0-9]+) ]] ||
     ((BASH_REMATCH[1] < 5 || (BASH_REMATCH[1] == 5 && BASH_REMATCH[2] < 14))); then
-    missing "Linux 内核 5.14 或更高版本（当前 $release）"
+    missing "需要 Linux 内核 5.14 或更高版本"
   fi
 
   if ! have_user_systemd; then
-    missing "systemd 用户实例，worker 要在 Delegate=yes 的单元里运行（WSL2 在 /etc/wsl.conf 的 [boot] 下设 systemd=true 后重启发行版）"
+    missing "用户服务不可用。请确认 systemd 用户实例和资源委派可用，WSL2 也需要 systemd"
   fi
   if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
-    missing "cgroup v2 统一层级（内核仍在使用 cgroup v1 或混合模式）"
+    missing "无法读取 cgroup v2 控制器列表"
   else
     controllers=$(cat "/sys/fs/cgroup/user.slice/user-$EUID.slice/user@$EUID.service/cgroup.controllers" 2>/dev/null || true)
     if [[ " $controllers " != *" memory "* || " $controllers " != *" pids "* ]]; then
-      missing "委派给当前用户的 memory 和 pids 控制器（现有：${controllers:-无}）"
+      missing "无法确认当前用户已获 memory 和 pids 控制器的委派"
     fi
   fi
 
   # 内核带 psi=0 启动时文件仍在，但读取会失败。
   pressure=$(cat /proc/pressure/memory 2>/dev/null || true)
   if [[ $pressure != some* ]]; then
-    missing "PSI 内存压力统计（内核未编译 CONFIG_PSI，或需要启动参数 psi=1）"
+    missing "无法读取 PSI 内存压力统计"
   fi
 
   if [[ ! -r /sys/kernel/security/lsm ]]; then
-    echo "提示：读不到 /sys/kernel/security/lsm，无法确认 Landlock 是否启用，由 worker 启动时判断。" >&2
+    show_start=no
+    warn '提示：无法确认 Landlock 是否启用，隔离条件待确认。'
   elif [[ ,$(</sys/kernel/security/lsm), != *,landlock,* ]]; then
     missing "Landlock（内核未编译，或启动参数 lsm= 中没有 landlock）"
   fi
 
   if ! command -v unshare >/dev/null 2>&1; then
-    echo "提示：没有 unshare（util-linux），无法确认非特权 user namespace，由 worker 启动时判断。" >&2
+    show_start=no
+    warn '提示：没有 unshare（util-linux），非特权 user namespace 待确认。'
   elif ! unshare --user --map-root-user --net --mount --pid --fork true >/dev/null 2>&1; then
     missing "非特权 user namespace：$(namespace_reason)"
   fi
@@ -161,13 +233,13 @@ check_capabilities() {
 namespace_reason() {
   local sysctl=/proc/sys
   if [[ $(cat $sysctl/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-    echo "被 AppArmor 限制。可由管理员为 $program 添加带 userns 规则的 AppArmor 配置，装好后用 --skip-capability-check 安装"
+    echo "检测到 AppArmor 限制，请核对适用于本程序的隔离策略"
   elif [[ $(cat $sysctl/kernel/unprivileged_userns_clone 2>/dev/null) == 0 ]]; then
     echo "sysctl kernel.unprivileged_userns_clone 为 0"
   elif [[ $(cat $sysctl/user/max_user_namespaces 2>/dev/null) == 0 ]]; then
     echo "sysctl user.max_user_namespaces 为 0"
   else
-    echo "被内核、容器或 LSM 策略拒绝"
+    echo "创建失败，请检查内核、容器和系统安全策略"
   fi
 }
 
@@ -177,7 +249,7 @@ init_config() (
   local dir=${target%/*}
   [[ ! -L $dir && ! -L $target ]] || die "不通过符号链接初始化配置"
   if [[ -f $target ]]; then
-    echo "已保留原配置 $target，忽略 --server-url 和 --toolchain。" >&2
+    notice '已保留原配置，内容未核查。本次提供的中心地址和 Lean 设置未生效。'
     return
   fi
   local https='^https://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
@@ -197,10 +269,22 @@ init_config() (
   printf '{"server_url":"%s","toolchains":{"%s":"%s"}}\n' "$server" "$name" "$root" >"$tmp"
   # 同目录发布，若并发创建了配置，保留对方的版本。
   ln -T -- "$tmp" "$target" || die "无法新建配置，未覆盖已有文件"
+  say '已新建配置，已指定 Lean，实际版本待确认。'
 )
 
-write_unit() {
-  cat >"$1" <<'UNIT'
+write_unit() (
+  local target=$1 tmp
+  # 保留用户屏蔽的服务和自定义链接，不能把服务内容写进链接目标。
+  if [[ -L $target || ( -e $target && ! -f $target ) ]]; then
+    die "用户服务文件是链接或其他特殊文件。请核对原有设置，已屏蔽的服务不会自动解除屏蔽"
+  fi
+  # 即使目录可写，也保留旧版直接写入时对文件本身的权限要求。
+  if [[ -e $target && ! -w $target ]]; then
+    die "已有用户服务文件不可写。请核对原有设置，文件未替换"
+  fi
+  tmp=$(mktemp -- "${target%/*}/.pmev-unit.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  cat >"$tmp" <<'UNIT'
 [Unit]
 Description=ProofMesh edge verifier worker
 # 新版本最多试运行 3 次后回滚，这里必须留出足够的重启次数。
@@ -239,13 +323,14 @@ Delegate=yes
 [Install]
 WantedBy=default.target
 UNIT
-}
+  mv -fT -- "$tmp" "$target"
+)
 
 # 与 worker 共用任务锁（flock）：有任务在执行时不换程序，锁在脚本退出时释放。
 lock_idle() {
   mkdir -p -- "$state_dir"
   if ! command -v flock >/dev/null 2>&1; then
-    [[ ! -e $program ]] || die "需要 flock（util-linux）才能确认没有任务在执行"
+    [[ ! -e $program ]] || die "需要 flock（util-linux）才能确认是否有任务正在执行"
     return
   fi
   exec 9>>"$state_dir/activity.lock"
@@ -268,11 +353,11 @@ obtain() {
   local source=$1 hash=$2 limit=$3 target=$4 part=$components/downloads/$2.part status=0
   if [[ $source != https://* ]]; then
     [[ $source != *://* ]] || die "下载地址必须是 https://"
-    [[ -f $source ]] || die "找不到文件：$source"
+    [[ -f $source ]] || die "找不到本地文件，请检查文件位置和读取权限"
     cp -- "$source" "$target"
   else
     if ! matches "$hash" "$part"; then
-      command -v curl >/dev/null 2>&1 || die "需要 curl"
+      command -v curl >/dev/null 2>&1 || die "下载需要 curl"
       mkdir -p -- "${part%/*}"
       fetch "$source" "$part" "$limit" || status=$?
       # 33：服务器不支持续传；22：断点已超出文件末尾等 HTTP 错误。从头再试一次。
@@ -281,17 +366,17 @@ obtain() {
         status=0
         fetch "$source" "$part" "$limit" || status=$?
       fi
-      ((status == 0)) || die "下载失败（curl $status）。已下载的部分会保留，重新运行可接着下载"
+      ((status == 0)) || die "下载失败（curl $status）。请检查网络和代理设置，重新运行可尝试续传"
     fi
     if ! matches "$hash" "$part"; then
       rm -f -- "$part"
-      die "SHA-256 不匹配，已丢弃"
+      die "SHA-256 不匹配，请核对发布来源和文件校验值"
     fi
     mv -- "$part" "$target"
   fi
   chmod 600 -- "$target"
   (($(stat -c %s -- "$target") <= limit)) || die "制品超过大小上限"
-  matches "$hash" "$target" || die "SHA-256 不匹配，已丢弃"
+  matches "$hash" "$target" || die "SHA-256 不匹配，请核对发布来源和文件校验值"
 }
 
 # 把附件放进 $staging/set，格式与自升级器写的相同。
@@ -302,11 +387,14 @@ stage_components() {
     IFS=, read -r role lean hash source <<<"$entry"
     hash=${hash,,}
     [[ $role =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ && $lean =~ ^[0-9A-Za-z.+-]*$ &&
-      $hash =~ ^[0-9a-f]{64}$ && -n $source ]] || die "附件写法不正确：$entry"
-    mkdir -- "$set/$role" 2>/dev/null || die "附件重复：$role"
+      $hash =~ ^[0-9a-f]{64}$ && -n $source ]] || die "附件格式错误，请核对角色、版本、SHA-256 和来源"
+    mkdir -- "$set/$role" 2>/dev/null || die "无法准备附件目录，请检查角色是否重复和目录权限"
     obtain "$source" "$hash" "$MAX_COMPONENT_BYTES" "$set/$role/$role"
     chmod 755 -- "$set/$role/$role"
     sync -- "$set/$role/$role"
+    if [[ $role == kproof-export ]]; then
+      if [[ -n $lean ]]; then has_export=yes; else has_export=unversioned; fi
+    fi
     files+="${files:+,}{\"role\":\"$role\",\"sha256\":\"$hash\"${lean:+,\"lean_version\":\"$lean\"}}"
   done
   printf '{"files":[%s]}\n' "$files" >"$set/bundle.json"
@@ -317,7 +405,7 @@ check_disk() {
   local free
   free=$(df --output=avail -B1 -- "$app_dir" | tail -n 1)
   ((free >= $1 + DISK_MARGIN)) ||
-    die "磁盘空间不足：需要 $((($1 + DISK_MARGIN) / 1048576)) MiB，剩余 $((free / 1048576)) MiB"
+    die "磁盘空间不足，请先为安装目录腾出空间"
 }
 
 # 与自升级器共用，避免两边同时写同一个下载文件。
@@ -330,32 +418,42 @@ lock_downloads() {
 }
 
 uninstall() {
+  step=移除用户服务文件
   if have_user_systemd; then
-    systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
+    systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || warn '未能确认用户服务已停用，请核查后台状态。'
+  else
+    warn '用户服务不可用，未能请求停止服务。'
   fi
   rm -f -- "$unit_path"
   if [[ $1 == yes && ! -L ${unit_path}.d ]]; then
+    step=清理用户服务代理设置
     rm -f -- "${unit_path}.d/proxy.conf"
     rmdir -- "${unit_path}.d" 2>/dev/null || true
+  elif [[ $1 == yes ]]; then
+    warn '用户服务代理目录是符号链接，已跳过代理设置清理。'
   fi
   if have_user_systemd; then
-    systemctl --user daemon-reload || true
+    systemctl --user daemon-reload || warn '用户服务配置重新加载失败，请核查后台状态。'
   fi
+  step=删除程序和快捷链接
   if [[ -L $link && $(readlink -- "$link") == "$program" ]]; then
     rm -f -- "$link"
   fi
   rm -rf -- "$app_dir"
   if [[ $1 == yes ]]; then
+    say '已处理默认程序目录。'
+    step=清理配置、凭据、状态和缓存
     rm -rf -- "$state_dir" "$HOME/.config/pmev-worker" "$HOME/.cache/pmev-worker"
-    echo "已卸载，并删除凭据、状态和缓存。"
+    removal='彻底清理已处理默认配置、凭据、状态和缓存目录，不涉及其他位置的副本。'
   else
-    echo "已卸载。凭据、状态和缓存仍保留；加 --purge 可一并删除。"
+    removal='普通卸载已处理默认程序目录，保留配置、凭据、状态、缓存和代理设置。'
   fi
 }
 
 main() {
   local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
   local bytes="" entries=() server_url="" toolchain="" config_path proxy="" min_glibc=""
+  local has_export=no
   while (($#)); do
     case $1 in
       --url | --file | --sha256 | --version | --component | --server-url | --toolchain | --proxy)
@@ -374,17 +472,19 @@ main() {
         ;;
       --no-service) service=no ;;
       --skip-capability-check) check=no ;;
-      --uninstall) action=uninstall ;;
+      --uninstall) action=uninstall; operation=卸载 ;;
       --purge) purge=yes ;;
       --help)
-        usage
+        operation=帮助
+        usage >&"$report_out"
         return
         ;;
-      *) die "未知选项：$1（--help 查看用法）" ;;
+      *) die "未知选项，请用 --help 查看用法" ;;
     esac
     shift
   done
 
+  step=检查运行环境
   [[ $(uname -s) == Linux ]] || die "只支持 Linux 与 WSL2"
   ((EUID != 0)) || die "请用普通用户运行，不要使用 root 或 sudo"
   [[ ${HOME:-} == /?* && -d $HOME ]] || die "HOME 未设置或不是目录"
@@ -401,6 +501,7 @@ main() {
     uninstall "$purge"
     return
   fi
+  step=核对安装参数和发布信息
   [[ $purge == no ]] || die "--purge 只能与 --uninstall 同用"
   [[ -z $url || -z $file ]] || die "--url 与 --file 只能选一个"
 
@@ -418,42 +519,56 @@ main() {
         url=$RELEASE_URL_AARCH64 sha256=$RELEASE_SHA256_AARCH64 bytes=$RELEASE_BYTES_AARCH64
         read -ra entries <<<"$RELEASE_COMPONENTS_AARCH64"
         ;;
-      *) die "没有适用于 $(uname -m) 的发布包" ;;
+      *) die "没有适用于本机架构的发布包" ;;
     esac
     [[ -n $url ]] || die "此脚本没有写入发布信息，请用 --url 或 --file 加 --sha256 指定制品"
   fi
   sha256=${sha256,,}
-  [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "需要 64 位十六进制的 --sha256"
+  [[ $sha256 =~ ^[0-9a-f]{64}$ ]] || die "SHA-256 应为 64 位十六进制，请核对 --sha256"
 
+  step=系统能力预检
   if ! check_capabilities "$min_glibc"; then
-    [[ $check == no ]] || die "系统能力不足，未安装。补齐后重试，或加 --skip-capability-check 先装上程序"
-    echo "已跳过能力检查；补齐之前 worker 不会执行任务。" >&2
+    [[ $check == no ]] || die "系统能力不足，请先解决上述预检问题再重试"
+    show_start=no
+    notice '系统能力不足，按本次选项继续安装。请先解决上述问题，隔离条件待确认。'
   fi
 
+  step=准备安装目录和暂存目录
   mkdir -p -- "$app_dir/bin"
   staging=$(mktemp -d -- "$app_dir/.staging.XXXXXXXX")
-  trap cleanup EXIT
+  staging_ready=yes
   local candidate=$staging/pmev-worker
+  step=核对下载地址
   [[ -z $url || $url == https://* ]] || die "下载地址必须是 https://"
   if [[ -n $bytes ]]; then
+    step=检查磁盘空间
     check_disk "$bytes"
   fi
+  step=获取下载锁
   lock_downloads
+  step='获取程序文件并校验 SHA-256'
   obtain "${url:-$file}" "$sha256" "$MAX_BYTES" "$candidate"
 
+  step=设置程序执行权限
   chmod 755 -- "$candidate"
   local report
-  report=$(timeout 30 "$candidate" self-check </dev/null) || die "程序自检失败，未安装"
-  [[ $report =~ ^pmev-worker\ ([0-9A-Za-z.+-]+)\ self-check\ ok$ ]] || die "程序自检输出异常，未安装"
-  [[ -z $version || ${BASH_REMATCH[1]} == "$version" ]] || die "程序版本是 ${BASH_REMATCH[1]}，预期 $version"
+  step=程序自检和版本核对
+  report=$(timeout 30 "$candidate" self-check </dev/null {report_out}>&- {report_err}>&-) || die "程序自检失败，请确认安装包适用于本系统"
+  [[ $report =~ ^pmev-worker\ ([0-9A-Za-z.+-]+)\ self-check\ ok$ ]] || die "程序自检输出异常，请核对安装包来源"
+  [[ -z $version || ${BASH_REMATCH[1]} == "$version" ]] || die "自检通过，但程序版本不匹配，请核对发布版本"
   version=${BASH_REMATCH[1]}
+  say '程序 SHA-256 校验和自检通过。自检只核对程序启动和版本响应。'
 
   if ((${#entries[@]})); then
+    step=准备并校验附件
     stage_components "${entries[@]}"
   fi
+  step=确认是否有任务正在执行
   lock_idle
+  step=将候选程序同步到磁盘
   sync -- "$candidate"
   if [[ -n $server_url || -n $toolchain ]]; then
+    step=初始化配置
     [[ -n $server_url && -n $toolchain ]] || die "--server-url 与 --toolchain 须一起提供"
     init_config "$config_path" "$server_url" "$toolchain"
   fi
@@ -461,13 +576,25 @@ main() {
   old=$(sha256sum 2>/dev/null <"$program" || true)
   # 先放好附件再换程序：换程序是一次改名，之前的一套始终完整。
   if ((${#entries[@]})); then
+    step=写入附件
     mkdir -p -- "$components"
     rm -rf -- "${components:?}/$sha256"
     mv -T -- "$staging/set" "$components/$sha256"
+    say '附件已写入，程序尚待替换。'
   else
-    echo "提示：没有附带 kproof-export，worker 只接草稿任务。" >&2
+    notice '本次未随包安装证明导出工具。可另行配置，正式验证能力待确认。'
   fi
+  step=写入并替换程序
   mv -fT -- "$candidate" "$program"
+  say '程序已写入。'
+  if [[ $has_export == yes ]]; then
+    say '已随包安装证明导出工具。请核对匹配的 Lean 版本，正式验证能力待确认。'
+  elif [[ $has_export == unversioned ]]; then
+    say '已随包安装证明导出工具，但未标明 Lean 版本，无法自动选用。请核对附件或单独配置，正式验证能力待确认。'
+  elif ((${#entries[@]})); then
+    say '已安装其他附件，本次未随包安装证明导出工具。可另行配置，正式验证能力待确认。'
+  fi
+  step=清理旧附件
   # 重装同一版本时可能还有一次升级在试运行，旧的附件要留给回滚用。
   if [[ ${old%% *} != "$sha256" ]]; then
     for set in "$components"/*/; do
@@ -479,44 +606,57 @@ main() {
   fi
   # 先放开任务锁，重启后的 worker 才能领取任务。
   exec 8>&- 9>&-
+  step=设置程序快捷链接
   mkdir -p -- "${link%/*}"
   if [[ -L $link || ! -e $link ]]; then
     ln -sfn -- "$program" "$link"
   else
-    echo "提示：$link 已存在且不是链接，未改动。"
+    say '快捷链接位置已有其他文件，未改动。请使用下方完整命令。'
   fi
-  echo "已安装 pmev-worker $version：$program"
-  echo "节点互传（P2P）默认关闭；在配置中主动开启后，其他成员的节点会看到本机的公网 IP。"
 
+  check_output
   if [[ ! -f $config_path ]]; then
-    echo "启动前请先创建 $config_path，或重跑本脚本并同时指定 --server-url 与 --toolchain。仅登记令牌无法启动。" >&2
+    show_start=no
+    notice '缺少配置或无法确认配置文件存在。请核对账号和目录权限，确认缺失后可重新安装并同时指定 --server-url 与 --toolchain。仅登记令牌无法启动。'
+  elif [[ -z $server_url ]]; then
+    say '已保留原配置，内容未核查。请核对中心地址和 Lean 设置。'
   fi
   if [[ $service == no ]]; then
-    echo "未安装服务。登记后手动运行：systemd-run --user --scope -p Delegate=yes $program start"
+    service_mode=manual
+    say '本次未安装服务，原有服务和代理设置未改动。手动运行也需要 systemd 用户实例和资源委派。'
+    if [[ -n $proxy ]]; then say '代理参数只用于本次安装。'; fi
   elif have_user_systemd; then
+    step=写入用户服务文件
     mkdir -p -- "${unit_path%/*}"
     write_unit "$unit_path"
+    say '已写入用户服务文件。'
     if [[ -n $proxy ]]; then
+      step=写入用户服务代理设置
       write_proxy_dropin "${unit_path}.d" "$proxy"
-      echo "已为 systemd 服务写入代理配置：${unit_path}.d/proxy.conf"
+      say '已写入代理设置，用户服务能否通过代理连接仍待确认。'
     elif [[ -n ${HTTPS_PROXY:-${https_proxy:-}} && ! -f ${unit_path}.d/proxy.conf ]]; then
-      echo "提示：systemd 用户服务不会自动继承终端代理设置。如需配置代理，请使用 --proxy。" >&2
-    fi
-    systemctl --user daemon-reload
-    systemctl --user enable "$SERVICE"
-    # 只重启已在运行的服务；首次安装要先登记。
-    systemctl --user try-restart "$SERVICE"
-    echo "登记：$program enroll"
-    echo "体检：systemd-run --user --scope -p Delegate=yes -- $program benchmark"
-    echo "启动：systemctl --user start $SERVICE"
-    if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
-      echo "WSL2 下请保持发行版运行。关闭最后一个会话后，虚拟机可能休眠，节点会离线。"
+      notice '用户服务不会自动继承终端代理设置。需要时请用 --proxy 指定，请勿传入凭据。'
     else
-      echo "若要在未登录时也运行：loginctl enable-linger"
+      say '本次未更改代理设置，已有设置会保留。'
+    fi
+    check_output
+    step=重新加载用户服务配置
+    systemctl --user daemon-reload
+    step=启用用户服务
+    systemctl --user enable "$SERVICE"
+    say '已启用用户服务，后台运行待确认。'
+    # 只重启已在运行的服务；首次安装要先登记。
+    step=尝试重启原先运行的用户服务
+    systemctl --user try-restart "$SERVICE"
+    service_mode=enabled
+    say '只对原本在运行的服务尝试重启，未运行的服务不会因此启动。'
+    if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+      say 'WSL2 需要保持发行版运行，休眠后节点会离线。'
     fi
   else
-    echo "没有可用的 systemd 用户实例，未安装服务。启用后重新运行本脚本。"
+    say '用户服务不可用，本次未安装服务，旧代理设置未改动。请恢复 systemd 用户实例和资源委派后再试。'
   fi
 }
 
+trap cleanup EXIT
 main "$@"
