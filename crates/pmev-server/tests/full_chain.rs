@@ -1168,6 +1168,55 @@ async fn real_dag_diamond_restart_official_only() {
     );
 }
 
+/// Optional black-box integration. Only the test Host speaks the L1 protocol.
+/// pg_virtualenv supplies a fresh local cluster. No deployed database or accounts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires official-only full_chain tools, PG 16, PMEV_TEST_PM_HOST and PMEV_TEST_ORCHESTRATOR"]
+async fn pm_host_native_relay() {
+    let checkout = setting("PMEV_TEST_ORCHESTRATOR").canonicalize().unwrap();
+    let binary = setting("PMEV_TEST_PM_HOST").canonicalize().unwrap();
+    let rig = real_chain(false).await;
+    let _first = start_worker(rig.home.path(), &rig.config);
+    let other_home = tempfile::tempdir().unwrap();
+    let config = other_home.path().join("worker.json");
+    fs::copy(&rig.config, &config).unwrap();
+    let _other = start_member(other_home.path(), &config, OTHER_TOKEN);
+    let status = Command::new("pg_virtualenv")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", rig.home.path())
+        .env("LANG", "C.UTF-8")
+        .env(
+            "PM_VERIFY_URL",
+            format!("http://{}", rig.server.address("L1")),
+        )
+        .env("PM_VERIFY_QUARANTINE_TOKEN", CALLBACK)
+        .env("PM_VERIFY_SUBMIT_TOKEN", SUBMIT)
+        .env("PM_VERIFY_RECEIPT_KEY", RECEIPT)
+        .env("PM_VERIFY_ENVIRONMENT", "env-v1")
+        .env("PM_VERIFY_WORKER_ID", "*")
+        .env("PM_VERIFY_CAPABILITY", "lean4:l1")
+        .current_dir(checkout)
+        .args([
+            "-t",
+            "-v",
+            "16",
+            "python3",
+            "-B",
+            "-u",
+            "tests/integration/native_relay.py",
+        ])
+        .arg(binary)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/pilot/consecutive/Consecutive.lean"),
+        )
+        .status()
+        .unwrap();
+    assert!(status.success(), "native relay failed");
+}
+
 async fn run_full_chain(with_sieve: bool) {
     let RealChain {
         server,
