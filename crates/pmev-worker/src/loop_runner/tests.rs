@@ -10,6 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::SystemTime;
 
+mod capacity_refresh;
 mod r2;
 
 pub(crate) const TOKEN: &str = "pmt_loop_test_token";
@@ -26,6 +27,11 @@ pub(crate) struct Inner {
     /// 指定时用队列里的额度作门槛，跳过放不下的任务，按本次报价填写实际租约。
     match_offers: Option<NodeProfile>,
     pub heartbeats: Vec<HeartbeatRequest>,
+    advertise_capacity: bool,
+    heartbeat_secs: u16,
+    hold_heartbeat: Option<Arc<AtomicBool>>,
+    reports: Vec<Option<CapacityReport>>,
+    capacity_at_claim: Vec<Option<(String, u16)>>,
     pub claims: Vec<ClaimRequest>,
     claim_times: Vec<Instant>,
     pending_claims: usize,
@@ -96,6 +102,7 @@ impl Center {
             inner: Arc::new(Mutex::new(Inner {
                 lease_ms: 60_000,
                 poll_ms: 50,
+                heartbeat_secs: 1,
                 ..Inner::default()
             })),
             stop: Arc::default(),
@@ -218,7 +225,7 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     if ![PATH_HEARTBEAT, PATH_CLAIM, PATH_RENEW].contains(&path.as_str()) {
         lock(inner).progress += 1;
     }
-    let (status, reply) = match answer(&path, &body, inner) {
+    let (status, reply) = match answer(&path, &headers, &body, inner) {
         Ok(Some(reply)) => (200, reply),
         Ok(None) => (204, Vec::new()),
         Err(code) => {
@@ -243,6 +250,8 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     }
     let offer = if path == PATH_CLAIM && lock(inner).r2.advertise {
         format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+    } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
+        format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
     } else {
         String::new()
     };
@@ -254,7 +263,12 @@ fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
     let _ = stream.write_all(&[head.as_bytes(), &reply].concat());
 }
 
-fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8>>, EdgeErrorCode> {
+fn answer(
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    inner: &Mutex<Inner>,
+) -> Result<Option<Vec<u8>>, EdgeErrorCode> {
     if let Some(code) = lock(inner).refuse.get(path) {
         return Err(*code);
     }
@@ -263,13 +277,19 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
     let expires_at_ms = now + state.lease_ms;
     let encoded = match path {
         PATH_HEARTBEAT => {
-            state
-                .heartbeats
-                .push(HeartbeatRequest::decode(body).unwrap());
-            HeartbeatResponse {
+            let request = HeartbeatRequest::decode(body).unwrap();
+            let report = header(headers, HEADER_CAPACITY_REPORT).map(|value| {
+                let report: CapacityReport = serde_json::from_str(value).unwrap();
+                report.validate().unwrap();
+                assert_eq!(request.sandbox_slots_free, report.available_slots);
+                report
+            });
+            state.reports.push(report);
+            state.heartbeats.push(request);
+            let reply = HeartbeatResponse {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 drain: state.drain,
-                next_heartbeat_secs: 1,
+                next_heartbeat_secs: state.heartbeat_secs,
                 need_profile: false,
                 need_baseline: state.heartbeats.len() == 1,
                 custody_challenge: state.custody.take(),
@@ -277,10 +297,25 @@ fn answer(path: &str, body: &[u8], inner: &Mutex<Inner>) -> Result<Option<Vec<u8
                 min_trust_root_version: state.min_trust_root_version,
                 trust_root_base_url: state.trust_root_base_url.clone(),
             }
-            .encode()
+            .encode();
+            let hold = state.hold_heartbeat.clone();
+            drop(state);
+            if let Some(release) = hold {
+                wait_until("release heartbeat reply", PATIENCE, || {
+                    release.load(Ordering::SeqCst)
+                });
+            }
+            reply
         }
         PATH_CLAIM => {
             let request = ClaimRequest::decode(body).unwrap();
+            // 中心只在领单入口取一次容量，长轮询期间后到的心跳不改变这次快照。
+            let capacity = state
+                .reports
+                .last()
+                .and_then(Option::as_ref)
+                .map(|r| (r.capacity_reason.clone(), r.available_slots));
+            state.capacity_at_claim.push(capacity);
             let offer = state
                 .match_offers
                 .as_ref()

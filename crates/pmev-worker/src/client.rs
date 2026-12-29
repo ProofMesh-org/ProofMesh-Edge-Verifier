@@ -419,13 +419,17 @@ impl EdgeClient {
         Arc::clone(&self.accepts_kproof_z2)
     }
 
+    pub(crate) fn accepts_capacity_report(&self) -> bool {
+        self.accepts_capacity_report.load(Ordering::Relaxed)
+    }
+
     pub fn heartbeat(
         &self,
         request: &HeartbeatRequest,
         capacity: &CapacityReport,
     ) -> Result<HeartbeatResponse, CallError> {
         let body = encode(request)?;
-        let report = if self.accepts_capacity_report.load(Ordering::Relaxed) {
+        let report = if self.accepts_capacity_report() {
             capacity
                 .validate()
                 .map_err(|error| CallError::Protocol(error.to_string()))?;

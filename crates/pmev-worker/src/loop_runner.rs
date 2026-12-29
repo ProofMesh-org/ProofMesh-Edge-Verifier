@@ -385,6 +385,8 @@ impl Default for Settings {
 }
 
 const TICK: Duration = Duration::from_millis(50);
+/// 同一节点各槽共用一个提前报空闲的额度，失败尝试也计入。
+const CAPACITY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 /// `ExecutionSpec` 允许的最小沙箱。
 const MIN_ASSIGNMENT_MB: u32 = 256;
 const PREFERRED_SLOT_MB: u32 = 4 * 1024;
@@ -433,6 +435,8 @@ pub struct Runner<'a, E> {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Running {
+    /// 经协商的满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
+    awaiting_capacity: bool,
     /// 与在途数一起采样，心跳无需等待长轮询持有的领单锁。
     partial_claims: u8,
     exclusive: bool,
@@ -595,8 +599,26 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         let mut custody: Option<CustodyResponse> = None;
         let mut answered_early = false;
         let mut confirmed = false;
+        let mut refresh_after = Instant::now();
+        let mut refresh = None;
         while !self.stopping() {
-            let capacity = self.capacity_report();
+            let early = refresh.is_some();
+            let capacity = refresh.take().unwrap_or_else(|| self.capacity_report());
+            let negotiated = self.client.accepts_capacity_report();
+            let busy = negotiated
+                && capacity.capacity_reason == "slots_busy"
+                && capacity.available_slots == 0;
+            if busy {
+                // 探测宿主机时不持锁。若期间已还槽，丢掉旧快照重采；否则先关领单口，
+                // 再发请求，连忙回包在途期间的还槽也不会抢跑。
+                let mut running = lock(&self.running);
+                if running.jobs != capacity.active_slots
+                    || (!running.exclusive && running.jobs < capacity.effective_slots)
+                {
+                    continue;
+                }
+                running.awaiting_capacity = true;
+            }
             let request = HeartbeatRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
@@ -608,12 +630,25 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 custody_response: custody.clone(),
                 trust_root_version: self.engine.trust_root_version(),
             };
+            if early {
+                refresh_after = Instant::now() + CAPACITY_REFRESH_INTERVAL;
+            }
             let wait = match self.client.heartbeat(&request, &capacity) {
                 Ok(mut reply) => {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
                     self.apply_heartbeat_admission(&reply);
+                    // 心跳线程独占协商状态。先处理排空和信任根，再按本次确实发出的
+                    // 容量报告解锁；中心撤销协商则恢复旧路径。
+                    if !self.client.accepts_capacity_report()
+                        || (negotiated
+                            && capacity.capacity_reason == "ok"
+                            && capacity.available_slots > 0
+                            && self.check_admission().is_ok())
+                    {
+                        lock(&self.running).awaiting_capacity = false;
+                    }
                     if !reply.prewarm_packs.is_empty() {
                         reply
                             .prewarm_packs
@@ -644,7 +679,13 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                         TICK
                     } else {
                         answered_early = false;
-                        Duration::from_secs(reply.next_heartbeat_secs.into())
+                        let wait = Duration::from_secs(reply.next_heartbeat_secs.into());
+                        if busy && self.client.accepts_capacity_report() {
+                            refresh =
+                                self.wait_for_capacity(wait, refresh_after, capacity.active_slots);
+                            continue;
+                        }
+                        wait
                     }
                 }
                 Err(error) => {
@@ -659,6 +700,35 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             };
             self.pause(wait);
         }
+    }
+
+    /// 仅在成功上报满槽后使用。还槽才重新探测，多个槽同时归还合并为一次。
+    /// 临近定时心跳时直接用定时那一轮；质询和失败退避走原来的等待路径。
+    fn wait_for_capacity(
+        &self,
+        wait: Duration,
+        refresh_after: Instant,
+        mut jobs: u16,
+    ) -> Option<CapacityReport> {
+        let due = Instant::now() + wait;
+        while !self.stopping() {
+            let now = Instant::now();
+            if now >= due {
+                break;
+            }
+            if now >= refresh_after && now + TICK < due {
+                let running = *lock(&self.running);
+                if running.jobs < jobs {
+                    jobs = running.jobs;
+                    let report = self.capacity_snapshot(running).0;
+                    if report.capacity_reason == "ok" && report.available_slots > 0 {
+                        return Some(report);
+                    }
+                }
+            }
+            thread::sleep((due - now).min(TICK));
+        }
+        None
     }
 
     /// 同一次心跳的排空与信任根要求一起生效，避免解除排空时短暂放行旧版本。
@@ -1111,6 +1181,10 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         while !self.stopping() {
             // 暂停补位，等已有槽位归还预留。这里只持有领单许可，执行和清理不需要它。
             let running = *lock(&self.running);
+            if running.awaiting_capacity {
+                self.pause(TICK);
+                continue;
+            }
             if running.partial_claims >= MAX_PARTIAL_CLAIMS {
                 if running.jobs > 0 {
                     self.pause(TICK);
@@ -1168,7 +1242,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
                 capabilities,
                 toolchains: self.engine.toolchains(),
             };
-            if self.check_admission().is_err() {
+            if self.check_admission().is_err() || lock(&self.running).awaiting_capacity {
                 continue;
             }
             let began = Instant::now();
