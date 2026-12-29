@@ -41,6 +41,126 @@ fn only_a_changed_decision_is_a_divergence() {
 }
 
 #[test]
+fn strict_classification_never_counts_faults_or_missing_verdicts_as_agreement() {
+    use EffectiveCategory::*;
+    for _ in 0..1_000 {
+        assert_eq!(
+            effective_category("fault:timeout", "fault:timeout"),
+            CommonFault
+        );
+        assert_eq!(effective_category("not_run", "not_run"), CommonFault);
+        assert_eq!(effective_category("not_run", PASSED), SingleSidedNoVerdict);
+    }
+    for (primary, candidate, category) in [
+        (PASSED, PASSED, SamePassed),
+        (REJECTED, REJECTED, SameRejected),
+        (REJECTED, PASSED, Divergence),
+        (PASSED, REJECTED, Divergence),
+        (PASSED, "not_run", Divergence),
+        ("fault:timeout", "fault:resource_limit", DifferentFaults),
+        ("legacy", "legacy", Unknown),
+    ] {
+        assert_eq!(effective_category(primary, candidate), category);
+    }
+}
+
+#[test]
+fn strict_summary_has_independent_denominators_and_marks_legacy_rows_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    let rows = [
+        ("passed", "passed", "match", "effective_same_passed"),
+        ("rejected", "rejected", "match", "effective_same_rejected"),
+        ("fault:timeout", "fault:timeout", "match", "common_fault"),
+        ("not_run", "passed", "expected", "single_sided_no_verdict"),
+        (
+            "fault:timeout",
+            "fault:resource_limit",
+            "expected",
+            "different_faults",
+        ),
+    ];
+    journal
+        .with(|tx| {
+            for (index, (primary, candidate, class, category)) in rows.into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO jobs
+                     (lane, request_id, request_sha256, capability, followed,
+                      primary_verdict, candidate_verdict, class, kind, effective_category,
+                      deadline_ms, at_ms)
+                     VALUES ('L1', ?1, 'hash', 'cap', 1, ?2, ?3, ?4, 'verdict', ?5, 0, 0)",
+                    rusqlite::params![index.to_string(), primary, candidate, class, category],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO jobs
+                 (lane, request_id, request_sha256, capability, followed, class, kind,
+                  effective_category, deadline_ms, at_ms)
+                 VALUES ('L1', 'incomplete', 'hash', 'cap', 1, 'inconclusive',
+                         'candidate_unsettled', 'incomplete', 0, 0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO jobs
+                 (lane, request_id, request_sha256, capability, followed,
+                  primary_verdict, candidate_verdict, class, kind, deadline_ms, at_ms)
+                 VALUES ('L1', 'legacy', 'hash', 'cap', 1, 'fault:timeout',
+                         'fault:timeout', 'match', 'verdict', 0, 0)",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    journal.add_lost(2).unwrap();
+
+    let report = Report::read(dir.path()).unwrap();
+    let summary = report.strict_summary();
+    assert_eq!(summary.total_compared, 6);
+    assert_eq!(summary.effective_same_verdicts, 2);
+    assert_eq!(summary.classified_compared, 5);
+    assert_eq!(summary.missing, 2);
+    assert_eq!(summary.incomplete, 1);
+    assert_eq!(summary.unknown, 1);
+    assert_eq!(
+        (summary.coverage_numerator, summary.coverage_denominator),
+        (5, 9)
+    );
+    assert!((summary.coverage_percent - 55.5555).abs() < 0.001);
+    assert_eq!(report.strict_gate(5, 2, 55), StrictGateReason::Passed);
+    assert_eq!(
+        report.strict_gate(5, 3, 0),
+        StrictGateReason::InsufficientEffective
+    );
+    assert_eq!(
+        report.strict_gate(5, 2, 56),
+        StrictGateReason::InsufficientCoverage
+    );
+}
+
+#[test]
+fn strict_gate_rejects_a_true_divergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(dir.path()).unwrap();
+    journal
+        .with(|tx| {
+            tx.execute(
+                "INSERT INTO jobs
+                 (lane, request_id, request_sha256, capability, followed,
+                  primary_verdict, candidate_verdict, class, kind, effective_category,
+                  deadline_ms, at_ms)
+                 VALUES ('L1', 'divergence', 'hash', 'cap', 1, 'rejected',
+                         'passed', 'divergence', 'candidate_accepts', 'divergence', 0, 0)",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let report = Report::read(dir.path()).unwrap();
+    assert_eq!(report.strict_summary().divergences, 1);
+    assert_eq!(report.strict_gate(1, 0, 0), StrictGateReason::Diverged);
+}
+
+#[test]
 fn submissions_are_compared_by_what_the_host_does_with_them() {
     use Class::*;
     let ok = reply(200, "enqueued");
