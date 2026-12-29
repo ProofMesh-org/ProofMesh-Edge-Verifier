@@ -240,16 +240,21 @@ impl Node {
     }
 
     fn allowed(&self, job: &JobDemand) -> bool {
+        self.offer.memory_cap_mb >= job.peak_ram_mb
+            && self
+                .offer
+                .memory_class
+                .is_none_or(|class| class == job.memory_class)
+            && self.eligible(job)
+    }
+
+    // Shared by actual placement and the idle-budget reservation preview.
+    fn eligible(&self, job: &JobDemand) -> bool {
         self.active()
             && self.spec.tier >= job.min_tier
             && (self.spec.trusted || !job.trusted_only)
             && self.offer.classes & job.classes != 0
             && self.offer.environments & job.environments != 0
-            && self.offer.memory_cap_mb >= job.peak_ram_mb
-            && self
-                .offer
-                .memory_class
-                .is_none_or(|class| class == job.memory_class)
             && !job
                 .submitter
                 .as_ref()
@@ -599,6 +604,15 @@ impl Router {
         Some(&self.node(*self.index.get(worker_id)?)?.spec)
     }
 
+    /// Check all non-memory restrictions of an open claim. A reservation
+    /// still needs an idle memory budget and never authorizes a placement.
+    pub fn eligible_when_idle(&self, worker: &str, job: &JobDemand) -> bool {
+        self.index
+            .get(worker)
+            .and_then(|id| self.node(*id))
+            .is_some_and(|node| node.ready() && node.eligible(job))
+    }
+
     /// Values outside `1..=MAX_SLOTS` are moved into that range.
     pub fn set_slots(&mut self, worker_id: &str, slots: u32) -> bool {
         self.mutate(worker_id, |n| n.spec.slots = slots.clamp(1, MAX_SLOTS))
@@ -736,6 +750,16 @@ impl Router {
 
     /// Picks a node without changing any load; call [`Router::commit`] once leased.
     pub fn route(&mut self, job: &JobDemand, now_ms: u64) -> Route {
+        self.route_at(job, now_ms, None, &|_| true)
+    }
+
+    fn route_at(
+        &mut self,
+        job: &JobDemand,
+        now_ms: u64,
+        only: Option<MemoryTier>,
+        permitted: &dyn Fn(&NodeSpec) -> bool,
+    ) -> Route {
         // The planner builds these masks from the current claimants. Either
         // zero makes Node::allowed false in every tier, even for a trusted
         // node. Avoid a ring walk and a full scan per incompatible job.
@@ -747,26 +771,28 @@ impl Router {
                 min_tier: job.preferred_tier,
                 ..job.clone()
             };
-            let route = self.route(&larger, now_ms);
+            let route = self.route_at(&larger, now_ms, only, permitted);
             let online = || self.nodes.iter().flatten().any(|n| n.allowed(&larger));
             if route != Route::NoCapacity || (now_ms < job.hold_until_ms && online()) {
                 return route;
             }
         }
         let totals = self.totals(job.min_tier);
+        let pool = only.map_or(&totals, |tier| &self.load[tier_index(tier)]);
         let ready = if job.trusted_only {
-            totals.ready_trusted
+            pool.ready_trusted
         } else {
-            totals.ready
+            pool.ready
         };
         if ready == 0 {
             return Route::NoCapacity;
         }
         let mut candidates: Vec<u32> = Vec::with_capacity(MAX_CANDIDATES);
         let mut busy: Vec<u32> = Vec::with_capacity(ANCHORS);
-        self.walk(job, &totals, &mut candidates, &mut busy);
+        let accept = |spec: &NodeSpec| only.is_none_or(|t| t == spec.tier) && permitted(spec);
+        self.walk(job, &accept, &totals, &mut candidates, &mut busy);
         if candidates.is_empty() || ready as usize <= MAX_CANDIDATES {
-            self.scan(job, &mut candidates);
+            self.scan(job, &accept, &mut candidates);
         }
 
         let mut best: Option<(u64, u32)> = None;
@@ -820,6 +846,7 @@ impl Router {
     fn walk(
         &mut self,
         job: &JobDemand,
+        accept: &dyn Fn(&NodeSpec) -> bool,
         totals: &TierLoad,
         candidates: &mut Vec<u32>,
         busy: &mut Vec<u32>,
@@ -845,7 +872,7 @@ impl Router {
                 let Some(node) = self.nodes[id as usize].as_ref() else {
                     continue;
                 };
-                if !node.allowed(job) {
+                if !node.allowed(job) || !accept(&node.spec) {
                     continue;
                 }
                 if !node.ready() {
@@ -866,7 +893,7 @@ impl Router {
 
     /// Finds ready nodes the walk missed. The load bound is dropped here: leaving a free
     /// node idle while a job waits helps nobody.
-    fn scan(&self, job: &JobDemand, candidates: &mut Vec<u32>) {
+    fn scan(&self, job: &JobDemand, accept: &dyn Fn(&NodeSpec) -> bool, candidates: &mut Vec<u32>) {
         let count = self.nodes.len();
         if count == 0 {
             return;
@@ -878,7 +905,11 @@ impl Router {
             }
             let id = (start + step) % count;
             if let Some(node) = &self.nodes[id] {
-                if node.ready() && node.allowed(job) && !candidates.contains(&(id as u32)) {
+                if node.ready()
+                    && accept(&node.spec)
+                    && node.allowed(job)
+                    && !candidates.contains(&(id as u32))
+                {
                     candidates.push(id as u32);
                 }
             }
@@ -892,8 +923,26 @@ impl Router {
     /// placements in a row an ordinary job gets one turn; the count carries over to the
     /// next call. A job that no waiting node can take never blocks the jobs behind it.
     pub fn route_all(&mut self, jobs: &[JobDemand], now_ms: u64) -> Vec<(usize, Placement)> {
-        let (urgent, ordinary): (Vec<usize>, Vec<usize>) =
-            (0..jobs.len()).partition(|&i| jobs[i].urgent);
+        self.route_ranked(jobs, (0..jobs.len()).map(|i| (i, None)), now_ms, |_, _| {
+            true
+        })
+    }
+
+    /// Like route_all, with a caller-ranked stream of (job index, worker tier).
+    /// Jobs can occur at different ranks for different tiers. Take each at
+    /// most once and preserve the urgent burst limit across plans.
+    pub fn route_ranked(
+        &mut self,
+        jobs: &[JobDemand],
+        order: impl IntoIterator<Item = (usize, Option<MemoryTier>)>,
+        now_ms: u64,
+        permitted: impl Fn(usize, &NodeSpec) -> bool,
+    ) -> Vec<(usize, Placement)> {
+        let (urgent, ordinary): (Vec<_>, Vec<_>) = order
+            .into_iter()
+            .filter(|(i, _)| *i < jobs.len())
+            .partition(|&(i, _)| jobs[i].urgent);
+        let mut taken = vec![false; jobs.len()];
         let mut urgent = urgent.into_iter().peekable();
         let mut ordinary = ordinary.into_iter().peekable();
         let mut placed = Vec::new();
@@ -905,9 +954,13 @@ impl Router {
             } else {
                 urgent.next().or_else(|| ordinary.next())
             };
-            let Some(i) = next else { break };
-            match self.route(&jobs[i], now_ms) {
+            let Some((i, tier)) = next else { break };
+            if taken[i] {
+                continue;
+            }
+            match self.route_at(&jobs[i], now_ms, tier, &|spec| permitted(i, spec)) {
                 Route::Assigned(placement) => {
+                    taken[i] = true;
                     let overtakes = jobs[i].urgent && ordinary.peek().is_some();
                     self.urgent_streak = if overtakes {
                         self.urgent_streak.saturating_add(1)

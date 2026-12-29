@@ -249,6 +249,7 @@ impl Rig {
                 trusted: node.trusted,
                 filters: vec![node.filter()],
                 memory_cap_mb: node.memory_cap_mb,
+                idle_cap_mb: node.memory_cap_mb,
                 memory_class: None,
                 active_leases: 0,
                 slots: 1,
@@ -654,6 +655,8 @@ fn refused_picks_go_to_somebody_else_first() {
         lane_id: LANE.into(),
         request_id,
         is_draft: false,
+        backfill_until_ms: None,
+        exact_fit: true,
     });
     assert_eq!(rig.plan(&[first]), []);
     assert_ne!(rig.plan(&[&a, &b])[0].0, worker_id);
@@ -776,4 +779,140 @@ fn runtime_key_tracks_toolchains_and_pack_contents_not_urls() {
         .extension_packs
         .push(pack(4, 100));
     assert_ne!(resource_runtime(&envs), changed);
+}
+
+#[test]
+fn tier_fit_is_soft_and_age_beats_both_affinity_and_recent_usage() {
+    let rig = Rig::new();
+    let high = node(1, MemoryTier::T3_64G);
+    let low = node(2, T1);
+    rig.join(&high);
+    rig.join(&low);
+    let first = || rig.plan(&[&high]).remove(0).1;
+    rig.enqueue("light", "env-a", "busy", JobSchedule::default());
+    assert_eq!(first(), "light");
+    rig.wait(1_000);
+    rig.enqueue(
+        "medium",
+        "env-a",
+        "other",
+        JobSchedule {
+            min_memory_tier: T2,
+            ..JobSchedule::default()
+        },
+    );
+    assert_eq!(first(), "medium");
+    rig.enqueue(
+        "heavy",
+        "env-a",
+        "other",
+        JobSchedule {
+            min_memory_tier: high.tier,
+            ..JobSchedule::default()
+        },
+    );
+    assert_eq!(first(), "heavy");
+    let mut picks = rig.plan(&[&low, &high]);
+    picks.sort();
+    assert_eq!(
+        picks,
+        [
+            (high.worker_id.clone(), "heavy".into()),
+            (low.worker_id.clone(), "light".into())
+        ]
+    );
+
+    let rig = Rig::new();
+    rig.join(&high);
+    rig.enqueue("old", "env-a", "busy", JobSchedule::default());
+    rig.wait(300_000);
+    for _ in 0..50 {
+        rig.scheduler.state().policy.record(Some("BUSY"), rig.now());
+    }
+    rig.enqueue(
+        "fresh",
+        "env-a",
+        "quiet",
+        JobSchedule {
+            min_memory_tier: high.tier,
+            ..JobSchedule::default()
+        },
+    );
+    assert_eq!(rig.plan(&[&high])[0].1, "old");
+    rig.wait(600_000);
+    rig.holds(&high, &[7]);
+    assert_eq!(rig.plan(&[&high])[0].1, "old");
+}
+
+#[test]
+fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
+    let rig = Rig::new();
+    let worker = Node {
+        memory_cap_mb: 4096,
+        ..node(1, T2).only("env-a")
+    };
+    rig.join(&worker);
+    let light = |timeout_secs| JobSchedule {
+        timeout_secs,
+        est_peak_ram_mb: 3072,
+        ..JobSchedule::default()
+    };
+    rig.enqueue("running", "env-a", "other", light(180));
+    let running = rig.claim(&worker, "running").unwrap().lease.lease_ref();
+    rig.store
+        .start(&running, &worker.worker_id, 90_000, rig.now())
+        .unwrap();
+    let offer = Demand {
+        worker_id: worker.worker_id.clone(),
+        trusted: false,
+        filters: vec![worker.filter()],
+        memory_cap_mb: worker.memory_cap_mb,
+        idle_cap_mb: 8192,
+        memory_class: Some(MemoryClass::Split),
+        active_leases: 1,
+        slots: 4,
+    };
+    let plan = || {
+        rig.scheduler
+            .plan(&[Seeker {
+                demand: &offer,
+                active_leases: 1,
+                slots: 4,
+            }])
+            .unwrap()
+    };
+    let heavy = JobSchedule {
+        min_memory_tier: T2,
+        est_peak_ram_mb: 8192,
+        ..JobSchedule::default()
+    };
+    rig.enqueue("own", "env-a", "MEMBER-1", heavy.clone());
+    rig.enqueue("wrong-env", "env-b", "author", heavy.clone());
+    rig.enqueue(
+        "too-large",
+        "env-a",
+        "author",
+        JobSchedule {
+            min_memory_tier: T4,
+            ..heavy.clone()
+        },
+    );
+    rig.enqueue("long", "env-a", "author", light(180));
+    assert_eq!(plan()[0].request_id, "long");
+    rig.enqueue("head", "env-a", "author", heavy);
+    assert!(plan().is_empty());
+    rig.enqueue("short", "env-a", "author", light(30));
+    let picks = plan();
+    assert_eq!(picks[0].request_id, "short");
+    assert_eq!(picks[0].backfill_until_ms, Some(rig.now() + 90_000));
+    rig.wait(60_001);
+    rig.store
+        .renew(&running, &worker.worker_id, 90_000, rig.now())
+        .unwrap();
+    assert!(plan().is_empty());
+    assert_eq!(
+        rig.scheduler.metrics.scheduler_backfill_reservations.get(),
+        1
+    );
+    assert_eq!(rig.scheduler.metrics.scheduler_backfill_dispatches.get(), 0);
 }

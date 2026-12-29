@@ -29,6 +29,8 @@ pub struct Demand {
     /// One per lane, most urgent lane first.
     pub filters: Vec<ClaimFilter>,
     pub memory_cap_mb: u32,
+    /// For planning only. Never used as a lease or execution limit.
+    pub idle_cap_mb: u32,
     pub memory_class: Option<pmev_contract::edge_v2::MemoryClass>,
     pub active_leases: u32,
     /// Leases it may hold at once.
@@ -224,7 +226,8 @@ impl Dispatcher {
 
     /// Carry out one plan. Says whether another one might place more jobs.
     async fn round(&self, open: &mut HashMap<String, Waiter>) -> bool {
-        let demands: Vec<_> = open.values().map(|w| w.demand.clone()).collect();
+        let mut demands: Vec<_> = open.values().map(|w| w.demand.clone()).collect();
+        demands.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
         let scheduler = self.scheduler.clone();
         let plan = move || {
             let seekers: Vec<_> = demands
@@ -319,7 +322,23 @@ fn claim_picked(
             request_id: Some(request_id.clone()),
             ..filter.clone()
         };
-        if let Some(claimed) = store.claim(named, now_ms())? {
+        // A canary can replace a pick and a batch can wait on the writer.
+        // Check the actual job at claim time. Never bypass a due canary
+        // merely because it would overrun the reservation.
+        let timeout = if pick.backfill_until_ms.is_some() {
+            let Some(job) = store.job(&filter.lane_id, request_id)? else {
+                return Ok(None);
+            };
+            Some(job.schedule.timeout_secs)
+        } else {
+            None
+        };
+        let now = now_ms();
+        if timeout.is_some_and(|secs| !pick.within_reservation(now, secs)) {
+            return Ok(None);
+        }
+        if let Some(claimed) = store.claim(named, now)? {
+            scheduler.dispatched(pick, &claimed.job);
             return Ok(Some(claimed));
         }
     }

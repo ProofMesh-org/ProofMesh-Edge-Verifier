@@ -453,3 +453,55 @@ fn waiting_history_stays_with_each_job_across_cursor_ranges() {
         }
     }
 }
+
+#[test]
+fn scheduler_snapshot_uses_live_allocations_and_schema_seven() {
+    let f = Fixture::new();
+    let mut short = job("short", FORMAL);
+    short.schedule.timeout_secs = 30;
+    f.store.enqueue(short, T0).unwrap();
+    let page = waiting(&f, T0);
+    assert_eq!(page[0].timeout_secs, 30);
+    let cursor = page[0].cursor;
+    assert_eq!(f.store.waiting_reserved(LANE, &[cursor], T0).unwrap(), page);
+    assert!(f
+        .store
+        .waiting_reserved("other", &[cursor], T0)
+        .unwrap()
+        .is_empty());
+    let lease = f.run("a", T0 + 100);
+    assert!(f
+        .store
+        .waiting_reserved(LANE, &[cursor], T0 + 101)
+        .unwrap()
+        .is_empty());
+    f.enqueue("long");
+    let long = f.claim("b", T0 + 200);
+    let active = f.store.active_allocations(T0 + 201).unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(
+        active[0],
+        ActiveAllocation {
+            worker_id: "a".into(),
+            memory_cap_mb: 4096,
+            release_ms: T0 + 30_100,
+            submitter_member_id: Some("Author".into()),
+            canary: false,
+        }
+    );
+    assert_eq!(active[1].release_ms, long.expires_at_ms);
+    f.store
+        .give_back(&long.lease_ref(), "b", 0, T0 + 300)
+        .unwrap();
+    assert_eq!(f.store.active_allocations(T0 + 301).unwrap().len(), 1);
+    assert!(f
+        .store
+        .active_allocations(lease.expires_at_ms)
+        .unwrap()
+        .is_empty());
+    let version: i64 = f
+        .sql()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+}

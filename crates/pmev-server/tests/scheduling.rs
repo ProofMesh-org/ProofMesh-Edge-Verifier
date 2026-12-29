@@ -214,6 +214,7 @@ struct Rig {
     pack: Arc<Pack>,
     store: Store,
     scheduler: Arc<Scheduler>,
+    metrics: Arc<Metrics>,
     wake: Arc<Notify>,
     address: SocketAddr,
     http: reqwest::Client,
@@ -266,13 +267,14 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
     let wake = Arc::new(Notify::new());
     let (stop, shutdown) = watch::channel(false);
     let limits = edge.connection_limits();
+    let metrics = Arc::new(Metrics::default());
     let service = edge_api::build(EdgeSetup {
         config: edge,
         state_dir: dir.path(),
         lanes: &config(&vars(dir.path())).lanes,
         host_origin: &host_origin,
         store: store.clone(),
-        metrics: Arc::new(Metrics::default()),
+        metrics: metrics.clone(),
         wake: wake.clone(),
         hooks: EdgeHooks::default(),
         shutdown: shutdown.clone(),
@@ -289,6 +291,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         pack,
         store,
         scheduler: service.scheduler,
+        metrics,
         wake,
         address,
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -438,6 +441,41 @@ impl Node<'_> {
         }
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         Some(ClaimAssignment::decode(&body).unwrap())
+    }
+
+    async fn claim_class(&self, class: MemoryClass) -> Option<pmev_store::JobLease> {
+        let mut request = common::claim_request(&self.worker_id, "lean4:l1", 1);
+        request.memory_tier = self.tier;
+        request.free_ram_mb = if class == MemoryClass::Split {
+            6_827
+        } else {
+            self.ram_mb()
+        };
+        request.toolchains = [self.toolchain.to_owned()].into();
+        let response = self
+            .rig
+            .http
+            .post(format!("http://{}{PATH_CLAIM}", self.rig.address))
+            .bearer_auth(&self.token)
+            .header(HEADER_MEMORY_CLASS, class.header())
+            .header("content-type", "application/json")
+            .body(request.encode().unwrap())
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::NO_CONTENT {
+            return None;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let assignment = ClaimAssignment::decode(&response.bytes().await.unwrap()).unwrap();
+        let held = self
+            .rig
+            .store
+            .find_lease(&assignment.lease.lease_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.memory_cap_mb, assignment.execution_spec.memory_cap_mb);
+        Some(held.lease)
     }
 
     /// The real id of the job claimed.
@@ -794,4 +832,74 @@ fn memory_of_two_thousand_nodes() {
         assert!(used <= pmev_scheduler::chbl_router::DIGEST_BUDGET_BYTES);
         assert!(after.saturating_sub(before) < 250 << 20);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backfill_drains_for_a_whole_tier_two_claim_and_exports_counters() {
+    let rig = rig().await;
+    let big = rig.node("big", T2).await;
+    let split = MemoryClass::Split;
+    let light = |timeout_secs| JobSchedule {
+        timeout_secs,
+        est_peak_ram_mb: 3_072,
+        ..JobSchedule::default()
+    };
+    rig.enqueue("running", "owner", light(90));
+    let running = big.claim_class(split).await.unwrap();
+    rig.enqueue("long", "owner", light(180));
+    rig.enqueue(
+        "heavy",
+        "owner",
+        JobSchedule {
+            min_memory_tier: T2,
+            est_peak_ram_mb: 12_288,
+            ..JobSchedule::default()
+        },
+    );
+    rig.enqueue("short", "owner", light(30));
+    let short = big.claim_class(split).await.unwrap();
+    assert_eq!(short.request_id, "short");
+    assert_eq!(big.claim_class(split).await, None);
+    // An incapable node can take the long job immediately.
+    let small = rig.node("small", T1).await;
+    assert_eq!(small.claim_class(split).await.unwrap().request_id, "long");
+    for lease in [running, short] {
+        rig.store
+            .give_back(&lease.lease_ref(), &big.worker_id, 60_000, now_ms())
+            .unwrap();
+    }
+    let heavy = big.claim_class(MemoryClass::Whole).await.unwrap();
+    assert_eq!(heavy.request_id, "heavy");
+    let mut metrics = String::new();
+    rig.metrics.render(&mut metrics);
+    for (counter, count) in [
+        ("backfill_dispatches", 1),
+        ("backfill_reservations", 1),
+        ("best_fit_hits", 2),
+    ] {
+        assert!(metrics.contains(&format!("# TYPE pmev_scheduler_{counter}_total counter\n")));
+        assert!(metrics.contains(&format!("pmev_scheduler_{counter}_total {count}\n")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fair_share_prefers_a_quiet_member_and_keeps_all_legacy_slots_busy() {
+    let rig = rig().await;
+    let worker = rig.node("multi", T2).await;
+    for i in 0..20 {
+        rig.enqueue(&format!("flood-{i}"), "Flood", JobSchedule::default());
+    }
+    assert_eq!(worker.takes(2).await.as_deref(), Some("flood-0"));
+    rig.enqueue("quiet", "other", JobSchedule::default());
+    assert_eq!(worker.takes(2).await.as_deref(), Some("quiet"));
+    for _ in 2..16 {
+        assert!(worker.takes(2).await.unwrap().starts_with("flood-"));
+    }
+    assert_eq!(
+        rig.store
+            .active_leases(&worker.worker_id, now_ms())
+            .unwrap(),
+        16
+    );
+    assert_eq!(worker.takes(1).await, None);
 }

@@ -304,12 +304,31 @@ pub struct JobEscalation {
     pub state: Option<String>,
 }
 
+/// A live worker allocation across all lanes. Submitted leases belong to the
+/// center and consume neither worker capacity nor submitter slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAllocation {
+    pub worker_id: String,
+    pub memory_cap_mb: u32,
+    pub release_ms: u64,
+    pub submitter_member_id: Option<String>,
+    pub canary: bool,
+}
+
 /// Position in the list of waiting jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitingCursor {
     priority: u8,
     queue_at_ms: i64,
     job_id: i64,
+}
+
+impl WaitingCursor {
+    /// Normally creation time. A timeout explicitly sent to the back of
+    /// its band begins waiting again from the requeue, per migration 003.
+    pub fn queue_at_ms(self) -> u64 {
+        uint(self.queue_at_ms)
+    }
 }
 
 /// A job without a lease, with everything that limits who may run it.
@@ -323,6 +342,7 @@ pub struct WaitingJob {
     pub required_closure_id: String,
     pub minhash: [u64; 3],
     pub est_peak_ram_mb: u32,
+    pub timeout_secs: u32,
     pub priority: u8,
     pub created_at_ms: u64,
     pub first_started_at_ms: Option<u64>,
@@ -1875,6 +1895,31 @@ impl Store {
         })
     }
 
+    /// Revalidate reserved heads that fell outside the rotating page window.
+    /// Cursors supply row IDs only. Recheck lane, state, hold and exclusions.
+    pub fn waiting_reserved(
+        &self,
+        lane_id: &str,
+        cursors: &[WaitingCursor],
+        now_ms: u64,
+    ) -> Result<Vec<WaitingJob>> {
+        let now = int(now_ms)?;
+        let ids: Vec<_> = cursors.iter().map(|c| c.job_id).collect();
+        let json =
+            serde_json::to_string(&ids).map_err(|_| StoreError::Invalid("invalid reserved IDs"))?;
+        self.read(|conn| {
+            let mut jobs = Vec::new();
+            append_waiting(
+                conn,
+                WAITING_RESERVED,
+                params![lane_id, now, ids.len() as i64, json],
+                &mut jobs,
+            )?;
+            waiting_history(conn, &mut jobs, now)?;
+            Ok(jobs)
+        })
+    }
+
     /// Keep a cooled queue prefix from taking all the scheduler's picks. This
     /// snapshot is advisory. Both claim paths check the same gate under the
     /// writer lock, even when an offer changes between planning and claiming.
@@ -1963,6 +2008,38 @@ impl Store {
                 worker_tier: tier(r.get(9)?)?,
                 memory_cap_mb: small(r.get(10)?),
             }))
+        })
+    }
+
+    /// One indexed snapshot per nonempty plan, independent of lease history.
+    /// Use the earlier of expiry and the execution estimate. Setup, renewals
+    /// and upload grace must not buy more time for a backfill.
+    pub fn active_allocations(&self, now_ms: u64) -> Result<Vec<ActiveAllocation>> {
+        let now = int(now_ms)?;
+        self.read_single(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT l.worker_id, l.memory_cap_mb, l.expires_at_ms,
+                        COALESCE(l.started_at_ms, l.acquired_at_ms), j.timeout_secs,
+                        j.submitter_member_id, j.canary_kind IS NOT NULL
+                 FROM job_leases l INDEXED BY idx_leases_expiry
+                 JOIN jobs j USING (job_id)
+                 WHERE l.released_at_ms IS NULL AND l.lease_state <> 'submitted'
+                   AND l.expires_at_ms > ?1 ORDER BY l.expires_at_ms",
+            )?;
+            let mut rows = stmt.query([now])?;
+            let mut active = Vec::new();
+            while let Some(r) = rows.next()? {
+                let start = uint(r.get(3)?);
+                let timeout = u64::from(small(r.get(4)?)) * 1_000;
+                active.push(ActiveAllocation {
+                    worker_id: r.get(0)?,
+                    memory_cap_mb: small(r.get(1)?),
+                    release_ms: uint(r.get(2)?).min(start.saturating_add(timeout)),
+                    submitter_member_id: r.get(5)?,
+                    canary: r.get(6)?,
+                });
+            }
+            Ok(active)
         })
     }
 
@@ -2137,14 +2214,21 @@ const WAITING_SAME_TIME: &str = "priority = ?4 AND queue_at_ms = ?5 AND job_id >
 const WAITING_LATER: &str = "priority = ?4 AND queue_at_ms > ?5";
 const WAITING_LOWER: &str = "priority < ?4";
 
+const WAITING_RESERVED: &str = "job_id IN (SELECT value FROM json_each(?4))";
+
 fn waiting_sql(range: &str) -> String {
+    let index = if range == WAITING_RESERVED {
+        "NOT INDEXED"
+    } else {
+        "INDEXED BY idx_jobs_waiting"
+    };
     format!(
         "SELECT job_id, priority, created_at_ms, request_id, capability, environment_id,
                 required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
                 min_memory_tier, infra_oom_escalations, escalation_allowed,
                 trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms
-         FROM jobs INDEXED BY idx_jobs_waiting
+                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs
+         FROM jobs {index}
          WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
            AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
            AND isolated = 0 AND hold_until_ms <= ?2 AND {range}
@@ -2177,6 +2261,7 @@ fn append_waiting(
             minhash: [hash(7)?, hash(8)?, hash(9)?],
             est_peak_ram_mb: small(r.get(10)?),
             priority: cursor.priority,
+            timeout_secs: small(r.get(20)?),
             created_at_ms: uint(r.get(2)?),
             deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
             min_tier: tier(r.get(12)?)?,

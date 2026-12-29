@@ -11,9 +11,12 @@
 //! `trusted` always means a machine of the center itself, by configuration. A role the
 //! Host gave to a member does not count.
 
+mod slurm;
+
 use crate::edge_api::canary::{trust_record, write_back};
 use crate::edge_api::dispatch::Demand;
 use crate::edge_api::{EdgeEnvironment, PackIndex};
+use crate::metrics::Metrics;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use pmev_cas::local_store::{LocalStore, Pinned, StoreError as CasError};
@@ -103,6 +106,15 @@ pub struct Pick {
     pub request_id: String,
     /// The selected job's capability matters when a worker offers both L1 modes.
     pub is_draft: bool,
+    pub(crate) backfill_until_ms: Option<u64>,
+    pub(crate) exact_fit: bool,
+}
+
+impl Pick {
+    pub(crate) fn within_reservation(&self, now: u64, timeout_secs: u32) -> bool {
+        self.backfill_until_ms
+            .is_none_or(|until| slurm::finishes_by(now, timeout_secs, until))
+    }
 }
 
 /// The files of one module of a pack, held to check custody answers.
@@ -119,6 +131,7 @@ struct References {
 #[derive(Default)]
 struct State {
     router: Router,
+    policy: slurm::Policy,
     /// Challenged workers, and whether they were heard from since.
     asked: HashMap<String, bool>,
     custody: CustodyLedger,
@@ -139,6 +152,7 @@ struct State {
 }
 
 pub struct Scheduler {
+    metrics: Arc<Metrics>,
     store: Store,
     /// By environment.
     closures: HashMap<String, Arc<Closure>>,
@@ -307,6 +321,7 @@ impl State {
         }
         if now_ms.saturating_sub(self.evicted_ms) >= EVICT_INTERVAL_MS {
             self.evicted_ms = now_ms;
+            self.policy.sweep(now_ms);
             self.router.evict_stale(now_ms, MAX_SILENCE_MS);
             let router = &self.router;
             self.central
@@ -432,6 +447,7 @@ impl Scheduler {
         Self {
             store,
             closures,
+            metrics: Arc::default(),
             no_closure,
             references: None,
             packs,
@@ -441,6 +457,26 @@ impl Scheduler {
                 custody: CustodyLedger::new(CUSTODY_DEADLINE_MS),
                 ..State::default()
             }),
+        }
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Only a committed named claim consumes share, never a speculative pick.
+    pub(crate) fn dispatched(&self, pick: &Pick, job: &pmev_store::JobRecord) {
+        if pick.backfill_until_ms.is_some() {
+            self.metrics.scheduler_backfill_dispatches.add(1);
+        }
+        if job.schedule.canary_kind.is_none() {
+            self.state()
+                .policy
+                .record(job.submitter_member_id.as_deref(), (self.clock)());
+            if pick.exact_fit {
+                self.metrics.scheduler_best_fit_hits.add(1);
+            }
         }
     }
 
@@ -830,11 +866,11 @@ impl Scheduler {
             .iter()
             .map(|s| (s.demand.worker_id.as_str(), s.demand.memory_cap_mb))
             .collect();
-        let mut picks = Vec::new();
-        let mut taken: HashSet<(String, String)> = HashSet::new();
+        let mut found = Vec::new();
+        let mut heads = self.state().policy.heads(seekers);
+        let mut seen = HashSet::new();
         let mut ends: HashMap<&str, WaitingCursor> = HashMap::new();
         for step in 0..STEPS {
-            let mut found: Vec<(&str, WaitingJob)> = Vec::new();
             for &lane in &lanes {
                 let after = match step {
                     0 => None,
@@ -854,8 +890,6 @@ impl Scheduler {
                     },
                 };
                 let mut page = self.store.waiting_jobs(lane, after, PAGE, now_ms)?;
-                self.store
-                    .mark_resource_backoffs(&mut page, &offers, now_ms)?;
                 let more = page.len() == PAGE as usize;
                 let end = page.last().filter(|_| more).map(|job| job.cursor);
                 match end {
@@ -870,36 +904,38 @@ impl Scheduler {
                         None => drop(state.resume.remove(lane)),
                     }
                 }
+                if let Some(mut reserved) = heads.remove(lane) {
+                    reserved.retain(|r| !page.iter().any(|job| job.cursor == *r));
+                    if !reserved.is_empty() {
+                        page.extend(self.store.waiting_reserved(lane, &reserved, now_ms)?);
+                    }
+                }
+                page.retain(|job| seen.insert((lane, job.request_id.clone())));
+                self.store
+                    .mark_resource_backoffs(&mut page, &offers, now_ms)?;
                 found.extend(page.into_iter().map(|job| (lane, job)));
             }
-            found.retain(|(lane, job)| {
-                !taken.contains(&((*lane).to_owned(), job.request_id.clone()))
-            });
-            let mut state = self.state();
-            if !found.is_empty() {
-                let demands: Vec<JobDemand> = found
-                    .iter()
-                    .map(|(lane, job)| JobDemand {
-                        classes: class_bit(lane, &job.capability),
-                        environments: environment_bit(&job.environment_id),
-                        ..state.demand(self, lane, job)
-                    })
-                    .collect();
-                for (index, placement) in state.router.route_all(&demands, now_ms) {
-                    let (lane, job) = &found[index];
-                    taken.insert(((*lane).to_owned(), job.request_id.clone()));
-                    picks.push(Pick {
-                        worker_id: placement.worker_id,
-                        lane_id: (*lane).to_owned(),
-                        request_id: job.request_id.clone(),
-                        is_draft: job.capability == DRAFT_CAPABILITY,
-                    });
-                }
-            }
-            if ends.is_empty() || state.router.ready() == 0 {
+            if ends.is_empty() {
                 break;
             }
         }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active = self.store.active_allocations(now_ms)?;
+        let mut state = self.state();
+        let demands = found
+            .iter()
+            .map(|(lane, job)| JobDemand {
+                classes: class_bit(lane, &job.capability),
+                environments: environment_bit(&job.environment_id),
+                ..state.demand(self, lane, job)
+            })
+            .collect();
+        let (picks, reservations) = state.place(seekers, &found, demands, active, now_ms);
+        self.metrics
+            .scheduler_backfill_reservations
+            .add(reservations);
         Ok(picks)
     }
 

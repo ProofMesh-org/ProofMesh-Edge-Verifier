@@ -66,12 +66,12 @@ pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};
 pub use job_repo::{
-    CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate, JobEscalation,
-    JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup, LeaseRecord, LeaseState,
-    MemberFaultStatus, MemberFaults, NewJob, PendingVerification, Postponed, QueueCounts,
-    ReapSummary, ResourceDecision, Submission, SubmitOutcome, SubmitReply, Verdict,
-    VerificationMode, WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT, PRIORITY_BACKGROUND,
-    PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL, PRIORITY_TIMEOUT_RETRY,
+    ActiveAllocation, CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate,
+    JobEscalation, JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup,
+    LeaseRecord, LeaseState, MemberFaultStatus, MemberFaults, NewJob, PendingVerification,
+    Postponed, QueueCounts, ReapSummary, ResourceDecision, Submission, SubmitOutcome, SubmitReply,
+    Verdict, VerificationMode, WaitingCursor, WaitingJob, WorkerReport, PAYLOAD_FORMAT,
+    PRIORITY_BACKGROUND, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL, PRIORITY_TIMEOUT_RETRY,
     PRIORITY_TRUSTED_CONFIRM,
 };
 pub use module_repo::{

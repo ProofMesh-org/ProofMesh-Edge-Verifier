@@ -29,6 +29,9 @@ pub struct Metrics {
     requests: Mutex<BTreeMap<(String, &'static str, u16), u64>>,
     reviews: Mutex<BTreeMap<&'static str, u64>>,
     central: Mutex<(BTreeMap<String, bool>, u64)>,
+    pub(crate) scheduler_backfill_dispatches: Counter,
+    pub(crate) scheduler_backfill_reservations: Counter,
+    pub(crate) scheduler_best_fit_hits: Counter,
     pub kernel_disagreements: Counter,
     pub callback_delivered: Counter,
     pub callback_demoted_zero: Counter,
@@ -283,6 +286,24 @@ impl Metrics {
     /// Prometheus text format.
     pub fn render(&self, out: &mut String) {
         for (name, kind, help, value) in [
+            (
+                "pmev_scheduler_backfill_dispatches_total",
+                "counter",
+                "Worker leases issued within a reserved start horizon.",
+                self.scheduler_backfill_dispatches.get(),
+            ),
+            (
+                "pmev_scheduler_backfill_reservations_total",
+                "counter",
+                "New worker reservations for a waiting job.",
+                self.scheduler_backfill_reservations.get(),
+            ),
+            (
+                "pmev_scheduler_best_fit_hits_total",
+                "counter",
+                "Non-canary leases issued on the exact minimum tier.",
+                self.scheduler_best_fit_hits.get(),
+            ),
             (
                 "pmev_r2_packs_enabled",
                 "gauge",
