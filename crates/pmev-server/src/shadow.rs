@@ -594,32 +594,7 @@ impl Journal {
         side: Side,
         verdict: &str,
     ) -> Sql<Option<Finding>> {
-        let column = side.column();
-        self.with(|tx| {
-            tx.execute(
-                &format!(
-                    "UPDATE jobs SET {column} = coalesce({column}, ?3)
-                     WHERE lane = ?1 AND request_id = ?2"
-                ),
-                params![lane, request_id, verdict],
-            )?;
-            let both: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT primary_verdict, candidate_verdict FROM jobs
-                     WHERE lane = ?1 AND request_id = ?2
-                     AND primary_verdict IS NOT NULL AND candidate_verdict IS NOT NULL
-                     AND (class IS NULL OR class = 'inconclusive')",
-                    params![lane, request_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let Some((primary, candidate)) = both else {
-                return Ok(None);
-            };
-            let finding = compare_verdicts(&primary, &candidate);
-            close(tx, lane, request_id, finding.0, finding.1)?;
-            Ok(Some(finding))
-        })
+        self.with(|tx| settle_in_tx(tx, lane, request_id, side, verdict))
     }
 
     /// An answer that breaks the contract ends the comparison of a job.
@@ -673,6 +648,39 @@ impl Journal {
             Ok(())
         })
     }
+}
+
+fn settle_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    lane: &str,
+    request_id: &str,
+    side: Side,
+    verdict: &str,
+) -> Sql<Option<Finding>> {
+    let column = side.column();
+    tx.execute(
+        &format!(
+            "UPDATE jobs SET {column} = coalesce({column}, ?3)
+             WHERE lane = ?1 AND request_id = ?2"
+        ),
+        params![lane, request_id, verdict],
+    )?;
+    let both: Option<(String, String)> = tx
+        .query_row(
+            "SELECT primary_verdict, candidate_verdict FROM jobs
+             WHERE lane = ?1 AND request_id = ?2
+             AND primary_verdict IS NOT NULL AND candidate_verdict IS NOT NULL
+             AND (class IS NULL OR class = 'inconclusive')",
+            params![lane, request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((primary, candidate)) = both else {
+        return Ok(None);
+    };
+    let finding = compare_verdicts(&primary, &candidate);
+    close(tx, lane, request_id, finding.0, finding.1)?;
+    Ok(Some(finding))
 }
 
 fn close(
@@ -1311,7 +1319,7 @@ pub async fn start(
 
 // ---------------------------------------------------------------- report
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Tally {
     /// `submission` or `job`.
     pub scope: &'static str,
@@ -1321,7 +1329,7 @@ pub struct Tally {
     pub count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Divergence {
     pub lane: String,
     pub request_id: String,
@@ -1330,11 +1338,43 @@ pub struct Divergence {
     pub candidate: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JobOutcomeTally {
+    pub class: String,
+    pub primary_verdict: Option<String>,
+    pub candidate_verdict: Option<String>,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct JobSummary {
+    pub total_jobs: u64,
+    pub decisive_pairs: u64,
+    pub effective_agreements: u64,
+    pub decisive_disagreements: u64,
+    pub common_undecided_pairs: u64,
+    pub different_undecided_pairs: u64,
+    pub one_sided_undecided_jobs: u64,
+    pub missing_verdict_jobs: u64,
+    pub unknown_verdict_jobs: u64,
+    pub unknown_match_jobs: u64,
+    pub pending_jobs: u64,
+    pub inconclusive_jobs: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub tallies: Vec<Tally>,
+    /// Grouped by class and both raw verdicts, including missing values.
+    pub job_outcomes: Vec<JobOutcomeTally>,
     /// The first ones, oldest first.
     pub divergences: Vec<Divergence>,
+    /// Total divergence count. The divergences field is only a bounded sample for display.
+    pub divergence_count: u64,
+    pub jobs: JobSummary,
+    /// Historical conflicts that cannot be attributed to a submission in this shadow run.
+    pub unknown_history_submissions: u64,
+    /// Count of lost observations, not a count of distinct jobs.
     pub lost: u64,
 }
 
@@ -1346,17 +1386,129 @@ pub enum Gate {
     Insufficient,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictKind {
+    Decisive,
+    Undecided,
+    Missing,
+    Unknown,
+}
+
+fn verdict_kind(verdict: Option<&str>) -> VerdictKind {
+    match verdict {
+        Some(PASSED | REJECTED) => VerdictKind::Decisive,
+        Some(
+            "not_run"
+            | "fault:resource_limit"
+            | "fault:timeout"
+            | "fault:environment"
+            | "exhausted",
+        ) => VerdictKind::Undecided,
+        None => VerdictKind::Missing,
+        Some(_) => VerdictKind::Unknown,
+    }
+}
+
+impl JobSummary {
+    fn from_outcomes(outcomes: &[JobOutcomeTally]) -> Self {
+        let mut summary = Self::default();
+        for outcome in outcomes {
+            let count = outcome.count;
+            let primary = outcome.primary_verdict.as_deref();
+            let candidate = outcome.candidate_verdict.as_deref();
+            let primary_kind = verdict_kind(primary);
+            let candidate_kind = verdict_kind(candidate);
+            let both_decisive =
+                primary_kind == VerdictKind::Decisive && candidate_kind == VerdictKind::Decisive;
+            let same_decisive = both_decisive && primary == candidate;
+
+            summary.total_jobs += count;
+            if outcome.class == "pending" {
+                summary.pending_jobs += count;
+            }
+            if outcome.class == "inconclusive" {
+                summary.inconclusive_jobs += count;
+            }
+            if primary_kind == VerdictKind::Missing || candidate_kind == VerdictKind::Missing {
+                summary.missing_verdict_jobs += count;
+            }
+            if primary_kind == VerdictKind::Unknown || candidate_kind == VerdictKind::Unknown {
+                summary.unknown_verdict_jobs += count;
+            }
+            if (outcome.class == "match" && same_decisive)
+                || (outcome.class == "divergence" && both_decisive)
+            {
+                summary.decisive_pairs += count;
+            }
+            if outcome.class == "match" && same_decisive {
+                summary.effective_agreements += count;
+            }
+            if outcome.class == "divergence" && both_decisive && !same_decisive {
+                summary.decisive_disagreements += count;
+            }
+            if primary_kind == VerdictKind::Undecided && candidate_kind == VerdictKind::Undecided {
+                if primary == candidate {
+                    summary.common_undecided_pairs += count;
+                } else {
+                    summary.different_undecided_pairs += count;
+                }
+            }
+            if matches!(
+                (primary_kind, candidate_kind),
+                (VerdictKind::Decisive, VerdictKind::Undecided)
+                    | (VerdictKind::Undecided, VerdictKind::Decisive)
+            ) {
+                summary.one_sided_undecided_jobs += count;
+            }
+            if outcome.class == "match"
+                && !same_decisive
+                && !(primary_kind == VerdictKind::Undecided
+                    && candidate_kind == VerdictKind::Undecided
+                    && primary == candidate)
+            {
+                summary.unknown_match_jobs += count;
+            }
+        }
+        summary
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictGate {
+    Passed,
+    Diverged,
+    InsufficientAgreements,
+    InsufficientCoverage,
+    LostObservations,
+    UnknownRecords,
+}
+
+impl StrictGate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Diverged => "diverged",
+            Self::InsufficientAgreements => "insufficient_agreements",
+            Self::InsufficientCoverage => "insufficient_coverage",
+            Self::LostObservations => "lost_observations",
+            Self::UnknownRecords => "unknown_records",
+        }
+    }
+}
+
 impl Report {
     /// Read the journal in `state_dir`, also while the relay is running.
     pub fn read(state_dir: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             state_dir.join("shadow.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // A report is a single snapshot even while the relay is still writing.
+        let tx = conn.transaction()?;
         let mut tallies = Vec::new();
         for (scope, table) in [("submission", "submissions"), ("job", "jobs")] {
-            let mut rows = conn.prepare(&format!(
+            let mut rows = tx.prepare(&format!(
                 "SELECT coalesce(class, 'pending'), coalesce(kind, ''), count(*)
                  FROM {table} GROUP BY 1, 2 ORDER BY 1, 2"
             ))?;
@@ -1370,7 +1522,7 @@ impl Report {
             })?;
             tallies.extend(rows.collect::<Sql<Vec<_>>>()?);
         }
-        let mut rows = conn.prepare(
+        let mut rows = tx.prepare(
             "SELECT lane, request_id, kind, a, b FROM (
                  SELECT at_ms, lane, request_id, kind,
                      primary_status || ' ' || primary_code AS a,
@@ -1393,10 +1545,47 @@ impl Report {
                 })
             })?
             .collect::<Sql<Vec<_>>>()?;
-        let lost: i64 = conn.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+        drop(rows);
+        let mut rows = tx.prepare(
+            "SELECT coalesce(class, 'pending'), primary_verdict, candidate_verdict, count(*)
+             FROM jobs GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+        )?;
+        let job_outcomes = rows
+            .query_map([], |row| {
+                Ok(JobOutcomeTally {
+                    class: row.get(0)?,
+                    primary_verdict: row.get(1)?,
+                    candidate_verdict: row.get(2)?,
+                    count: row.get::<_, i64>(3)?.unsigned_abs(),
+                })
+            })?
+            .collect::<Sql<Vec<_>>>()?;
+        drop(rows);
+        let jobs = JobSummary::from_outcomes(&job_outcomes);
+        let divergence_count: i64 = tx.query_row(
+            "SELECT (SELECT count(*) FROM submissions WHERE class = 'divergence')
+                 + (SELECT count(*) FROM jobs WHERE class = 'divergence')",
+            [],
+            |row| row.get(0),
+        )?;
+        let lost: i64 = tx.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+        let unknown_history_submissions = tallies
+            .iter()
+            .filter(|tally| {
+                tally.scope == "submission"
+                    && tally.class == Class::Inconclusive.as_str()
+                    && tally.kind == "unknown_history"
+            })
+            .map(|tally| tally.count)
+            .sum();
+        tx.commit()?;
         Ok(Self {
             tallies,
+            job_outcomes,
             divergences,
+            divergence_count: divergence_count.unsigned_abs(),
+            jobs,
+            unknown_history_submissions,
             lost: lost.unsigned_abs(),
         })
     }
@@ -1416,6 +1605,17 @@ impl Report {
             + self.count("job", Class::Divergence)
     }
 
+    /// Decisive paired coverage among every job row, including pending and
+    /// inconclusive jobs. Lost observations are reported separately because they
+    /// cannot be attributed to unique jobs.
+    pub fn coverage_basis_points(&self) -> u16 {
+        if self.jobs.total_jobs == 0 {
+            return 0;
+        }
+        ((u128::from(self.jobs.decisive_pairs) * 10_000) / u128::from(self.jobs.total_jobs))
+            .min(10_000) as u16
+    }
+
     /// Submissions and jobs without a comparison. They do not fail the gate, but the
     /// operator has to look at them: a run that compared half the traffic proves half.
     pub fn not_compared(&self) -> u64 {
@@ -1425,12 +1625,33 @@ impl Report {
     }
 
     pub fn gate(&self, minimum: u64) -> Gate {
-        if !self.divergences.is_empty() {
+        if self.divergence_count > 0 {
             Gate::Diverged
         } else if self.compared() < minimum {
             Gate::Insufficient
         } else {
             Gate::Passed
+        }
+    }
+
+    /// Strict staging gate. Coverage is decisive pairs / all jobs; lost journal
+    /// observations fail independently and are never added to the denominator.
+    pub fn strict_gate(&self, minimum_agreements: u64, minimum_coverage_bps: u16) -> StrictGate {
+        if self.divergence_count > 0 {
+            StrictGate::Diverged
+        } else if self.lost > 0 {
+            StrictGate::LostObservations
+        } else if self.jobs.unknown_match_jobs > 0 {
+            StrictGate::UnknownRecords
+        } else if self.jobs.effective_agreements < minimum_agreements {
+            StrictGate::InsufficientAgreements
+        } else if self.jobs.total_jobs == 0
+            || u128::from(self.jobs.decisive_pairs) * 10_000
+                < u128::from(self.jobs.total_jobs) * u128::from(minimum_coverage_bps)
+        {
+            StrictGate::InsufficientCoverage
+        } else {
+            StrictGate::Passed
         }
     }
 }

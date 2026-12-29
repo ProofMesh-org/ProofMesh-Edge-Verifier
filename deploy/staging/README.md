@@ -44,7 +44,17 @@ sudo env SSH_ORIGINAL_COMMAND="$DEV_SHA $digest $PROOFMESH_STAGING_ORIGIN" \
 
 接收端只切换独立的 current 链接，以运行 PID 的可执行文件核对版本。检查旧主池和代理的受信 L1 能力、候选鉴权、环境及新心跳。每次自动更新和回滚都要求 `/metrics` 中当前 `PM_VERIFY_ENVIRONMENT` 的 `pmev_central_review_attached{environment="…"} 1`、`pmev_canary_checker_attached{lane="L1"} 1` 和 `pmev_database_damaged 0`。库存为零允许通过，检查器未挂载则失败。
 
-首次灰度验收还要用 staging 测试客户端对 18781 做受控 L1 配对提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 `PM_VERIFY_URL` 指向 `http://127.0.0.1:18781`，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。用 `pmev-shadow report /var/lib/pmev-staging-shadow 1` 查看增量；按 [#32](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/issues/32) 单列双方有明确通过或拒绝的同判数、分歧、未比较和有效覆盖率。双方超时或仅 report 返回 0 不能证明可切流。
+首次灰度验收还要用 staging 测试客户端对 18781 做受控 L1 配对提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 PM_VERIFY_URL 指向 http://127.0.0.1:18781，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。
+
+按 [#32](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/issues/32) 检查影子账本时，使用严格门禁和 JSON 输出：
+
+~~~bash
+pmev-shadow report /var/lib/pmev-staging-shadow --strict --json
+~~~
+
+严格模式默认要求至少 1,000 对双方均给出 passed 或 rejected 且相同的裁决，并要求有效覆盖率为 100%；可用 --min-agreements N 和 --min-coverage PCT 明确覆盖阈值。有效覆盖率的分子是两边都给出明确通过/拒绝的 job 数，分母是账本内全部 job 行，包含 pending 和 inconclusive。双方同为 timeout 或 not_run 可保留为旧诊断 match，但不计严格同判或有效覆盖。对 job，Expected 表示旧侧未裁决新侧已裁决，或双方均未裁决但原因不同；candidate_undecided 表示旧侧有明确裁决而新侧没有，属于 divergence。对 submission，Expected 表示 Host 可见行为等价的已知差异。提交和 job 的任一 divergence 都拦截严格门禁；缺 verdict 的历史 match 单独列为 unknown 并拦截。lost 是观测丢失次数，不是唯一 job 数，单独显示并使严格门禁失败。
+
+旧命令 pmev-shadow report <state directory> [minimum compared jobs] 继续提供诊断。旧诊断门禁返回 0 不表示严格灰度验收通过。
 
 SSH 使用独立部署账户与专用密钥，authorized_keys 加 `restrict,command="/usr/bin/sudo -n /usr/local/sbin/pmev-staging-receive"`。只允许无参数接收端，用 visudo 校验以下规则，部署账户不能写接收端、配置、单元或发布目录。
 

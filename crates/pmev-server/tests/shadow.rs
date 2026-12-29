@@ -296,6 +296,23 @@ async fn report(state: &Path, done: impl Fn(&Report) -> bool) -> Report {
     }
 }
 
+fn cli_report(state: &Path, args: &[&str]) -> (i32, Value) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pmev-shadow"))
+        .arg("report")
+        .arg(state)
+        .args(args)
+        .output()
+        .unwrap();
+    let code = output.status.code().expect("report exits with a code");
+    let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "report JSON is invalid: {error}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    (code, value)
+}
+
 fn kinds(report: &Report, scope: &str) -> Vec<(String, String, u64)> {
     let tallies = report.tallies.iter().filter(|tally| tally.scope == scope);
     tallies
@@ -486,6 +503,20 @@ async fn a_changed_verdict_is_kept_across_restarts() {
     shadow.stop().await;
     let report = Report::read(dir.path()).unwrap();
     assert_eq!(report.gate(1), Gate::Diverged);
+    let (code, cli) = cli_report(
+        dir.path(),
+        &[
+            "--strict",
+            "--min-agreements",
+            "1",
+            "--min-coverage",
+            "100",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(cli["gate"], "diverged");
+    assert_eq!(cli["counts"]["divergences"], 1);
     let found = &report.divergences[0];
     assert_eq!(
         (found.request_id.as_str(), found.kind.as_str()),
@@ -510,6 +541,22 @@ async fn machine_faults_of_the_previous_verifier_are_expected() {
         [("expected".into(), "primary_undecided".into(), 1)]
     );
     assert_eq!(report.gate(1), Gate::Passed);
+    let (code, cli) = cli_report(
+        dir.path(),
+        &[
+            "--strict",
+            "--min-agreements",
+            "1",
+            "--min-coverage",
+            "100",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3);
+    assert_eq!(cli["gate"], "insufficient_agreements");
+    assert_eq!(cli["counts"]["compared_jobs_legacy"], 1);
+    assert_eq!(cli["counts"]["one_sided_undecided_jobs"], 1);
+    assert_eq!(cli["coverage"]["denominator_all_jobs"], 1);
 }
 
 #[tokio::test]
@@ -717,6 +764,22 @@ async fn the_new_server_agrees_with_a_scripted_previous_one() {
         [("match".into(), "verdict".into(), 1)]
     );
     assert_eq!(report.gate(1), Gate::Passed);
+    assert_eq!(report.jobs.effective_agreements, 1);
+    let (code, cli) = cli_report(
+        dir.path(),
+        &[
+            "--strict",
+            "--min-agreements",
+            "1",
+            "--min-coverage",
+            "100",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(cli["gate"], "passed");
+    assert_eq!(cli["counts"]["effective_agreements"], 1);
+    assert_eq!(cli["coverage"]["numerator_decisive_pairs"], 1);
     shadow.stop().await;
     running.stop().await;
 }
