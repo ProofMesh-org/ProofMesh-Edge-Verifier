@@ -476,29 +476,64 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     ensure_resource_backoff(conn, version == LEGACY_BACKOFF_VERSION)
 }
 
+const ADD_CLAIM_PROFILE: &str = "ALTER TABLE job_leases ADD COLUMN claim_resource_profile BLOB";
+const CLAIM_HISTORY_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_jobs_claim_resource_history
+         ON jobs (SUBSTR(content_sha256, 1, 16), updated_at_ms DESC, job_id DESC)
+         WHERE state = 'completed' AND canary_kind IS NULL
+           AND (failure_class = 'resource_limit' OR outcome IN ('passed', 'failed'))";
+
+// Compare SQLite's stored DDL against the shipped migrations, including constraints,
+// expression indexes and predicates. Ignore SQLite-owned objects such as sqlite_stat1.
+fn validate_schema_eight(conn: &Connection, mixed: bool) -> Result<()> {
+    fn schema(db: &Connection) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = db.prepare(
+            "SELECT sql FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    let expected = Connection::open_in_memory()?;
+    for sql in MIGRATIONS {
+        expected.execute_batch(sql)?;
+    }
+    if mixed {
+        expected.execute_batch(ADD_CLAIM_PROFILE)?;
+        expected.execute_batch(CLAIM_HISTORY_INDEX)?;
+    }
+    expected.execute_batch(include_str!("008_resource_backoff.sql"))?;
+    if schema(conn)? != schema(&expected)? {
+        return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
+    }
+    if mixed
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM job_leases
+             WHERE claim_resource_profile IS NOT NULL AND resource_profile IS NOT NULL
+               AND claim_resource_profile != resource_profile)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::DatabaseCorrupt(
+            "conflicting schema 8 resource profiles".into(),
+        ));
+    }
+    Ok(())
+}
+
 // v0.4.0 inserts leases by column name, leaving the claim snapshot NULL (no evidence).
 // Use distinct names so a rollback to a dev binary can still run its original 008.
 fn ensure_resource_backoff(conn: &mut Connection, legacy: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let has_profile = |name: &str| {
-        tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job_leases')
-             WHERE name = ?1 AND type = 'BLOB' AND [notnull] = 0 AND dflt_value IS NULL)",
-            [name],
-            |r| r.get::<_, bool>(0),
-        )
-    };
-    let installed = has_profile("claim_resource_profile")?;
+    let installed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job_leases')
+         WHERE name = 'claim_resource_profile' AND type = 'BLOB' AND [notnull] = 0
+           AND dflt_value IS NULL)",
+        [],
+        |r| r.get(0),
+    )?;
     if legacy {
-        let has_history: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_index_list('jobs')
-             WHERE name = 'idx_jobs_resource_history' AND partial = 1)",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_history || !has_profile("resource_profile")? {
-            return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
-        }
+        validate_schema_eight(&tx, installed)?;
         tx.execute_batch("DROP INDEX idx_jobs_resource_history")?;
         if installed {
             // An intervening 008 binary wrote only its own leases. Keep both histories.
@@ -514,14 +549,9 @@ fn ensure_resource_backoff(conn: &mut Connection, legacy: bool) -> Result<()> {
         }
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
     } else if !installed {
-        tx.execute_batch("ALTER TABLE job_leases ADD COLUMN claim_resource_profile BLOB")?;
+        tx.execute_batch(ADD_CLAIM_PROFILE)?;
     }
-    tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_jobs_claim_resource_history
-         ON jobs (SUBSTR(content_sha256, 1, 16), updated_at_ms DESC, job_id DESC)
-         WHERE state = 'completed' AND canary_kind IS NULL
-           AND (failure_class = 'resource_limit' OR outcome IN ('passed', 'failed'))",
-    )?;
+    tx.execute_batch(CLAIM_HISTORY_INDEX)?;
     tx.commit()?;
     Ok(())
 }
@@ -1082,8 +1112,7 @@ mod tests {
         assert_eq!(pragma_i64(&db, "user_version").unwrap(), 9);
 
         db.pragma_update(None, "user_version", 8).unwrap();
-        // Fail after the legacy index and column have been changed. The entire
-        // 008 layout must still be usable when the operator retries.
+        // A name collision must leave the entire 008 layout usable on retry.
         db.execute_batch("CREATE TABLE idx_jobs_claim_resource_history (x)")
             .unwrap();
         assert!(open().is_err());
@@ -1094,6 +1123,132 @@ mod tests {
         assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
         open().unwrap();
         assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
+    }
+
+    fn schema_eight(dir: &Path, mixed: bool) -> Connection {
+        let mut db = Connection::open(dir.join(DB_FILE)).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        if mixed {
+            migrate(&mut db).unwrap();
+        } else {
+            for sql in MIGRATIONS {
+                db.execute_batch(sql).unwrap();
+            }
+            db.pragma_update(None, "application_id", APPLICATION_ID)
+                .unwrap();
+        }
+        db.execute_batch(include_str!("008_resource_backoff.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 8;
+             INSERT INTO jobs (lane_id, request_id, project_id, bench_id, manifest_version,
+                 work_id, work_version, delivery_id, capability, environment_id, content_sha256,
+                 request_envelope, payload_format, payload_sha256, payload_path, required_closure_id,
+                 minhash_a1, minhash_a2, minhash_a3, preferred_tier, created_at_ms, updated_at_ms)
+             VALUES ('l1', 'r', 'p', 'b', '1', 'w', 1, 'd', 'lean4:l1', 'env', 'hash',
+                 '{}', 1, 'hash', 'path', 'closure', 1, 2, 3, 1, 1, 1);
+             INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
+                 worker_tier, memory_cap_mb, epoch, attempt_no, acquired_at_ms, expires_at_ms,
+                 resource_profile)
+             VALUES ('lease-0000000000000001', 1, 'w', 'm', 'net', 1, 4096, 1, 1, 1, 2, x'00ff');",
+        ).unwrap();
+        db
+    }
+
+    fn assert_rejected_unchanged(dir: &Path, reason: &str) -> Connection {
+        let path = dir.join(DB_FILE);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            Store::open(dir, StoreOptions::default()).map(drop),
+            Err(StoreError::DatabaseCorrupt(reason.into()))
+        );
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "database bytes changed"
+        );
+        let db = Connection::open(path).unwrap();
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 8);
+        db
+    }
+
+    #[test]
+    fn schema_eight_unique_history_index_is_never_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = schema_eight(dir.path(), false);
+        db.execute_batch(
+            "DROP INDEX idx_jobs_resource_history;
+             CREATE UNIQUE INDEX idx_jobs_resource_history ON jobs(lane_id) WHERE state = 'queued'",
+        )
+        .unwrap();
+        drop(db);
+        let db = assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
+        let unique: bool = db.query_row(
+            "SELECT [unique] FROM pragma_index_list('jobs') WHERE name = 'idx_jobs_resource_history'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(unique);
+    }
+
+    #[test]
+    fn schema_eight_rejects_changed_predicates_and_extra_objects() {
+        for (mixed, change) in [
+            (
+                false,
+                "DROP INDEX idx_jobs_resource_history;
+                 CREATE INDEX idx_jobs_resource_history ON jobs
+                 (SUBSTR(content_sha256, 1, 16), updated_at_ms DESC, job_id DESC)
+                 WHERE state = 'completed'",
+            ),
+            (
+                true,
+                "DROP INDEX idx_jobs_claim_resource_history;
+                 CREATE INDEX idx_jobs_claim_resource_history ON jobs(lane_id)
+                 WHERE state = 'queued'",
+            ),
+            (true, "CREATE UNIQUE INDEX custom ON jobs(work_id)"),
+            (false, "ALTER TABLE jobs ADD COLUMN future BLOB"),
+            (false, "CREATE TABLE future (x)"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            schema_eight(dir.path(), mixed)
+                .execute_batch(change)
+                .unwrap();
+            assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
+        }
+    }
+
+    #[test]
+    fn schema_eight_conflicting_profiles_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = schema_eight(dir.path(), true);
+        db.execute_batch("UPDATE job_leases SET claim_resource_profile = x'00fe'")
+            .unwrap();
+        drop(db);
+        let db = assert_rejected_unchanged(dir.path(), "conflicting schema 8 resource profiles");
+        let profiles: (Vec<u8>, Vec<u8>) = db
+            .query_row(
+                "SELECT claim_resource_profile, resource_profile FROM job_leases",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(profiles, (vec![0, 254], vec![0, 255]));
+
+        // Equal snapshots are safe to merge.
+        db.execute_batch("UPDATE job_leases SET claim_resource_profile = resource_profile")
+            .unwrap();
+        drop(db);
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let merged: Vec<u8> = store
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT claim_resource_profile FROM job_leases", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(merged, vec![0, 255]);
     }
 
     #[test]
