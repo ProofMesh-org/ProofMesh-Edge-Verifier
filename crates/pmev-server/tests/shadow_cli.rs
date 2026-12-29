@@ -37,6 +37,22 @@ fn insert_job(connection: &Connection, id: &str, primary: &str, candidate: &str,
         .unwrap();
 }
 
+fn run_json(state: &Path, args: &[&str]) -> (i32, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pmev-shadow"))
+        .args(["report", state.to_str().unwrap()])
+        .args(args)
+        .output()
+        .unwrap();
+    let code = output.status.code().expect("report exits with a code");
+    let report = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "report JSON is invalid: {error}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    (code, report)
+}
+
 #[test]
 fn strict_cli_reports_effective_gate_and_exit_code_in_json() {
     let dir = tempfile::tempdir().unwrap();
@@ -50,10 +66,9 @@ fn strict_cli_reports_effective_gate_and_exit_code_in_json() {
     );
     drop(connection);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_pmev-shadow"))
-        .args([
-            "report",
-            dir.path().to_str().unwrap(),
+    let (code, report) = run_json(
+        dir.path(),
+        &[
             "1",
             "--strict",
             "--min-effective",
@@ -61,15 +76,13 @@ fn strict_cli_reports_effective_gate_and_exit_code_in_json() {
             "--min-coverage",
             "0",
             "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        ],
+    );
+    assert_eq!(code, 4);
     assert_eq!(report["total_compared"], 1);
     assert_eq!(report["effective_same_verdicts"], 0);
     assert_eq!(report["common_faults"], 1);
-    assert_eq!(report["coverage"]["numerator"], 1);
+    assert_eq!(report["coverage"]["numerator"], 0);
     assert_eq!(report["coverage"]["denominator"], 1);
     assert_eq!(report["gate"]["passed"], false);
     assert_eq!(report["gate"]["reason"], "insufficient_effective");
@@ -96,10 +109,9 @@ fn strict_cli_passes_real_agreement_and_reports_both_verdict_polarities() {
     );
     drop(connection);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_pmev-shadow"))
-        .args([
-            "report",
-            dir.path().to_str().unwrap(),
+    let (code, report) = run_json(
+        dir.path(),
+        &[
             "2",
             "--strict",
             "--min-effective",
@@ -107,11 +119,9 @@ fn strict_cli_passes_real_agreement_and_reports_both_verdict_polarities() {
             "--min-coverage",
             "100",
             "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        ],
+    );
+    assert_eq!(code, 0);
     assert_eq!(report["effective_same_verdicts"], 2);
     assert_eq!(report["effective_same_passed"], 1);
     assert_eq!(report["effective_same_rejected"], 1);
@@ -147,10 +157,9 @@ fn strict_cli_counts_missing_incomplete_and_legacy_unknown_as_coverage_debt() {
         .unwrap();
     drop(connection);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_pmev-shadow"))
-        .args([
-            "report",
-            dir.path().to_str().unwrap(),
+    let (code, report) = run_json(
+        dir.path(),
+        &[
             "1",
             "--strict",
             "--min-effective",
@@ -158,11 +167,9 @@ fn strict_cli_counts_missing_incomplete_and_legacy_unknown_as_coverage_debt() {
             "--min-coverage",
             "100",
             "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        ],
+    );
+    assert_eq!(code, 4);
     assert_eq!(report["effective_same_verdicts"], 0);
     assert_eq!(report["missing"], 1);
     assert_eq!(report["incomplete"], 1);
@@ -170,4 +177,153 @@ fn strict_cli_counts_missing_incomplete_and_legacy_unknown_as_coverage_debt() {
     assert_eq!(report["coverage"]["numerator"], 0);
     assert_eq!(report["coverage"]["denominator"], 3);
     assert_eq!(report["gate"]["reason"], "insufficient_coverage");
+}
+
+#[test]
+fn strict_cli_defaults_effective_floor_to_compared_and_coverage_counts_only_agreements() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = create_journal(dir.path());
+    let transaction = connection.unchecked_transaction().unwrap();
+    insert_job(
+        &transaction,
+        "one-real-agreement",
+        "passed",
+        "passed",
+        "effective_same_passed",
+    );
+    for index in 0..999 {
+        insert_job(
+            &transaction,
+            &format!("timeout-{index}"),
+            "fault:timeout",
+            "fault:timeout",
+            "common_fault",
+        );
+    }
+    transaction.commit().unwrap();
+    drop(connection);
+
+    let (code, report) = run_json(dir.path(), &["--strict", "--json"]);
+    assert_eq!(code, 4);
+    assert_eq!(report["effective_same_verdicts"], 1);
+    assert_eq!(report["classified_compared"], 1_000);
+    assert_eq!(report["coverage"]["numerator"], 1);
+    assert_eq!(report["coverage"]["denominator"], 1_000);
+    assert_eq!(report["gate"]["minimum_effective"], 1_000);
+    assert_eq!(report["gate"]["reason"], "insufficient_effective");
+}
+
+#[test]
+fn strict_cli_keeps_a_nonzero_effective_floor_when_compared_is_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = create_journal(dir.path());
+    insert_job(
+        &connection,
+        "timeout",
+        "fault:timeout",
+        "fault:timeout",
+        "common_fault",
+    );
+    drop(connection);
+
+    let (code, report) = run_json(
+        dir.path(),
+        &["0", "--strict", "--min-coverage", "0", "--json"],
+    );
+    assert_eq!(code, 4);
+    assert_eq!(report["gate"]["minimum_effective"], 1);
+    assert_eq!(report["gate"]["reason"], "insufficient_effective");
+}
+
+#[test]
+fn strict_cli_blocks_submission_divergence_without_adding_it_to_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = create_journal(dir.path());
+    insert_job(
+        &connection,
+        "same",
+        "passed",
+        "passed",
+        "effective_same_passed",
+    );
+    connection
+        .execute(
+            "INSERT INTO submissions
+             (lane, request_id, endpoint, primary_status, primary_code,
+              candidate_status, candidate_code, class, kind, at_ms)
+             VALUES ('L1', 'submission', 'enqueue', 200, 'enqueued',
+                     409, 'request_conflict', 'divergence',
+                     'candidate_refuses_request', 1)",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let (code, report) = run_json(
+        dir.path(),
+        &["1", "--strict", "--min-effective", "1", "--json"],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(report["job_divergences"], 0);
+    assert_eq!(report["submission_divergences"], 1);
+    assert_eq!(report["divergences"], 1);
+    assert_eq!(report["coverage"]["numerator"], 1);
+    assert_eq!(report["coverage"]["denominator"], 1);
+}
+
+#[test]
+fn strict_cli_reads_old_schema_and_keeps_missing_categories_unknown() {
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_connection = create_journal(legacy_dir.path());
+    legacy_connection
+        .execute_batch("ALTER TABLE jobs DROP COLUMN effective_category;")
+        .unwrap();
+    legacy_connection
+        .execute(
+            "INSERT INTO jobs
+             (lane, request_id, primary_verdict, candidate_verdict, class, kind, at_ms)
+             VALUES ('L1', 'legacy-match', 'passed', 'passed', 'match', 'verdict', 0)",
+            [],
+        )
+        .unwrap();
+    drop(legacy_connection);
+
+    let (code, report) = run_json(legacy_dir.path(), &["1", "--strict", "--json"]);
+    assert_eq!(code, 4);
+    assert_eq!(report["unknown"], 1);
+    assert_eq!(report["effective_same_verdicts"], 0);
+    assert_eq!(report["coverage"]["numerator"], 0);
+    assert_eq!(report["coverage"]["denominator"], 1);
+
+    let old_divergence_dir = tempfile::tempdir().unwrap();
+    let old_divergence_connection = create_journal(old_divergence_dir.path());
+    old_divergence_connection
+        .execute_batch("ALTER TABLE jobs DROP COLUMN effective_category;")
+        .unwrap();
+    old_divergence_connection
+        .execute(
+            "INSERT INTO jobs
+             (lane, request_id, primary_verdict, candidate_verdict, class, kind, at_ms)
+             VALUES ('L1', 'legacy-divergence', 'rejected', 'passed',
+                     'divergence', 'candidate_accepts', 0)",
+            [],
+        )
+        .unwrap();
+    drop(old_divergence_connection);
+
+    let (code, report) = run_json(
+        old_divergence_dir.path(),
+        &[
+            "--strict",
+            "--min-effective",
+            "0",
+            "--min-coverage",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(report["job_divergences"], 1);
+    assert_eq!(report["divergences"], 1);
+    assert_eq!(report["unknown"], 0);
 }

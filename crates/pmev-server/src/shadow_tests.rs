@@ -123,17 +123,53 @@ fn strict_summary_has_independent_denominators_and_marks_legacy_rows_unknown() {
     assert_eq!(summary.unknown, 1);
     assert_eq!(
         (summary.coverage_numerator, summary.coverage_denominator),
-        (5, 9)
+        (2, 9)
     );
-    assert!((summary.coverage_percent - 55.5555).abs() < 0.001);
-    assert_eq!(report.strict_gate(5, 2, 55), StrictGateReason::Passed);
+    assert!((summary.coverage_percent - 22.2222).abs() < 0.001);
+    assert_eq!(report.strict_gate(5, 2, 22), StrictGateReason::Passed);
     assert_eq!(
         report.strict_gate(5, 3, 0),
         StrictGateReason::InsufficientEffective
     );
     assert_eq!(
-        report.strict_gate(5, 2, 56),
+        report.strict_gate(5, 2, 23),
         StrictGateReason::InsufficientCoverage
+    );
+}
+
+#[test]
+fn report_categories_require_a_matching_class_and_auditable_pair() {
+    use EffectiveCategory as Category;
+    assert_eq!(
+        effective_report_category(
+            "divergence",
+            Some("effective_same_passed"),
+            Some(PASSED),
+            Some(REJECTED),
+        ),
+        Category::Divergence.as_str()
+    );
+    assert_eq!(
+        effective_report_category(
+            "pending",
+            Some("effective_same_passed"),
+            Some(PASSED),
+            Some(PASSED)
+        ),
+        Category::Incomplete.as_str()
+    );
+    assert_eq!(
+        effective_report_category(
+            "match",
+            Some("effective_same_passed"),
+            Some("fault:timeout"),
+            Some("fault:timeout"),
+        ),
+        Category::Unknown.as_str()
+    );
+    assert_eq!(
+        effective_report_category("match", None, Some(PASSED), Some(PASSED)),
+        Category::Unknown.as_str()
     );
 }
 
