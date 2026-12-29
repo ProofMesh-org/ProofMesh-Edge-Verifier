@@ -35,6 +35,24 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo run --locked -p xtask -- check-layers
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Allow user namespaces for sandbox tests on Ubuntu
+        shell: bash
+        run: |
+          # The delegated suite runs the test binary and a nested unshare.
+          # Keep the runner-wide AppArmor user namespace restriction enabled.
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0) == 1 ]]; then
+            sudo apparmor_parser -r <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile pmev-ci-sandbox "$GITHUB_WORKSPACE/target/debug/deps/linux_sandbox-*" flags=(unconfined) {
+            userns,
+          }
+          profile pmev-ci-unshare /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          EOF
+          fi
+          unshare --map-current-user true
       - run: cargo test --locked --workspace --no-fail-fast
 
   bash-keygen:
