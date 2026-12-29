@@ -2,6 +2,8 @@
 
 边缘节点的源码在 `crates/pmev-worker`。`loop_runner.rs` 负责领单、续租和提交，`lean_engine.rs` 负责取包、拼工作区和运行 Lean，`verdict.rs` 把 Lean 的输出归类为结果。自升级见 `deploy/release/README.md`。
 
+刚安装矿机，可以先看[首单确认卡](first-task.md)，了解如何确认领题、提交和中心复核结果。
+
 如果矿机显示在线却接不到任务，先看 [离线体检和排查方法](diagnose.md)。`pmev-worker diagnose` 只读取本机资料，保留原有 `status` 和 `self-check` 的用途。
 
 ## 从旧 Verifier 迁移槽位和线程
@@ -98,9 +100,12 @@ x86_64 上测不出收益。以下是 2026-12-25 在 WSL2 中用 Lean 4.36.0 只
 
 按 musl 目标构建 worker 时嵌入 glibc 动态库的做法没有实测。交叉编译 aarch64 需要 `aarch64-linux-gnu-gcc`。构建时不要把通用变量 `CC` 设成 `musl-gcc`，否则地址锁会用错编译器。
 
+## 可选的节点互传
+
+默认构建不含节点互传（P2P）。只有编译时启用 `p2p` 功能、本机也开启 `p2p.enabled` 时，矿机才会尝试节点互传。开启后其他节点可看到本机公网 IP。要求见 D37 和 `docs/CAS_P2P.md`。
+
 ## 没有接入的部分
 
-- P2P：`pmev-cas` 的 `p2p` 功能已写好并定稿，worker 没有调用。要求见 D37 和 `docs/CAS_P2P.md`。
 - 取包策略 B（按画像决定下载还是本地编译）：worker 能编译中心下发的源码依赖，但只核对公开 olean 的 BLAKE3。D38 要求三件套全部核对，这一点没做。中心目前也不下发源码依赖。
 - 心跳里的 `prewarm_packs` 被忽略。实时内存和 zram 用量报 0，因为沙箱不提供实时读数。
 
