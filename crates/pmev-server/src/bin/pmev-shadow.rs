@@ -135,7 +135,9 @@ fn report(args: ReportArgs) -> ExitCode {
         return legacy_exit(&report, args.minimum_compared);
     }
 
-    let minimum_effective = args.minimum_effective.unwrap_or(1);
+    let minimum_effective = args
+        .minimum_effective
+        .unwrap_or(args.minimum_compared.max(1));
     let minimum_coverage = args.minimum_coverage.unwrap_or(100);
     let summary = report.strict_summary();
     let reason = report.strict_gate(args.minimum_compared, minimum_effective, minimum_coverage);
@@ -159,6 +161,8 @@ fn report(args: ReportArgs) -> ExitCode {
                 "common_faults": summary.common_faults,
                 "single_sided_no_verdict": summary.single_sided_no_verdict,
                 "different_faults": summary.different_faults,
+                "job_divergences": summary.job_divergences,
+                "submission_divergences": summary.submission_divergences,
                 "divergences": summary.divergences,
                 "classified_compared": summary.classified_compared,
                 "missing": summary.missing,
@@ -190,7 +194,7 @@ fn report(args: ReportArgs) -> ExitCode {
             summary.classified_compared
         );
         println!(
-            "strict coverage {}/{} ({:.2}%); missing {}, incomplete {}, unknown {}, common faults {}, single-sided no-verdict {}, different faults {}",
+            "strict coverage {}/{} ({:.2}%); missing {}, incomplete {}, unknown {}, common faults {}, single-sided no-verdict {}, different faults {}, job divergences {}, submission divergences {}",
             summary.coverage_numerator,
             summary.coverage_denominator,
             summary.coverage_percent,
@@ -199,7 +203,9 @@ fn report(args: ReportArgs) -> ExitCode {
             summary.unknown,
             summary.common_faults,
             summary.single_sided_no_verdict,
-            summary.different_faults
+            summary.different_faults,
+            summary.job_divergences,
+            summary.submission_divergences
         );
         println!("strict gate: {}", reason.as_str());
     }

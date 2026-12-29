@@ -44,7 +44,7 @@ sudo env SSH_ORIGINAL_COMMAND="$DEV_SHA $digest $PROOFMESH_STAGING_ORIGIN" \
 
 接收端只切换独立的 current 链接，以运行 PID 的可执行文件核对版本。检查旧主池和代理的受信 L1 能力、候选鉴权、环境及新心跳。每次自动更新和回滚都要求 `/metrics` 中当前 `PM_VERIFY_ENVIRONMENT` 的 `pmev_central_review_attached{environment="…"} 1`、`pmev_canary_checker_attached{lane="L1"} 1` 和 `pmev_database_damaged 0`。库存为零允许通过，检查器未挂载则失败。
 
-首次灰度验收还要用 staging 测试客户端对 18781 做受控 L1 配对提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 `PM_VERIFY_URL` 指向 `http://127.0.0.1:18781`，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。用 `pmev-shadow report /var/lib/pmev-staging-shadow 1` 查看增量；按 [#32](https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier/issues/32) 单列双方有明确通过或拒绝的同判数、分歧、未比较和有效覆盖率。双方超时或仅 report 返回 0 不能证明可切流。
+首次灰度验收还要用 staging 测试客户端对 18781 做受控 L1 配对提交，核对旧主池回执、候选终审和影子记录。验收后再由管理员单独决定是否把 staging Host 的 L1 `PM_VERIFY_URL` 指向 `http://127.0.0.1:18781`，保留旧令牌与回执密钥。其他档、Worker、解隔离请求仍直连旧 PMV。用 `pmev-shadow report /var/lib/pmev-staging-shadow 1 --strict --json` 查看单个样本的冒烟诊断；minimum-effective 会随 minimum-compared 取值，但至少为 1，这个小样本门槛不代表完整切流验收。正式验收应按 shadow 流量规模设置足够的比较数。有效同判只计双方都明确通过或都明确拒绝，默认覆盖率要求 100%，分母包括所有 jobs 与 lost observations。`Expected`、共同故障、未完成和 unknown 不计为同判；submission 或 job 分歧都会阻断验收，submission 不进入覆盖分母。旧账本没有 `effective_category` 时仍可直接报告，但对应历史行记为 unknown。仅位置参数形式保留为兼容诊断；`--strict`、`--json` 或任一阈值选项都会启用严格门禁。
 
 SSH 使用独立部署账户与专用密钥，authorized_keys 加 `restrict,command="/usr/bin/sudo -n /usr/local/sbin/pmev-staging-receive"`。只允许无参数接收端，用 visudo 校验以下规则，部署账户不能写接收端、配置、单元或发布目录。
 

@@ -28,7 +28,7 @@ use pmev_contract::pm_v1::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -492,6 +492,14 @@ INSERT OR IGNORE INTO lost VALUES (1, 0);
 
 type Sql<T> = Result<T, rusqlite::Error>;
 
+fn has_effective_category(conn: &Connection) -> Sql<bool> {
+    let mut rows = conn.prepare("PRAGMA table_info(jobs)")?;
+    let names = rows
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Sql<Vec<_>>>()?;
+    Ok(names.iter().any(|name| name == "effective_category"))
+}
+
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -518,13 +526,7 @@ impl Journal {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
-        let has_effective_category = conn
-            .prepare("PRAGMA table_info(jobs)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Sql<Vec<_>>>()?
-            .into_iter()
-            .any(|name| name == "effective_category");
-        if !has_effective_category {
+        if !has_effective_category(&conn)? {
             conn.execute("ALTER TABLE jobs ADD COLUMN effective_category TEXT", [])?;
         }
         // Bodies are kept in memory only, so a queue does not survive a restart.
@@ -1449,6 +1451,8 @@ pub struct StrictSummary {
     pub common_faults: u64,
     pub single_sided_no_verdict: u64,
     pub different_faults: u64,
+    pub job_divergences: u64,
+    pub submission_divergences: u64,
     pub divergences: u64,
     pub classified_compared: u64,
     pub missing: u64,
@@ -1457,6 +1461,40 @@ pub struct StrictSummary {
     pub coverage_numerator: u64,
     pub coverage_denominator: u64,
     pub coverage_percent: f64,
+}
+
+/// A stored category only counts when it agrees with the job class and both
+/// verdicts. Old rows without the category stay unknown.
+fn effective_report_category(
+    class: &str,
+    stored: Option<&str>,
+    primary: Option<&str>,
+    candidate: Option<&str>,
+) -> &'static str {
+    use EffectiveCategory as Category;
+
+    if class == "divergence" {
+        return Category::Divergence.as_str();
+    }
+    if matches!(class, "pending" | "inconclusive") {
+        return Category::Incomplete.as_str();
+    }
+    let (Some(stored), Some(primary), Some(candidate)) = (stored, primary, candidate) else {
+        return Category::Unknown.as_str();
+    };
+    let derived = effective_category(primary, candidate);
+    if stored != derived.as_str() {
+        return Category::Unknown.as_str();
+    }
+    match (class, derived) {
+        ("match", Category::SamePassed | Category::SameRejected | Category::CommonFault) => {
+            derived.as_str()
+        }
+        ("expected", Category::SingleSidedNoVerdict | Category::DifferentFaults) => {
+            derived.as_str()
+        }
+        _ => Category::Unknown.as_str(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1500,14 +1538,15 @@ pub enum Gate {
 impl Report {
     /// Read the journal in `state_dir`, also while the relay is running.
     pub fn read(state_dir: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             state_dir.join("shadow.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        let tx = conn.transaction()?;
         let mut tallies = Vec::new();
         for (scope, table) in [("submission", "submissions"), ("job", "jobs")] {
-            let mut rows = conn.prepare(&format!(
+            let mut rows = tx.prepare(&format!(
                 "SELECT coalesce(class, 'pending'), coalesce(kind, ''), count(*)
                  FROM {table} GROUP BY 1, 2 ORDER BY 1, 2"
             ))?;
@@ -1521,24 +1560,49 @@ impl Report {
             })?;
             tallies.extend(rows.collect::<Sql<Vec<_>>>()?);
         }
-        let mut rows = conn.prepare(
-            "SELECT CASE
-                 WHEN effective_category IS NULL AND class IS NULL THEN 'incomplete'
-                 WHEN effective_category IS NULL THEN 'unknown'
-                 ELSE effective_category END AS category,
-                 count(*)
-             FROM jobs GROUP BY 1 ORDER BY 1",
-        )?;
-        let effective = rows
-            .query_map([], |row| {
-                Ok(EffectiveTally {
-                    category: row.get(0)?,
-                    count: row.get::<_, i64>(1)?.unsigned_abs(),
-                })
-            })?
-            .collect::<Sql<Vec<_>>>()?;
-        let mut rows = conn.prepare(
-            "SELECT lane, request_id, kind, a, b FROM (
+        let has_effective_category = has_effective_category(&tx)?;
+        let category_column = if has_effective_category {
+            "effective_category"
+        } else {
+            "NULL"
+        };
+        let mut effective_counts = BTreeMap::<&'static str, u64>::new();
+        {
+            let mut rows = tx.prepare(&format!(
+                "SELECT coalesce(class, 'pending'), {category_column}, primary_verdict,
+                        candidate_verdict, count(*)
+                 FROM jobs GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
+            ))?;
+            let grouped = rows.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?.unsigned_abs(),
+                ))
+            })?;
+            for grouped_row in grouped {
+                let (class, stored_category, primary, candidate, count) = grouped_row?;
+                let category = effective_report_category(
+                    &class,
+                    stored_category.as_deref(),
+                    primary.as_deref(),
+                    candidate.as_deref(),
+                );
+                *effective_counts.entry(category).or_default() += count;
+            }
+        }
+        let effective = effective_counts
+            .into_iter()
+            .map(|(category, count)| EffectiveTally {
+                category: category.to_owned(),
+                count,
+            })
+            .collect();
+        let divergences = {
+            let mut rows = tx.prepare(
+                "SELECT lane, request_id, kind, a, b FROM (
                  SELECT at_ms, lane, request_id, kind,
                      primary_status || ' ' || primary_code AS a,
                      candidate_status || ' ' || candidate_code AS b
@@ -1548,19 +1612,22 @@ impl Report {
                      coalesce(primary_verdict, '-'), coalesce(candidate_verdict, '-')
                  FROM jobs WHERE class = 'divergence'
              ) ORDER BY at_ms LIMIT ?1",
-        )?;
-        let divergences = rows
-            .query_map([LISTED_DIVERGENCES], |row| {
-                Ok(Divergence {
-                    lane: row.get(0)?,
-                    request_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    primary: row.get(3)?,
-                    candidate: row.get(4)?,
-                })
-            })?
-            .collect::<Sql<Vec<_>>>()?;
-        let lost: i64 = conn.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+            )?;
+            let divergences = rows
+                .query_map([LISTED_DIVERGENCES], |row| {
+                    Ok(Divergence {
+                        lane: row.get(0)?,
+                        request_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        primary: row.get(3)?,
+                        candidate: row.get(4)?,
+                    })
+                })?
+                .collect::<Sql<Vec<_>>>()?;
+            divergences
+        };
+        let lost: i64 = tx.query_row("SELECT count FROM lost", [], |row| row.get(0))?;
+        tx.commit()?;
         Ok(Self {
             tallies,
             effective,
@@ -1618,7 +1685,9 @@ impl Report {
         let single_sided_no_verdict =
             self.effective_count(EffectiveCategory::SingleSidedNoVerdict.as_str());
         let different_faults = self.effective_count(EffectiveCategory::DifferentFaults.as_str());
-        let divergences = self.effective_count(EffectiveCategory::Divergence.as_str());
+        let job_divergences = self.effective_count(EffectiveCategory::Divergence.as_str());
+        let submission_divergences = self.count("submission", Class::Divergence);
+        let divergences = job_divergences + submission_divergences;
         let incomplete = self.effective_count(EffectiveCategory::Incomplete.as_str());
         let unknown = self.effective_count(EffectiveCategory::Unknown.as_str());
         let effective_same_verdicts = effective_same_passed + effective_same_rejected;
@@ -1626,8 +1695,8 @@ impl Report {
             + common_faults
             + single_sided_no_verdict
             + different_faults
-            + divergences;
-        let coverage_numerator = classified_compared;
+            + job_divergences;
+        let coverage_numerator = effective_same_verdicts;
         let coverage_denominator = classified_compared + self.lost + incomplete + unknown;
         let coverage_percent = if coverage_denominator == 0 {
             0.0
@@ -1642,6 +1711,8 @@ impl Report {
             common_faults,
             single_sided_no_verdict,
             different_faults,
+            job_divergences,
+            submission_divergences,
             divergences,
             classified_compared,
             missing: self.lost,
