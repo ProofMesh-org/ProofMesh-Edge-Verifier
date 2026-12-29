@@ -140,9 +140,9 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
     // with completed (immutable), verifying_central, and queued rows present.
     f.sql()
         .execute_batch(
-            "DROP INDEX idx_jobs_resource_history;
+            "DROP INDEX idx_jobs_claim_resource_history;
              DROP INDEX idx_leases_pending_verifications;
-             ALTER TABLE job_leases DROP COLUMN resource_profile;
+             ALTER TABLE job_leases DROP COLUMN claim_resource_profile;
              DROP INDEX idx_jobs_dispatch;
              DROP INDEX idx_jobs_waiting;
              ALTER TABLE jobs DROP COLUMN queue_at_ms;
@@ -169,7 +169,7 @@ fn pending_verifications_survive_the_v1_upgrade_and_settle_in_pages() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 7);
     assert_eq!(f.store.lease_history(LANE, "done").unwrap(), history);
     assert_eq!(f.store.job_status(LANE, "done").unwrap(), Some(status));
     let waiting = f.store.waiting_jobs(LANE, None, 10, T0).unwrap();

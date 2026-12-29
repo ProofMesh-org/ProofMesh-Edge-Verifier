@@ -810,7 +810,7 @@ impl Held {
                   AND prev.trusted = 1 AND prev.started_at_ms IS NOT NULL
                   AND prev.lease_state IN ('oom_escalated', 'faulted')
                   AND prev.reported_failure_class = 'resource_limit'
-                  AND prev.resource_profile = cur.resource_profile
+                  AND prev.claim_resource_profile = cur.claim_resource_profile
                   AND prev.worker_tier >= cur.worker_tier
                   AND prev.memory_cap_mb >= cur.memory_cap_mb
             )",
@@ -2372,7 +2372,7 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
                     worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb,
-                    trusted, resource_profile)
+                    trusted, claim_resource_profile)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(params![
@@ -2451,7 +2451,7 @@ impl Store {
             conn.prepare_cached(
                 "INSERT INTO job_leases (lease_id, job_id, worker_id, member_id, ip_prefix_16,
                     worker_tier, epoch, attempt_no, acquired_at_ms, expires_at_ms, memory_cap_mb,
-                    trusted, resource_profile)
+                    trusted, claim_resource_profile)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?
             .execute(params![
@@ -4335,22 +4335,8 @@ mod tests {
     }
 
     fn migrated_memory() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(include_str!("schema.sql")).unwrap();
-        conn.execute_batch(include_str!("002_pending_verifications.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("003_timeout_fairness.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("004_timeout_fairness_v2.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("005_anti_forged_cert_flood.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("006_index_pruning.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("007_worker_client_version.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("008_resource_backoff.sql"))
-            .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
         conn
     }
 
@@ -4361,7 +4347,7 @@ mod tests {
         let range = "idx_jobs_dispatch (lane_id=? AND capability=? AND min_memory_tier=?)";
         assert!(any.contains(range), "{any}");
         assert!(
-            any.contains("SEARCH h USING INDEX idx_jobs_resource_history"),
+            any.contains("SEARCH h USING INDEX idx_jobs_claim_resource_history"),
             "{any}"
         );
         assert!(!any.contains("SCAN j\n"), "{any}");

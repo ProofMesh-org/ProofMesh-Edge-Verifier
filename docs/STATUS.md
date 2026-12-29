@@ -1,5 +1,11 @@
 # 当前状态
 
+## Issue #44 中心同库退版（2026-12-29）
+
+Linux 本地用独立编译的中心二进制和临时 SQLite 库复现了 `v0.4.0 → 60e85d8 → v0.4.0` 的版本拒绝。修复后，以 `v0.4.0`、`79759e6`、已带 008 的 `60e85d8` 分别作为旧中心，默认配置和 `PM_VERIFY_RESOURCE_BACKOFF_SECS=0` 下的 `upgrade_and_rollback_preserve_votes_receipts_and_queued_work` 共 6 次均通过。旧中心首票、新中心第二票、原签名回执和排队任务在同库切换中保持可用。
+
+另用启动脚本切换真实二进制并只读检查库版本，`60e85d8 → 修复版 → v0.4.0 → 修复版` 两种配置均通过。同一库文件在后三次启动前的版本依次为 8、7、7。测试使用回环监听、模拟 Host 身份和测试投票客户端，未运行真实 Worker、Lean 或生产切换。退版步骤见[同库回退说明](DAG_L2.md#私有依赖与正反回执退版的专项复现)。
+
 ## Issue #30 P1 修复（2026-12-29）
 
 已修复中心 drain/quarantine 门禁可被旧 heartbeat 覆盖、顶层队列与全 lane 摘要不一致、跨 lane 活动租约导致槽位低估的问题。新增回归覆盖 stale `ok` heartbeat、显式解除 drain、全 lane 队列求和，以及 4 槽 worker 在两个 lane 各有一个活动租约时的 `2/4` busy/total 统计。

@@ -33,8 +33,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("005_anti_forged_cert_flood.sql"),
     include_str!("006_index_pruning.sql"),
     include_str!("007_worker_client_version.sql"),
-    include_str!("008_resource_backoff.sql"),
 ];
+// 008 shipped on dev. Reserve its number even though new stores stay readable by v0.4.0.
+const LEGACY_BACKOFF_VERSION: i64 = 8;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WRITE_QUEUE: usize = 8_192;
 const MAX_BATCH: usize = 512;
@@ -426,7 +427,7 @@ fn pragma_i64(conn: &Connection, name: &str) -> Result<i64> {
 
 fn check_identity(conn: &Connection) -> Result<()> {
     let version = pragma_i64(conn, "user_version")?;
-    let supported = MIGRATIONS.len() as i64;
+    let supported = LEGACY_BACKOFF_VERSION;
     if version > supported {
         return Err(StoreError::SchemaTooNew {
             found: version,
@@ -463,15 +464,65 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
-    let version = usize::try_from(pragma_i64(conn, "user_version")?).unwrap_or(0);
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let version = pragma_i64(conn, "user_version")?;
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
     }
+    ensure_resource_backoff(conn, version == LEGACY_BACKOFF_VERSION)
+}
+
+// v0.4.0 inserts leases by column name, leaving the claim snapshot NULL (no evidence).
+// Use distinct names so a rollback to a dev binary can still run its original 008.
+fn ensure_resource_backoff(conn: &mut Connection, legacy: bool) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_profile = |name: &str| {
+        tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('job_leases')
+             WHERE name = ?1 AND type = 'BLOB' AND [notnull] = 0 AND dflt_value IS NULL)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let installed = has_profile("claim_resource_profile")?;
+    if legacy {
+        let has_history: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_index_list('jobs')
+             WHERE name = 'idx_jobs_resource_history' AND partial = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_history || !has_profile("resource_profile")? {
+            return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
+        }
+        tx.execute_batch("DROP INDEX idx_jobs_resource_history")?;
+        if installed {
+            // An intervening 008 binary wrote only its own leases. Keep both histories.
+            tx.execute_batch(
+                "UPDATE job_leases SET claim_resource_profile = resource_profile
+                 WHERE resource_profile IS NOT NULL AND claim_resource_profile IS NULL;
+                 ALTER TABLE job_leases DROP COLUMN resource_profile;",
+            )?;
+        } else {
+            tx.execute_batch(
+                "ALTER TABLE job_leases RENAME COLUMN resource_profile TO claim_resource_profile",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+    } else if !installed {
+        tx.execute_batch("ALTER TABLE job_leases ADD COLUMN claim_resource_profile BLOB")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_claim_resource_history
+         ON jobs (SUBSTR(content_sha256, 1, 16), updated_at_ms DESC, job_id DESC)
+         WHERE state = 'completed' AND canary_kind IS NULL
+           AND (failure_class = 'resource_limit' OR outcome IN ('passed', 'failed'))",
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1003,6 +1054,47 @@ impl WriterLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_008_database_can_return_to_version_seven() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::open(dir.path(), StoreOptions::default()).map(drop);
+        let db = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        for sql in MIGRATIONS {
+            db.execute_batch(sql).unwrap();
+        }
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 8).unwrap();
+        assert!(matches!(open(), Err(StoreError::DatabaseCorrupt(_))));
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 8);
+
+        db.execute_batch(include_str!("008_resource_backoff.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+        assert_eq!(
+            open(),
+            Err(StoreError::SchemaTooNew {
+                found: 9,
+                supported: 8
+            })
+        );
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 9);
+
+        db.pragma_update(None, "user_version", 8).unwrap();
+        // Fail after the legacy index and column have been changed. The entire
+        // 008 layout must still be usable when the operator retries.
+        db.execute_batch("CREATE TABLE idx_jobs_claim_resource_history (x)")
+            .unwrap();
+        assert!(open().is_err());
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 8);
+        db.execute_batch("DROP TABLE idx_jobs_claim_resource_history")
+            .unwrap();
+        open().unwrap();
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
+        open().unwrap();
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
+    }
 
     #[test]
     fn a_batch_of_signing_leases_can_cross_the_durable_watermark() {

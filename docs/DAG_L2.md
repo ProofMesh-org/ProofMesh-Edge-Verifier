@@ -209,7 +209,7 @@ cargo test --locked -p pmev-server --test full_chain real_dag_mathlib_chain_offi
 
 在上述 Linux 隔离测试环境中运行。两个用例分别创建临时中心、独立工作目录和试验身份。不要指向生产实例或历史原库。第二个用例还需要 `PMEV_PREVIOUS_SERVER` 指向由对照版本独立编译的 PMEV 服务程序。它与 `PMEV_TEST_SERVER` 的摘要应当不同。
 
-先检查两版程序支持的数据库格式。迁移 008 引入的第 8 版数据库无法用仅支持第 7 版的程序打开。已验证的同格式回退目标为 `df4927e1`。若必须退到第 7 版，请预先单独演练旧格式快照恢复和快照之后的增量对账，勿手工调低数据库版本号。
+同库回退到 `v0.4.0` 或 `79759e6` 前，若状态库已由开发版迁移到第 8 版，先让包含 [#44 修复](DECISIONS.md#d64-资源退避与中心同库退版) 的中心成功打开该库。它会在事务内保留资源指纹并恢复第 7 版兼容格式。停掉该中心后，旧中心可直接打开同一份状态库。若又运行了原始 008 开发版，需再次经过修复版。勿手工调低数据库版本号。
 
 ```bash
 cargo test --offline --locked --release -p pmev-server --test full_chain -- \

@@ -5,7 +5,7 @@
  OR NOT (
     SELECT count(*) = 2 AND min(limited) = 1 FROM (
         SELECT CASE WHEN h.outcome = 'infra_fault' THEN 1 ELSE 0 END AS limited
-        FROM jobs h INDEXED BY idx_jobs_resource_history
+        FROM jobs h INDEXED BY idx_jobs_claim_resource_history
         JOIN job_leases l ON l.job_id = h.job_id
         WHERE SUBSTR(h.content_sha256, 1, 16) = SUBSTR(j.content_sha256, 1, 16)
           AND h.content_sha256 = j.content_sha256
@@ -28,7 +28,7 @@
                 AND l.reported_outcome = 'infra_fault'
                 AND l.reported_failure_class = 'resource_limit'
                 AND l.lease_state IN ('submitted', 'faulted', 'oom_escalated')
-                AND l.resource_profile = :profile
+                AND l.claim_resource_profile = :profile
                 AND l.worker_tier >= :worker_tier AND l.memory_cap_mb >= :memory_cap
                 AND EXISTS (SELECT 1 FROM job_leases w WHERE w.lease_id = h.winner_lease_id
                             AND w.trusted = 1 AND w.reported_failure_class = 'resource_limit'))
