@@ -1693,6 +1693,7 @@ async fn heartbeat(
         .unwrap_or_default();
     let capacity_reports = edge.metrics.capacity_reports();
     let capacity_worker_id = caller.identity.worker_id.clone();
+    let observed_drain = capacity_reports.drain_generation(&capacity_worker_id);
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
@@ -1773,14 +1774,19 @@ async fn heartbeat(
     })
     .await?;
     let now = now_ms();
-    if state == Some(TrustState::Quarantined) {
-        // This transition is center-owned. A later report from an older
-        // in-flight heartbeat must retain the drain until an explicit release.
+    let drain = if state == Some(TrustState::Quarantined) {
         capacity_reports.set_center_draining(&capacity_worker_id, true);
-    }
-    if state.is_some() && state != Some(TrustState::Quarantined) {
+        true
+    } else if state.is_none() {
+        capacity_reports.clear(&capacity_worker_id);
+        false
+    } else if let Some(mut capacities) =
+        capacity_reports.after_trust_check(&capacity_worker_id, observed_drain)
+    {
+        // Publish the DB-confirmed release and the fresh offer together.
+        capacities.lift_center_draining(&capacity_worker_id);
         if let Some(report) = capacity_report {
-            capacity_reports.report(
+            capacities.report(
                 &capacity_worker_id,
                 report,
                 capacity_kinds,
@@ -1788,12 +1794,14 @@ async fn heartbeat(
                 now,
             );
         } else {
-            capacity_reports.clear(&capacity_worker_id);
+            capacities.clear(&capacity_worker_id);
         }
+        false
     } else {
-        capacity_reports.clear(&capacity_worker_id);
-    }
-    if state.is_none() || state == Some(TrustState::Quarantined) {
+        // A newer quarantine took precedence over this heartbeat.
+        true
+    };
+    if state.is_none() || drain {
         edge.p2p.remove(&worker_id_p2p);
     } else {
         edge.p2p
@@ -1810,7 +1818,7 @@ async fn heartbeat(
     let prewarm = &edge.prewarm[..edge.prewarm.len().min(prewarm_cap)];
     let mut response = message(&heartbeat_answer(
         // The only thing a node learns about its standing.
-        state == Some(TrustState::Quarantined),
+        drain,
         state.is_none(),
         advice,
         prewarm,
@@ -1853,8 +1861,7 @@ async fn claim(
         blocking(&edge.reads, move || {
             let now = now_ms();
             let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
-            let capacity = capacity_reports.get(&worker_id, now);
-            let expired_capacity = capacity_reports.expired(&worker_id);
+            let (capacity, blocked) = capacity_reports.for_claim(&worker_id, now);
             let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
             let invalid = store.invalid_certificates(&member_id, since)?;
             let pending_certs = store.pending_certificates(&member_id)?;
@@ -1871,7 +1878,7 @@ async fn claim(
             let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
             let active = store.active_leases(&worker_id, now)?;
             let cpu_slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let slots = if expired_capacity {
+            let slots = if blocked {
                 0
             } else {
                 capacity.map_or(cpu_slots, |capacity| {
@@ -1883,12 +1890,11 @@ async fn claim(
                     // lease while retaining the independent CPU ceiling.
                     let newly_active =
                         u64::from(active).saturating_sub(u64::from(capacity.report.active_slots));
-                    let available =
-                        if capacity.center_draining || capacity.report.capacity_reason != "ok" {
-                            0
-                        } else {
-                            u64::from(capacity.report.available_slots).saturating_sub(newly_active)
-                        };
+                    let available = if capacity.report.capacity_reason != "ok" {
+                        0
+                    } else {
+                        u64::from(capacity.report.available_slots).saturating_sub(newly_active)
+                    };
                     effective.min(
                         u64::from(active)
                             .saturating_add(available)

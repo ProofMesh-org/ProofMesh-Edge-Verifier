@@ -573,6 +573,6 @@ Issue #30 的容量字段继续通过可选的心跳头协商，避免向 `deny_
 
 ## D63　中心 drain 门禁、全 lane 队列和跨 lane 槽位快照
 
-容量报告保留中心发出的 drain/quarantine 门禁。heartbeat 只能更新 worker 自报的容量，不能清除中心门禁。quarantine heartbeat 和 canary false-pass 会设置门禁，只有明确的 `lift_center_draining` 转换才解除，因此旧的 `capacity_reason: "ok"` 心跳不会重新开放领单。
+中心在金丝雀误报通过或数据库确认隔离时设置排空标记。仅凭节点自报的 `ok` 无法解除排空。此前 `Store::release_quarantine` 将节点恢复到观察期后，内存标记仍留存。现在下一次心跳查到节点已解除隔离时，中心在同一把锁内先解除排空，再写入新报告或清除旧版节点的历史报告。数据库查询期间不持锁。若查询期间中心发出了新的排空指令，旧查询结果不能解除它。节点恢复后仍须遵守观察期规则。
 
-`/v1/stats` 的顶层队列字段与同一份全 lane `lanes[]` 快照求和。Worker 统计仍保留 lane 归属，pool-wide `busy_slots` 使用每个 worker 跨所有 lane 的活动租约去重汇总。空闲槽位由同一 worker 容量报告扣除全量活动租约后计算，避免跨 lane 运行时低估或重复计算槽位。
+`/v1/stats` 的顶层队列字段与同一份全 lane `lanes[]` 快照求和。`capacity_partial` 检查全池所有就绪节点的报告是否缺失或过期。Worker 明细仍保留 lane 归属，pool-wide `busy_slots` 使用每个 worker 跨所有 lane 的活动租约去重汇总。空闲槽位由同一 worker 容量报告扣除全量活动租约后计算，避免跨 lane 运行时低估或重复计算槽位。

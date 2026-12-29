@@ -653,7 +653,8 @@ async fn quarantined_worker_keeps_center_drain_through_a_stale_ok_heartbeat() {
         private_packs: false,
         capacity_reason: "ok".into(),
     };
-    assert_eq!(node.heartbeat_report(false, Some(&report)).await.0 .0, 200);
+    let (answer, _) = node.heartbeat_report(false, Some(&report)).await;
+    assert_eq!(answer.0, 200);
     rig.store
         .quarantine_worker(
             pmev_store::QuarantineOrder {
@@ -670,16 +671,25 @@ async fn quarantined_worker_keeps_center_drain_through_a_stale_ok_heartbeat() {
     // The center's quarantine transition must win over it.
     let (answer, _) = node.heartbeat_report(false, Some(&report)).await;
     assert_eq!(answer.0, 200);
+    assert!(HeartbeatResponse::decode(&answer.1).unwrap().drain);
     let stored = rig.capacity_reports.get(&node.worker_id, now_ms()).unwrap();
     assert!(stored.center_draining);
     rig.enqueue("quarantined-capacity-job");
     assert_eq!(node.claim_for(1, "lean4:l1").await.0, 403);
 
-    // Release is an explicit center transition. A later healthy heartbeat can
-    // claim only after the capacity gate is lifted as well.
+    // Only the database is changed by the operator. The next heartbeat
+    // must lift the drain and publish its new offer without a manual reset.
     assert!(rig.store.release_quarantine(&node.worker_id).unwrap());
-    rig.capacity_reports.lift_center_draining(&node.worker_id);
-    assert_eq!(node.heartbeat_report(false, Some(&report)).await.0 .0, 200);
+    let recovered = CapacityReport {
+        available_slots: 1,
+        ..report
+    };
+    let (answer, _) = node.heartbeat_report(false, Some(&recovered)).await;
+    assert_eq!(answer.0, 200);
+    assert!(!HeartbeatResponse::decode(&answer.1).unwrap().drain);
+    let stored = rig.capacity_reports.get(&node.worker_id, now_ms()).unwrap();
+    assert!(!stored.center_draining);
+    assert_eq!(stored.report, recovered);
     assert_eq!(node.claim_for(1, "lean4:l1").await.0, 200);
     rig.shutdown().await;
 }

@@ -1397,6 +1397,21 @@ fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: 
 }
 
 #[tokio::test]
+async fn ready_legacy_worker_marks_capacity_partial_on_non_owner_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    register(running.store(), "legacy");
+    running
+        .store()
+        .update_trust("legacy", |trust| trust.state = TrustState::Active)
+        .unwrap();
+    let stats = read_stats(&running.host("AXIOMS")).await;
+    assert_eq!(stats["workers"], json!([])); // L1 owns the idle worker.
+    assert_eq!(stats["capacity_partial"], true);
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn stats_count_shared_worker_once_across_lanes_and_central_review() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&vars(dir.path()));

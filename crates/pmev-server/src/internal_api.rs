@@ -34,7 +34,7 @@ use pmev_store::{
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{timeout, Instant};
@@ -160,14 +160,89 @@ pub struct ReportedCapacity {
 
 #[derive(Clone, Default)]
 pub struct CapacityReports {
-    entries: Arc<Mutex<HashMap<String, ReportedCapacity>>>,
-    expired_workers: Arc<Mutex<HashSet<String>>>,
-    center_draining_workers: Arc<Mutex<HashSet<String>>>,
+    inner: Arc<Mutex<CapacityReportsInner>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CapacityReportsInner {
+    reports: HashMap<String, ReportedCapacity>,
+    expired_workers: HashSet<String>,
+    // A heartbeat may lift only the drain it observed before reading trust.
+    center_draining: HashMap<String, u64>,
+    next_generation: u64,
+}
+
+impl CapacityReportsInner {
+    fn set_center_draining(&mut self, worker_id: &str, draining: bool) {
+        if draining {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.center_draining
+                .insert(worker_id.to_owned(), self.next_generation);
+        } else {
+            self.center_draining.remove(worker_id);
+        }
+        if let Some(entry) = self.reports.get_mut(worker_id) {
+            entry.center_draining = draining;
+        }
+    }
+
+    pub(crate) fn lift_center_draining(&mut self, worker_id: &str) {
+        self.set_center_draining(worker_id, false);
+    }
+
+    pub(crate) fn report(
+        &mut self,
+        worker_id: &str,
+        report: CapacityReport,
+        effective_kinds: Vec<String>,
+        trusted: bool,
+        now_ms: u64,
+    ) {
+        self.expired_workers.remove(worker_id);
+        self.reports.insert(
+            worker_id.to_owned(),
+            ReportedCapacity {
+                report,
+                effective_kinds,
+                trusted,
+                expires_at_ms: now_ms.saturating_add(CapacityReports::LEASE_MS),
+                center_draining: self.center_draining.contains_key(worker_id),
+                expired: false,
+            },
+        );
+    }
+
+    pub(crate) fn clear(&mut self, worker_id: &str) {
+        if !self.center_draining.contains_key(worker_id) {
+            self.reports.remove(worker_id);
+            self.expired_workers.remove(worker_id);
+        }
+    }
 }
 
 impl CapacityReports {
     const LEASE_MS: u64 = 30_000;
     const RETAIN_EXPIRED_MS: u64 = 5 * 60_000;
+
+    fn lock(&self) -> MutexGuard<'_, CapacityReportsInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn drain_generation(&self, worker_id: &str) -> Option<u64> {
+        self.lock().center_draining.get(worker_id).copied()
+    }
+
+    /// Do not hold the lock across the trust lookup. If a newer drain
+    /// arrived during that lookup, ignore the stale healthy response.
+    pub(crate) fn after_trust_check(
+        &self,
+        worker_id: &str,
+        observed_drain: Option<u64>,
+    ) -> Option<MutexGuard<'_, CapacityReportsInner>> {
+        let inner = self.lock();
+        let current = inner.center_draining.get(worker_id).copied();
+        (current.is_none() || current == observed_drain).then_some(inner)
+    }
 
     pub fn report(
         &self,
@@ -177,130 +252,65 @@ impl CapacityReports {
         trusted: bool,
         now_ms: u64,
     ) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let center_draining = self
-            .center_draining_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(worker_id);
-        entries.insert(
-            worker_id.to_owned(),
-            ReportedCapacity {
-                report,
-                effective_kinds,
-                trusted,
-                expires_at_ms: now_ms.saturating_add(Self::LEASE_MS),
-                center_draining,
-                expired: false,
-            },
-        );
-        self.expired_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(worker_id);
+        self.lock()
+            .report(worker_id, report, effective_kinds, trusted, now_ms);
     }
 
     pub fn set_center_draining(&self, worker_id: &str, draining: bool) {
-        let mut workers = self
-            .center_draining_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if draining {
-            workers.insert(worker_id.to_owned());
-        } else {
-            workers.remove(worker_id);
-        }
-        drop(workers);
-        if let Some(entry) = self
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(worker_id)
-        {
-            entry.center_draining = draining;
-        }
+        self.lock().set_center_draining(worker_id, draining);
+    }
+
+    pub fn lift_center_draining(&self, worker_id: &str) {
+        self.lock().lift_center_draining(worker_id);
     }
 
     pub fn clear(&self, worker_id: &str) {
-        if self
-            .center_draining_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(worker_id)
-        {
-            self.expired_workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(worker_id);
-            return;
-        }
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(worker_id);
-        self.expired_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(worker_id);
+        self.lock().clear(worker_id);
     }
 
     pub fn expired(&self, worker_id: &str) -> bool {
-        self.expired_workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(worker_id)
-    }
-
-    /// Explicit operator or quarantine-release transition. Heartbeats never
-    /// clear a center-issued drain because an older in-flight heartbeat could
-    /// otherwise reopen admission after the transition.
-    pub fn lift_center_draining(&self, worker_id: &str) {
-        self.set_center_draining(worker_id, false);
+        self.lock().expired_workers.contains(worker_id)
     }
 
     pub fn get(&self, worker_id: &str, now_ms: u64) -> Option<ReportedCapacity> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if entries
-            .get(worker_id)
-            .is_some_and(|entry| entry.expires_at_ms <= now_ms)
-        {
-            if let Some(entry) = entries.get_mut(worker_id) {
-                entry.expired = true;
+        self.for_claim(worker_id, now_ms).0
+    }
+
+    /// Read capacity and the admission block together, including drains before
+    /// the first negotiated report and expiry after detail eviction.
+    pub(crate) fn for_claim(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> (Option<ReportedCapacity>, bool) {
+        let mut inner = self.lock();
+        let report = inner.reports.get(worker_id);
+        if report.is_some_and(|entry| entry.expires_at_ms <= now_ms) {
+            if !inner.expired_workers.contains(worker_id) {
+                inner.expired_workers.insert(worker_id.to_owned());
             }
-            self.expired_workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(worker_id.to_owned());
-            return None;
+            return (None, true);
         }
-        entries.get(worker_id).cloned()
+        let blocked = inner.center_draining.contains_key(worker_id)
+            || inner.expired_workers.contains(worker_id);
+        (report.cloned(), blocked)
     }
 
     pub fn snapshot(&self, now_ms: u64) -> HashMap<String, ReportedCapacity> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, entry| {
+        let mut inner = self.lock();
+        let CapacityReportsInner {
+            reports,
+            expired_workers,
+            ..
+        } = &mut *inner;
+        reports.retain(|worker_id, entry| {
+            entry.expired = entry.expires_at_ms <= now_ms;
+            if entry.expired && !expired_workers.contains(worker_id) {
+                expired_workers.insert(worker_id.clone());
+            }
             entry.expires_at_ms.saturating_add(Self::RETAIN_EXPIRED_MS) > now_ms
         });
-        {
-            let mut expired = self
-                .expired_workers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            expired.extend(
-                entries
-                    .iter()
-                    .filter(|(_, entry)| entry.expires_at_ms <= now_ms)
-                    .map(|(worker_id, _)| worker_id.clone()),
-            );
-        }
-        entries
-            .iter()
-            .map(|(worker_id, entry)| {
-                let mut entry = entry.clone();
-                entry.expired = entry.expires_at_ms <= now_ms;
-                (worker_id.clone(), entry)
-            })
-            .collect()
+        reports.clone()
     }
 }
 
@@ -960,8 +970,7 @@ fn stats_answer(
     lanes: Vec<LaneSummary>,
 ) -> StatsAnswer {
     let capacity_partial = stats.capacity_workers.iter().any(|worker| {
-        worker.owned
-            && worker.ready
+        worker.ready
             && capacities
                 .get(&worker.worker_id)
                 .is_none_or(|capacity| capacity.expired)
@@ -1215,5 +1224,25 @@ fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
         let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
         answer.workers.truncate(keep.min(answer.workers.len() - 1));
         answer.worker_details_returned = answer.workers.len() as u64;
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::CapacityReports;
+
+    #[test]
+    fn stale_trust_check_cannot_lift_a_new_or_reissued_drain() {
+        let reports = CapacityReports::default();
+        let worker = "worker";
+        let healthy = reports.drain_generation(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, healthy).is_none());
+
+        let first = reports.drain_generation(worker);
+        reports.lift_center_draining(worker);
+        reports.set_center_draining(worker, true);
+        assert!(reports.after_trust_check(worker, first).is_none());
+        assert!(reports.for_claim(worker, 0).1);
     }
 }
