@@ -1,0 +1,23 @@
+{
+  "idempotency_key": "pmev:win:20261230T0230:worker_07",
+  "user_id": "alice",
+  "member_login": "alice",
+  "claim_type": "VERIFIER_UPTIME_30M",
+  "target_key": "uptime:worker_07:2026-12-30T02:30:00+00:00",
+  "evidence": {
+    "window_start": "2026-12-30T02:30:00+00:00",
+    "worker_id": "worker_07",
+    "workers": [
+      {
+        "worker_id": "worker_07", "user_id": "alice", "member_login": "alice",
+        "uptime_ratio": 1.0, "env_fault_count": 0, "timeout_reject_count": 0,
+        "verified_jobs_weighted": 0, "sandbox_ok": true, "lcas_warm": true
+      },
+      {
+        "worker_id": "worker_08", "user_id": "bob", "member_login": "bob",
+        "uptime_ratio": 0.5, "env_fault_count": 0, "timeout_reject_count": 0,
+        "verified_jobs_weighted": 0, "sandbox_ok": true, "lcas_warm": false
+      }
+    ]
+  }
+}

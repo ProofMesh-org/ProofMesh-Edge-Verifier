@@ -1,5 +1,15 @@
 # 当前状态
 
+## 验证机半小时积分结算（2026-12-30）
+
+在 a6000 上运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `cargo run -p xtask -- check-layers`，均通过。共享 target 曾复用其他工作树的产物，最终验证设置 `CARGO_INCREMENTAL=0`。默认 SSH 文件描述符软上限 1024 导致并行 SQLite 测试报错，复测仅在测试进程内设为 65536，`RUST_TEST_THREADS=8`。
+
+`cargo test -j 12 -p pmev-server -p pmev-store -p pmev-scheduler` 共 673 项通过，0 项失败，23 项默认忽略。新增 8 项均通过，读取 SQLite `user_version = 7`。`cargo test -j 12 --workspace --no-fail-fast` 顶层合计 1325 项通过，1 项失败，70 项默认忽略。
+
+`cargo test -j 12` 未全绿。Linux 5.15 的 cgroup 缺少 `memory.peak`，沙箱以周期采样估计峰值。`pmev-sandbox/tests/linux_sandbox.rs:316` 的 `memory_bomb_is_killed_quickly` 未达到 200 MiB 的采样断言。用未改动的 `origin/dev`（`219b4e8`）运行 `cargo test -j 12 -p pmev-sandbox --test linux_sandbox` 复现同一断言。未改动沙箱或放宽测试。
+
+使用真实 SQLite 和回环模拟 HTTP 服务，覆盖时隙去重、待机和签名通过的工作量、隔离、持有挑战失败、到期跨窗、503 后重启、409、错误应答及逐字节重放。只读加载 Points `088ab5b` 的 `Claim`、`WindowReceipt` 和 `read_compute` 验证同一份 JSON 样例。模拟数据库时，资金不足返回 503，补足后健康待机节点分得 9.00，另一节点因健康门槛被拒。未连接真实积分账本或实际发分，未做物理节点试点。规则见 [D67](DECISIONS.md#d67-验证机半小时积分结算)。
+
 ## PR #56 中心复核派单修正（2026-12-30）
 
 远端 Linux、Rust 1.100.1 上，`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers` 通过。按要求以 8 个测试线程、12 个构建任务运行 worker、scheduler、store、server 四个包，913 项通过，0 项失败，30 项默认忽略。本轮未在本地构建，未重跑全工作区。

@@ -1,0 +1,177 @@
+use super::common::*;
+use pmev_contract::{
+    pm_v1::{FailureClass, Outcome},
+    tier::MemoryTier,
+};
+use pmev_store::{Store, StoreError, StoreOptions, WorkerReport, UPTIME_WINDOW_MS as WINDOW};
+
+fn options(now: u64) -> StoreOptions {
+    StoreOptions {
+        uptime_from_ms: Some(now),
+        ..StoreOptions::default()
+    }
+}
+
+#[test]
+fn uptime_closed_roster_counts_slots_and_only_confirmed_work() {
+    let f = Fixture::with(options(T0 + 1));
+    for i in 0..120 {
+        for worker in ["a", "b", "c", "d"] {
+            f.store
+                .record_heartbeat(worker, T0 + i * 15_000, true, true)
+                .unwrap();
+        }
+    }
+    f.store
+        .register_worker(profile("b", MemoryTier::T2_32G), T0)
+        .unwrap();
+    let mut formal = job("pass", FORMAL);
+    formal.schedule.min_memory_tier = MemoryTier::T2_32G;
+    f.store.enqueue(formal, T0).unwrap();
+    let lease = f.run("b", T0);
+    f.submit(&lease, kproof(), T0 + 1).unwrap();
+    for _ in 0..2 {
+        f.settle(&lease, Outcome::Passed, None, T0 + 2).unwrap();
+    }
+    f.enqueue("unconfirmed");
+    let lease = f.run("b", T0 + 3);
+    f.submit(&lease, kproof(), T0 + 4).unwrap();
+    f.enqueue("fault");
+    let lease = f.run("c", T0 + 5);
+    for _ in 0..2 {
+        f.submit(&lease, fault(), T0 + 6).unwrap();
+    }
+    let lease = f.run("d", T0 + 7);
+    f.submit(
+        &lease,
+        WorkerReport::InfraFault {
+            failure_class: FailureClass::Timeout,
+            detail: None,
+        },
+        T0 + 8,
+    )
+    .unwrap();
+    f.store
+        .record_heartbeat("a", T0 + WINDOW, false, false)
+        .unwrap();
+    assert!(f.store.uptime_window(T0 + WINDOW - 1).unwrap().is_none());
+    let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
+    assert_eq!(window.start_ms, T0);
+    assert_eq!(window.workers.len(), 4);
+    assert!(window
+        .workers
+        .iter()
+        .all(|w| w.uptime_ratio == 1. && w.sandbox_ok && w.lcas_warm));
+    let w = &window.workers;
+    assert_eq!(w[0].worker_id, "a");
+    assert_eq!(w[0].verified_jobs_weighted, 0);
+    assert_eq!(w[1].verified_jobs_weighted, 2);
+    assert_eq!(w[2].env_fault_count, 1);
+    assert_eq!(w[3].timeout_reject_count, 1);
+}
+
+#[test]
+fn uptime_restart_preserves_partial_roster_and_catches_up_after_gaps() {
+    let f = Fixture::with(options(T0));
+    for id in ["b", "a"] {
+        for i in 0..108 {
+            f.store
+                .record_heartbeat(id, T0 + i * 15_000, true, true)
+                .unwrap();
+        }
+    }
+    f.store.record_heartbeat("a", T0 + 1, false, true).unwrap();
+    f.store.record_heartbeat("b", T0 + 2, true, false).unwrap();
+    f.store
+        .record_heartbeat("d", T0 + WINDOW * 3, true, true)
+        .unwrap();
+    let later = T0 + WINDOW * 6;
+    let window = f.store.uptime_window(later).unwrap().unwrap();
+    assert_eq!(window.next, 0);
+    assert_eq!(
+        f.store.acknowledge_uptime(T0, "b"),
+        Err(StoreError::RevisionConflict)
+    );
+    f.store.acknowledge_uptime(T0, "a").unwrap();
+    let dir = f.dir;
+    drop(f.store);
+    let store = Store::open(dir.path(), options(later)).unwrap();
+    store.record_heartbeat("c", T0, true, true).unwrap();
+    store
+        .record_heartbeat("b", T0 + WINDOW - 1, false, false)
+        .unwrap();
+    let window = store.uptime_window(later).unwrap().unwrap();
+    assert_eq!(
+        (window.start_ms, window.next, window.workers.len()),
+        (T0, 1, 2)
+    );
+    assert!(!window.workers[0].sandbox_ok);
+    assert!(window.workers[1].sandbox_ok);
+    assert!(!window.workers[1].lcas_warm);
+    assert_eq!(window.workers[1].uptime_ratio, 0.9);
+    store.acknowledge_uptime(T0, "b").unwrap();
+    let next = store.uptime_window(later).unwrap().unwrap();
+    assert_eq!(next.start_ms, T0 + WINDOW * 3);
+    store.acknowledge_uptime(next.start_ms, "d").unwrap();
+    assert!(store.uptime_window(later).unwrap().is_none());
+}
+
+#[test]
+fn uptime_disabled_has_no_schema_or_side_effects() {
+    let f = Fixture::new();
+    f.store.record_heartbeat("a", T0, true, true).unwrap();
+    assert!(f.store.uptime_window(T0 + WINDOW).unwrap().is_none());
+    let count: i64 = f
+        .sql()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'uptime_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    let f = Fixture::with(options(T0));
+    let version: i64 = f
+        .sql()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+}
+
+#[test]
+fn uptime_delayed_reaper_charges_expiry_before_sealing() {
+    let f = Fixture::with(options(T0));
+    f.enqueue("expired");
+    f.claim("a", T0);
+    let end = T0 + WINDOW;
+    assert!(f.store.uptime_window(end).unwrap().is_none());
+    f.store.reap_expired(end + 1, 10).unwrap();
+    let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
+    assert_eq!(window.workers[0].timeout_reject_count, 1);
+    assert_eq!(window.workers[0].uptime_ratio, 0.0);
+}
+
+#[test]
+fn uptime_quarantine_and_custody_failure_invalidate_standby_without_adding_slots() {
+    let f = Fixture::with(options(T0));
+    for worker in ["a", "b"] {
+        f.store.record_heartbeat(worker, T0, true, true).unwrap();
+    }
+    f.store
+        .quarantine_worker(
+            pmev_store::QuarantineOrder {
+                worker_id: "a".into(),
+                reason: "test".into(),
+                canary_kind: None,
+                sample_request_id: None,
+            },
+            T0 + TTL,
+        )
+        .unwrap();
+    f.store.release_quarantine("a").unwrap();
+    f.store.record_custody_failure("b", T0 + TTL).unwrap();
+    let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
+    assert!(!window.workers[0].sandbox_ok);
+    assert!(!window.workers[1].lcas_warm);
+    assert!(window.workers.iter().all(|w| w.uptime_ratio == 1.0 / 120.0));
+}

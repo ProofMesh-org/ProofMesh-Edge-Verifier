@@ -59,6 +59,7 @@ mod job_repo;
 mod module_repo;
 mod payload;
 mod quorum_repo;
+mod uptime;
 mod worker_repo;
 
 pub use canary_repo::{NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
@@ -79,6 +80,7 @@ pub use module_repo::{
 };
 pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
+pub use uptime::{UptimeWindow, UptimeWorker, UPTIME_WINDOW_MS};
 pub use worker_repo::{
     HostCapacityWorker, HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile,
     WorkerRecord, WorkerTrust,

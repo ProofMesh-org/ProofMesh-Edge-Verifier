@@ -118,6 +118,17 @@ impl NodeDigest {
         self.version.is_none() || self.needs_baseline
     }
 
+    /// Conservative indication of a populated, synchronized cache. A routing
+    /// hint only. File contents still require independent custody checks.
+    pub fn has_cached_keys(&self) -> bool {
+        !self.needs_baseline()
+            && self.pending.is_empty()
+            && (self.overlay.iter().any(|entry| entry.present)
+                || self.baseline.as_ref().is_some_and(|filter| {
+                    filter.key_count() as usize > self.overlay.len() + self.false_positives.len()
+                }))
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }

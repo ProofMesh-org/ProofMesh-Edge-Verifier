@@ -11,3 +11,4 @@ mod modules;
 mod quorum;
 mod reputation;
 mod resource_backoff;
+mod uptime;

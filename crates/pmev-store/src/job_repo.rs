@@ -1125,6 +1125,21 @@ pub(crate) fn settle(
     now: i64,
 ) -> Result<()> {
     let winner = state == InternalJobState::Completed;
+    // Credit the executing lease, never the canonical signer or a draft/canary.
+    if ctx.uptime
+        && winner
+        && !held.canary
+        && signed.is_some()
+        && verdict.outcome == Outcome::Passed
+        && held.reported_outcome == Some(Outcome::Passed)
+    {
+        crate::uptime::record(
+            conn,
+            &held.worker_id,
+            now,
+            crate::uptime::Observation::Verified(held.min_tier.as_u8()),
+        )?;
+    }
     conn.prepare_cached(
         "UPDATE jobs SET state = :state, outcome = :outcome, failure_class = :class,
                 trusted = :trusted, detail = :detail, winner_worker_id = :worker,
@@ -2867,6 +2882,18 @@ impl Store {
                 held.center_confirms = true;
             }
             let outcome = apply_report(conn, ctx, &held, &submission.report, now)?;
+            // Only actual worker reports, after replay detection. The center can
+            // also synthesize an environment fault when disputing evidence.
+            if ctx.uptime && !held.canary {
+                if let WorkerReport::InfraFault { failure_class, .. } = &submission.report {
+                    crate::uptime::record(
+                        conn,
+                        &held.worker_id,
+                        now,
+                        crate::uptime::Observation::Fault(*failure_class),
+                    )?;
+                }
+            }
             let reply = serde_json::to_string(&outcome)
                 .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
             conn.prepare_cached(
@@ -4031,6 +4058,14 @@ enum Expired {
 
 /// The worker of an unsubmitted lease did not come back in time.
 fn expire(conn: &Connection, ctx: &mut WriterCtx, held: Held, now: i64) -> Result<Expired> {
+    if ctx.uptime && !held.canary {
+        crate::uptime::record(
+            conn,
+            &held.worker_id,
+            held.expires_at_ms,
+            crate::uptime::Observation::Fault(FailureClass::Timeout),
+        )?;
+    }
     let started = held.lease_state == LeaseState::Started;
     let detail = if started {
         "lease_expired"

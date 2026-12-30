@@ -116,8 +116,12 @@ fn scheduler(store: &Store, now: &Arc<AtomicU64>) -> Scheduler {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_options(StoreOptions::default())
+    }
+
+    fn with_options(options: StoreOptions) -> Self {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+        let store = Store::open(&dir.path().join("store"), options).unwrap();
         let now = Arc::new(AtomicU64::new(1_800_000_000_000));
         let scheduler = scheduler(&store, &now);
         Self {
@@ -944,4 +948,25 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         1
     );
     assert_eq!(rig.scheduler.metrics.scheduler_backfill_dispatches.get(), 0);
+}
+
+#[test]
+fn points_tracks_accepted_cache_health_before_last_seen_throttling() {
+    let rig = Rig::with_options(StoreOptions {
+        uptime_from_ms: Some(1_800_000_000_000),
+        ..StoreOptions::default()
+    });
+    let warm = node(1, T1);
+    let cold = node(2, T1);
+    rig.join(&warm);
+    rig.join(&cold);
+    rig.holds(&warm, &[1, 2]);
+    rig.holds(&cold, &[]);
+    rig.wait(15_000);
+    rig.holds(&warm, &[1, 2]);
+    rig.wait(HOUR / 2);
+    let window = rig.store.uptime_window(rig.now()).unwrap().unwrap();
+    assert_eq!(window.workers[0].uptime_ratio, 2.0 / 120.0);
+    assert!(window.workers[0].lcas_warm && window.workers[0].sandbox_ok);
+    assert!(!window.workers[1].lcas_warm);
 }

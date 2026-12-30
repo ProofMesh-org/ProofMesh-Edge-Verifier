@@ -398,7 +398,7 @@ impl Store {
             )?;
             after.state = before.state;
             after.save(conn, &held.worker_id, &before)?;
-            quarantine(conn, &order, Some(&canary_id), now)?;
+            quarantine(conn, ctx, &order, Some(&canary_id), now)?;
             Ok(true)
         })
     }

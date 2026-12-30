@@ -542,6 +542,11 @@ impl Scheduler {
 
     /// A lost note about custody must not fail the message it came with.
     fn note_custody(&self, worker_id: &str, passed: bool) {
+        if !passed && self.store.uptime_enabled() {
+            if let Err(error) = self.store.record_custody_failure(worker_id, (self.clock)()) {
+                tracing::warn!(%error, "failed to record custody failure for Points");
+            }
+        }
         let noted = self.store.update_trust(worker_id, move |trust| {
             let mut record = trust_record(trust);
             record.record_custody(passed);
@@ -572,7 +577,7 @@ impl Scheduler {
             return Ok(Advice::default());
         };
         let active = self.store.active_leases(worker_id, now_ms)?;
-        let (silent, passed, need_baseline, due) = {
+        let (silent, passed, need_baseline, due, warm) = {
             let mut state = self.state();
             state.admit(&record, trusted, now_ms);
             if state.router.set_in_flight(worker_id, active) {
@@ -603,8 +608,29 @@ impl Scheduler {
                     .next_challenge
                     .get(worker_id)
                     .is_none_or(|at| *at <= now_ms);
-            (silent, passed, state.router.wants_baseline(worker_id), due)
+            let warm = self.store.uptime_enabled()
+                && state
+                    .router
+                    .digest(worker_id)
+                    .is_some_and(|d| d.has_cached_keys());
+            (
+                silent,
+                passed,
+                state.router.wants_baseline(worker_id),
+                due,
+                warm,
+            )
         };
+        if self.store.uptime_enabled() {
+            // Busy sandboxes don't advertise a free slot. Count only leases the
+            // coordinator still sees, never worker-supplied busy-slot counts.
+            self.store.record_heartbeat(
+                worker_id,
+                now_ms,
+                request.sandbox_slots_free > 0 || active > 0,
+                warm,
+            )?;
+        }
         if let Some(passed) = passed {
             self.note_custody(worker_id, passed);
         }

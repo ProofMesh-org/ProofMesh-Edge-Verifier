@@ -21,3 +21,14 @@ cargo run -p xtask -- check-layers
 需要 Rust 1.88 以上；启用 P2P feature 需要 1.91。涉及真实 Lean 与内核的测试默认忽略，所需环境变量见各专题文档。
 
 移植自旧 verifier 的代码沿用其 MIT 许可，见 `LICENSE-ProofMesh-Verifier`。
+
+## 可选的验证机积分结算
+
+仅在负责整份节点名单的一个中心配置以下两个环境变量，重启 `pmev-server` 后生效。缺少任一项时默认关闭，不创建积分表，也不启动推送任务。
+
+- `PM_VERIFY_POINTS_URL` 指向 Points 服务源站，例如 `http://127.0.0.1:8765`。非回环地址必须用 HTTPS。中心自动追加 `/v1/claims`。
+- `PM_VERIFY_POINTS_TOKEN` 由服务管理器注入，使用 Points 的 `POINTS_SERVICE_TOKEN`，至少 32 个可见 ASCII 字符。请与 Host 回调、提交和签名密钥分开保管。此路径直接调用 Points，不使用 Host 的窗口转发令牌。
+
+启用前确认 Points 以 Host 认证的 `member_id` 同时作为 `user_id` 和 `member_login`。从启用时开始采样，每个 UTC 整点和半点结算上一窗口。缺失的心跳按离线计。节点健康、工作量权重和重试规则见 [D67](docs/DECISIONS.md#d67-验证机半小时积分结算)。
+
+若日志持续出现 `Points settlement pending`，检查服务可用性、服务密钥、算力池余额和名单一致性。服务恢复后按原顺序补交。HTTP 409 或名单超过 2000 台需人工核对。请保留原 SQLite 库及 WAL，不要重置游标、拆分名单或更换幂等键。

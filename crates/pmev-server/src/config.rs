@@ -91,7 +91,7 @@ pub struct PlansConfig {
 
 #[derive(Debug, Clone)]
 pub struct CallbackConfig {
-    /// Origin of the Host, without a trailing slash.
+    /// Origin of the service, without a trailing slash.
     pub origin: String,
     pub token: Secret,
 }
@@ -136,6 +136,8 @@ pub struct ServerConfig {
     /// A separate listener and signing domain, never part of the Host lane pool.
     pub dag: Option<LaneConfig>,
     pub callback: Option<CallbackConfig>,
+    /// Direct Points service origin and its separate service credential.
+    pub points: Option<CallbackConfig>,
     pub admin: Option<AdminConfig>,
     pub edge: Option<EdgeConfig>,
     /// Without it no formal job can be signed as passed.
@@ -191,6 +193,17 @@ impl ServerConfig {
                     "PM_VERIFY_HOST_URL and PM_VERIFY_HOST_CALLBACK_TOKEN must be set together",
                 )
             }
+        };
+
+        let points = match (
+            env.optional("PM_VERIFY_POINTS_URL")?,
+            env.secret_opt("PM_VERIFY_POINTS_TOKEN")?,
+        ) {
+            (Some(url), Some(token)) => Some(CallbackConfig {
+                origin: validate_origin("PM_VERIFY_POINTS_URL", &url)?,
+                token,
+            }),
+            _ => None,
         };
 
         let admin = match (
@@ -255,6 +268,7 @@ impl ServerConfig {
             lanes,
             dag,
             callback,
+            points,
             admin,
             edge,
             central,
@@ -342,6 +356,9 @@ impl ServerConfig {
         }
         if let Some(callback) = &self.callback {
             secrets.push(("host callback", &callback.token));
+        }
+        if let Some(points) = &self.points {
+            secrets.push(("Points", &points.token));
         }
         if let Some(admin) = &self.admin {
             if admin.bind.port() != 0 && !addresses.insert(admin.bind) {
@@ -825,6 +842,28 @@ mod tests {
         assert!(config.admin.is_none() && config.callback.is_none());
         assert!(config.retention.is_none(), "verdicts are kept");
         assert!(config.deliver_quarantine);
+    }
+
+    #[test]
+    fn points_requires_both_settings_and_a_dedicated_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = base(dir.path());
+        assert!(load(&vars).unwrap().points.is_none());
+        let url = "PM_VERIFY_POINTS_URL";
+        let token = "PM_VERIFY_POINTS_TOKEN";
+        vars.insert(token.into(), OTHER.into());
+        assert!(load(&vars).unwrap().points.is_none());
+        vars.remove(token);
+        vars.insert(url.into(), "http://127.0.0.1:8765/".into());
+        assert!(load(&vars).unwrap().points.is_none());
+        vars.insert(token.into(), OTHER.into());
+        let points = load(&vars).unwrap().points.unwrap();
+        assert_eq!(points.origin, "http://127.0.0.1:8765");
+        assert!(!format!("{points:?}").contains(OTHER));
+        vars.insert(token.into(), SUBMIT.into());
+        rejects(&vars, "more than one purpose");
+        vars.insert(url.into(), "http://remote.example".into());
+        rejects(&vars, url);
     }
 
     #[test]

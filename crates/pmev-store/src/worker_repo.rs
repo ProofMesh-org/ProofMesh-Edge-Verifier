@@ -255,6 +255,7 @@ pub(crate) fn check_order(order: &QuarantineOrder) -> Result<()> {
 
 pub(crate) fn quarantine(
     conn: &Connection,
+    ctx: &crate::db::WriterCtx,
     order: &QuarantineOrder,
     canary_id: Option<&str>,
     now: i64,
@@ -267,6 +268,9 @@ pub(crate) fn quarantine(
         "UPDATE workers SET trust_state = 'quarantined', quarantined_by = ?2 WHERE worker_id = ?1",
         params![id, canary_id],
     )?;
+    if ctx.uptime {
+        crate::uptime::record(conn, id, now, crate::uptime::Observation::Quarantined)?;
+    }
     let revoked = revoke_worker_leases(conn, id, now)?;
     conn.execute(
         "INSERT INTO quarantine_outbox (worker_id, member_id, reason, canary_kind,
@@ -602,8 +606,8 @@ impl Store {
     pub fn quarantine_worker(&self, order: QuarantineOrder, now_ms: u64) -> Result<u32> {
         check_order(&order)?;
         let now = int(now_ms)?;
-        self.write(Durability::Full, move |conn, _| {
-            quarantine(conn, &order, None, now)
+        self.write(Durability::Full, move |conn, ctx| {
+            quarantine(conn, ctx, &order, None, now)
         })
     }
 

@@ -171,7 +171,14 @@ pub async fn start(
             .map_err(|error| StartError::Signer(lane.id.clone(), error))?;
         signers.push((lane.id.clone(), signer));
     }
+    let points = config
+        .points
+        .as_ref()
+        .map(crate::points::Pusher::new)
+        .transpose()
+        .map_err(StartError::Config)?;
     let mut options = StoreOptions {
+        uptime_from_ms: points.as_ref().map(|_| now_ms()),
         job_limit_ms: u64::try_from(config.job_limit.as_millis()).unwrap_or(u64::MAX),
         resource_backoff_ms: u64::try_from(config.resource_backoff.as_millis()).unwrap_or(u64::MAX),
         ..StoreOptions::default()
@@ -391,6 +398,11 @@ pub async fn start(
         background.clone(),
         shutdown.clone(),
     ));
+    if let Some(points) = points {
+        server
+            .tasks
+            .spawn(points.run(store.clone(), shutdown.clone()));
+    }
     match &config.callback {
         Some(_) if !config.deliver_quarantine => tracing::warn!(
             "PM_VERIFY_HOLD_QUARANTINE_NOTICES is set; quarantine notices are stored but not delivered"
