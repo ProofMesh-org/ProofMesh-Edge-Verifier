@@ -85,6 +85,15 @@ impl ResourceReport<'_> {
         }
     }
 
+    /// Legacy Lean allocation failures warrant a center check, but do
+    /// not establish sandbox exhaustion or a permanent trust restriction.
+    pub fn low_peak_memory(&self) -> bool {
+        self.evidence == ResourceEvidence::MemoryCap
+            && self.limit_bytes > 0
+            && self.peak_bytes > 0
+            && !self.consistent()
+    }
+
     fn runaway(&self) -> bool {
         matches!(
             self.evidence,
@@ -351,9 +360,9 @@ impl EscalationState {
                 .reporters
                 .iter()
                 .any(|r| r.member_id.eq_ignore_ascii_case(report.member_id));
-        let consistent = report.consistent();
-        let believed =
-            consistent && !repeated && (report.trusted || allow_budget(report.member_id, now_ms));
+        let believed = report.consistent()
+            && !repeated
+            && (report.trusted || allow_budget(report.member_id, now_ms));
         let runaway = report.runaway();
         if !repeated && !report.trusted {
             self.reporters.push(Reporter {
@@ -369,20 +378,14 @@ impl EscalationState {
         let mut escalated = false;
         let mut min_offer_mb = 0;
         let cause = if !believed {
-            // Older workers also reported Lean allocation failures as MemoryMax.
-            // Ask the center once, without treating a low peak as proof of OOM.
-            // A budget denial or a malformed PSI report is a different case.
-            let low_peak = !consistent
-                && report.evidence == ResourceEvidence::MemoryCap
-                && report.limit_bytes > 0
-                && report.peak_bytes > 0;
             if report.trusted
-                && (self.trusted_only || (low_peak && report.worker_tier.next().is_none()))
+                && (self.trusted_only
+                    || (report.low_peak_memory() && report.worker_tier.next().is_none()))
             {
                 Some(TerminalCause::Unverifiable)
             } else {
                 self.unconfirmed = self.unconfirmed.saturating_add(1);
-                self.trusted_only |= central && (low_peak || self.unconfirmed >= MAX_UNCONFIRMED);
+                self.trusted_only |= central && self.unconfirmed >= MAX_UNCONFIRMED;
                 None
             }
         } else if runaway || self.policy.max_escalations == 0 {
@@ -970,10 +973,11 @@ mod tests {
             worker_id: "center",
             ..edge
         };
+        assert!(edge.low_peak_memory());
         let mut s = leaf(T4);
         assert_eq!(
             s.preview(&budget, &edge, true, 0),
-            (retry(T4, T4, true, false), false)
+            (retry(T4, T4, false, false), false)
         );
         assert_eq!(s.excluded_members(), ["edge"]);
         let mut restored = EscalationState::from_json(&s.to_json()).unwrap();
@@ -996,19 +1000,24 @@ mod tests {
         );
 
         // Actual center OOM still promotes, even after a suspect edge report.
-        let mut lower = leaf(T1);
         let suspect = ResourceReport {
             worker_tier: T1,
             ..edge
         };
-        assert_eq!(
-            lower.observe(&mut budget, &suspect, true, 0),
-            retry(T1, T1, true, false)
-        );
-        assert_eq!(
-            lower.observe(&mut budget, &oom("center", T1, true), true, 1),
-            retry(T2, T2, true, true)
-        );
+        for restricted in [false, true] {
+            let mut lower = leaf(T1);
+            if restricted {
+                lower.restrict_to_trusted();
+            }
+            assert_eq!(
+                lower.observe(&mut budget, &suspect, true, 0),
+                retry(T1, T1, restricted, false)
+            );
+            assert_eq!(
+                lower.observe(&mut budget, &oom("center", T1, true), true, 1),
+                retry(T2, T2, restricted, true)
+            );
+        }
     }
 
     #[test]

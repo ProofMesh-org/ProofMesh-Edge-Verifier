@@ -140,8 +140,10 @@ struct State {
     budget: ReportBudget,
     /// Where the next plan goes on reading, by lane.
     resume: HashMap<String, WaitingCursor>,
-    /// Environments of the machines of the center that asked for work, by worker.
-    central: HashMap<String, Vec<String>>,
+    /// Keep the original filters because class and environment bits are plan-local.
+    central: HashMap<String, Vec<pmev_store::ClaimFilter>>,
+    /// (lane, request) -> (reporting lease epoch, expiry). Never a durable trust gate.
+    center_checks: HashMap<(String, String), (u64, u64)>,
     /// `(lane, request)` to workers and the time until which they are left out.
     refused: HashMap<(String, String), Vec<(String, u64)>>,
     /// Until when a job that ran out of memory waits for a larger node that is online but
@@ -313,6 +315,7 @@ impl State {
                     self.next_challenge.remove(&worker);
                 }
             }
+            self.center_checks.retain(|_, (_, until)| *until > now_ms);
             self.held_back.retain(|_, until| *until > now_ms);
             self.refused.retain(|_, workers| {
                 workers.retain(|(_, until)| *until > now_ms);
@@ -335,8 +338,10 @@ impl State {
 
     /// Whether a machine of the center took part lately that could run such a job.
     fn central_can_run(&self, environment: &str, tier: MemoryTier) -> bool {
-        self.central.iter().any(|(worker, environments)| {
-            environments.iter().any(|e| e == environment)
+        self.central.iter().any(|(worker, filters)| {
+            filters
+                .iter()
+                .any(|f| f.environment_ids.iter().any(|e| e == environment))
                 && self
                     .router
                     .spec(worker)
@@ -344,7 +349,13 @@ impl State {
         })
     }
 
-    fn demand(&self, scheduler: &Scheduler, lane_id: &str, job: &WaitingJob) -> JobDemand {
+    fn demand(
+        &self,
+        scheduler: &Scheduler,
+        lane_id: &str,
+        job: &WaitingJob,
+        now_ms: u64,
+    ) -> JobDemand {
         let closure = scheduler
             .closures
             .get(&job.environment_id)
@@ -355,7 +366,7 @@ impl State {
         if let Some(refused) = self.refused.get(&key) {
             barred_workers.extend(refused.iter().map(|(worker, _)| worker.clone()));
         }
-        JobDemand {
+        let mut demand = JobDemand {
             submitter: job.submitter_member_id.clone(),
             trusted_only: job.trusted_only,
             excluded_members: job.excluded_members.clone(),
@@ -373,7 +384,27 @@ impl State {
             preferred_tier: job.preferred_tier,
             hold_until_ms,
             ..JobDemand::new(closure.clone(), job.min_tier)
+        };
+        // An edge report can prefer one center lease, never bind later
+        // votes or promotions. Recheck the actual offer and member fences
+        // on every plan. A stale center poll can delay work by at most HOLD_MS.
+        if !demand.trusted_only
+            && job.capability != DRAFT_CAPABILITY
+            && job.capability != pmev_scheduler::dag_l2::MODULE_CAPABILITY
+            && self
+                .center_checks
+                .get(&key)
+                .is_some_and(|&(epoch, until)| epoch == job.last_epoch && now_ms < until)
+        {
+            demand.trusted_only = self.central.iter().any(|(worker, filters)| {
+                filters.iter().any(|f| {
+                    f.lane_id == lane_id
+                        && f.capabilities.contains(&job.capability)
+                        && f.environment_ids.contains(&job.environment_id)
+                }) && self.router.last_center_offer_allows(worker, &demand)
+            });
         }
+        demand
     }
 }
 
@@ -853,9 +884,9 @@ impl Scheduler {
                     }
                 }
                 if seeker.demand.trusted {
-                    let environments = seeker.demand.filters.iter();
-                    let environments = environments.flat_map(|f| f.environment_ids.clone());
-                    state.central.insert(id.clone(), environments.collect());
+                    state
+                        .central
+                        .insert(id.clone(), seeker.demand.filters.clone());
                 }
                 state.router.touch(id, now_ms);
                 state.router.set_slots(id, seeker.slots.clamp(1, MAX_SLOTS));
@@ -939,7 +970,7 @@ impl Scheduler {
             .map(|(lane, job)| JobDemand {
                 classes: class_bit(lane, &job.capability),
                 environments: environment_bit(&job.environment_id),
-                ..state.demand(self, lane, job)
+                ..state.demand(self, lane, job, now_ms)
             })
             .collect();
         let (picks, reservations) = state.place(seekers, &found, demands, active, now_ms);
@@ -976,6 +1007,19 @@ impl Scheduler {
     }
 
     // ---------------------------------------------------------- escalation
+
+    /// Applied only after the first successful submission of this edge lease.
+    pub(crate) fn prefer_center_once(&self, lease: &LeaseLookup) -> ResourceReportEffect {
+        ResourceReportEffect {
+            center_check: Some((
+                lease.lane_id.clone(),
+                lease.lease.request_id.clone(),
+                lease.lease.epoch,
+            )),
+            now_ms: (self.clock)(),
+            ..Default::default()
+        }
+    }
 
     /// Decide what follows a report of too little memory and immediately apply the
     /// scheduler-side budget and hold-back updates.
@@ -1070,10 +1114,15 @@ impl Scheduler {
         };
         let hold_back = matches!(decision, Decision::Retry { escalated, .. } if escalated)
             .then(|| (lease.lane_id.clone(), request_id.clone()));
-        let effect = ResourceReportEffect {
-            budget_member: spent_budget.then(|| member_id.clone()),
-            hold_back,
-            now_ms,
+        let effect = if !trusted && numbers.low_peak_memory() {
+            self.prefer_center_once(lease)
+        } else {
+            ResourceReportEffect {
+                budget_member: spent_budget.then(|| member_id.clone()),
+                hold_back,
+                now_ms,
+                center_check: None,
+            }
         };
         let mut detail = format!(
             "{} peak_rss_mb={} peak_zram_mb={} limit_mb={}",
@@ -1129,10 +1178,19 @@ impl Scheduler {
     /// Apply the deferred scheduler state mutations from [`Scheduler::prepare_resource_report`]
     /// once the corresponding submission has committed in the store.
     pub fn commit_resource_report(&self, effect: ResourceReportEffect) {
-        if effect.budget_member.is_none() && effect.hold_back.is_none() {
+        if effect.budget_member.is_none()
+            && effect.hold_back.is_none()
+            && effect.center_check.is_none()
+        {
             return;
         }
         let mut shared = self.state();
+        if let Some((lane, request, epoch)) = effect.center_check {
+            shared.center_checks.insert(
+                (lane, request),
+                (epoch, effect.now_ms.saturating_add(HOLD_MS)),
+            );
+        }
         if let Some(member_id) = effect.budget_member {
             let _ = shared.budget.record_spend(&member_id, effect.now_ms);
         }
@@ -1147,6 +1205,7 @@ impl Scheduler {
 /// Deferred scheduler-side mutations produced by [`Scheduler::prepare_resource_report`].
 #[derive(Debug, Clone, Default)]
 pub struct ResourceReportEffect {
+    center_check: Option<(String, String, u64)>,
     budget_member: Option<String>,
     hold_back: Option<(String, String)>,
     now_ms: u64,

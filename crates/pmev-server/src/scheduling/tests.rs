@@ -747,12 +747,33 @@ fn legacy_low_peak_t4_stops_after_one_center_confirmation() {
         if i == 0 {
             assert!(matches!(reply.outcome, SubmitOutcome::Escalated { .. }));
             assert!(
-                rig.store
+                !rig.store
                     .escalation(LANE, "legacy")
                     .unwrap()
                     .unwrap()
                     .trusted_only
             );
+            let other = node(3, T4);
+            rig.join(&other);
+            assert!(rig.plan(&[&other]).is_empty());
+            assert_eq!(
+                rig.plan(&[&other, &a]),
+                [(a.worker_id.clone(), "legacy".into())]
+            );
+            // An ineligible offer releases the preference immediately,
+            // even if this center was eligible on the preceding poll.
+            let mut small = a.clone();
+            small.memory_cap_mb = 1_024;
+            assert_eq!(
+                rig.plan(&[&other, &small]),
+                [(other.worker_id.clone(), "legacy".into())]
+            );
+            assert_eq!(
+                rig.plan(&[&other, &a]),
+                [(a.worker_id.clone(), "legacy".into())]
+            );
+            rig.wait(HOLD_MS);
+            assert_eq!(rig.plan(&[&other]), [(other.worker_id, "legacy".into())]);
         } else {
             assert_eq!(
                 reply.outcome,

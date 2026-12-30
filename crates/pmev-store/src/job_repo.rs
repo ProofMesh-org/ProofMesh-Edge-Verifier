@@ -345,6 +345,8 @@ pub struct WaitingJob {
     pub timeout_secs: u32,
     pub priority: u8,
     pub created_at_ms: u64,
+    /// Fences temporary scheduling preferences to the lease that produced them.
+    pub last_epoch: u64,
     pub first_started_at_ms: Option<u64>,
     /// End of the run budget. `None` before the first start.
     pub deadline_ms: Option<u64>,
@@ -2249,7 +2251,7 @@ fn waiting_sql(range: &str) -> String {
                 required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
                 min_memory_tier, infra_oom_escalations, escalation_allowed,
                 trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs
+                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs, last_epoch
          FROM jobs {index}
          WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
            AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
@@ -2284,6 +2286,7 @@ fn append_waiting(
             est_peak_ram_mb: small(r.get(10)?),
             priority: cursor.priority,
             timeout_secs: small(r.get(20)?),
+            last_epoch: uint(r.get(21)?),
             created_at_ms: uint(r.get(2)?),
             deadline_ms: r.get::<_, Option<i64>>(11)?.map(uint),
             min_tier: tier(r.get(12)?)?,
@@ -2819,9 +2822,10 @@ impl Store {
         self.submit_with_center_confirmation(submission, false, now_ms)
     }
 
-    /// Like [`Store::submit`], but when a center can confirm a formal failure,
-    /// record that requirement atomically with the report. Unstarted and
-    /// replayed submissions cannot change the routing decision.
+    /// Like [`Store::submit`], and when `confirm_failure_at_center` is set on a committed,
+    /// non-replayed, non-canary [`WorkerReport::Failed`] submission, marks
+    /// `jobs.center_confirms = 1` atomically inside the same write transaction so failed
+    /// or unstarted submissions never leave uncommitted DB state behind.
     pub fn submit_with_center_confirmation(
         &self,
         submission: Submission,
@@ -2852,24 +2856,15 @@ impl Store {
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
-            if confirm_failure_at_center && held.is_formal() {
-                match submission.report {
-                    WorkerReport::Failed { .. } if !held.center_confirms => {
-                        conn.prepare_cached(
-                            "UPDATE jobs SET center_confirms = 1 WHERE job_id = ?1",
-                        )?
-                        .execute([held.job_id])?;
-                        held.center_confirms = true;
-                    }
-                    WorkerReport::InfraFault {
-                        failure_class: FailureClass::ResourceLimit,
-                        ..
-                    } if !held.trusted && held.capability != DAG_MODULE_CAPABILITY => {
-                        conn.prepare_cached("UPDATE jobs SET trusted_only = 1 WHERE job_id = ?1")?
-                            .execute([held.job_id])?;
-                    }
-                    _ => {}
-                }
+            if confirm_failure_at_center
+                && !held.canary
+                && !held.is_draft()
+                && matches!(submission.report, WorkerReport::Failed { .. })
+                && !held.center_confirms
+            {
+                conn.prepare_cached("UPDATE jobs SET center_confirms = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
+                held.center_confirms = true;
             }
             let outcome = apply_report(conn, ctx, &held, &submission.report, now)?;
             let reply = serde_json::to_string(&outcome)

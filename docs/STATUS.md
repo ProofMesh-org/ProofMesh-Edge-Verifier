@@ -1,5 +1,11 @@
 # 当前状态
 
+## PR #56 中心复核派单修正（2026-12-30）
+
+远端 Linux、Rust 1.100.1 上，`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers` 通过。按要求以 8 个测试线程、12 个构建任务运行 worker、scheduler、store、server 四个包，913 项通过，0 项失败，30 项默认忽略。本轮未在本地构建，未重跑全工作区。
+
+使用真实 SQLite 与回环 HTTP、模拟 Host 和 Worker，对普通资源故障及低峰值 `MemoryMax` 分别验证三种场景。唯一中心是提交者时其他成员可以领取，中心首票拒绝后独立成员可完成第二票，中心确认 T1 触顶后 T2 边缘节点可接手。可控时钟测试另验证报价不足时立即恢复派单、等待上限和独立受信限制。原有 230 个影子 ID 退避测试仍通过。未重放生产流量。
+
 ## Issue #27 资源故障复核与混合版本退避（2026-12-30）
 
 本地 Linux 上 `cargo test --workspace --locked --no-fail-fast` 通过，1,303 项通过，0 项失败，69 项默认忽略。远端 Linux 上 `cargo fmt --check`、`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings` 和 `cargo run --locked -p xtask -- check-layers` 通过。

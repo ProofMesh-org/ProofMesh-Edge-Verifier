@@ -604,6 +604,15 @@ impl Router {
         Some(&self.node(*self.index.get(worker_id)?)?.spec)
     }
 
+    /// Whether the latest offer could take this job, even between polls.
+    /// This is only a scheduling hint. Actual placement requires readiness.
+    pub fn last_center_offer_allows(&self, worker: &str, job: &JobDemand) -> bool {
+        self.index
+            .get(worker)
+            .and_then(|id| self.node(*id))
+            .is_some_and(|node| node.spec.trusted && node.allowed(job))
+    }
+
     /// Check all non-memory restrictions of an open claim. A reservation
     /// still needs an idle memory budget and never authorizes a placement.
     pub fn eligible_when_idle(&self, worker: &str, job: &JobDemand) -> bool {

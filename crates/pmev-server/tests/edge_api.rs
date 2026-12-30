@@ -2552,37 +2552,145 @@ impl FinalReview for Bell {
     }
 }
 
-#[tokio::test]
-async fn resource_faults_get_one_center_run_and_separate_signed_receipts() {
+fn allocation_failure() -> EdgeResult {
+    EdgeResult::InfraFault(InfraFaultReport {
+        failure_class: FailureClass::ResourceLimit,
+        detail: Some("Lean reported memory exhaustion".into()),
+    })
+}
+
+fn memory_max(peak_rss_mb: u32) -> EdgeResult {
+    EdgeResult::OomExceededTier(OomReport {
+        trigger: OomTrigger::MemoryMax,
+        peak_rss_mb,
+        peak_zram_mb: 0,
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: peak_rss_mb,
+        }],
+    })
+}
+
+async fn resource_rig() -> Rig {
     let rig = rig_with(EdgeHooks::default(), |c| {
         c.central_members = ["member-3".to_owned()].into();
     })
     .await;
+    assert_eq!(rig.node(3).await.claim_for(1, "lean4:l1").await.0, 204);
+    rig
+}
+
+#[tokio::test]
+async fn resource_check_cannot_reserve_a_job_for_its_submitter() {
+    let rig = resource_rig().await;
     let (edge, other, center) = (rig.node(1).await, rig.node(2).await, rig.node(3).await);
-    assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
-    let limited = || {
-        EdgeResult::InfraFault(InfraFaultReport {
-            failure_class: FailureClass::ResourceLimit,
-            detail: Some("Lean reported memory exhaustion".into()),
-        })
-    };
-    let legacy = EdgeResult::OomExceededTier(OomReport {
-        trigger: OomTrigger::MemoryMax,
-        peak_rss_mb: 5000,
-        peak_zram_mb: 0,
-        samples: vec![MemorySample {
-            at_ms: 1,
-            rss_mb: 5000,
-        }],
-    });
-    for (id, report, attempts) in [("legacy", legacy, 1), ("modern", limited(), 2)] {
+    for (id, report) in [
+        ("legacy", memory_max(5000)),
+        ("modern", allocation_failure()),
+    ] {
+        let mut payload = lean_payload(id, "lean4:l1", GOOD);
+        payload.submitter_member_id = Some("MEMBER-3".into());
+        rig.enqueue_as(payload, JobSchedule::default());
+        assert_eq!(edge.submit(&edge.begin().await, report, &[]).await.0, 200);
+        assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
+        let lease = other.begin().await;
+        assert_eq!(rig.behind(&lease).0, id);
+        let plain = kproof(100);
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(
+            other.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
+        assert_eq!(rig.state(id), InternalJobState::VerifyingCentral);
+    }
+}
+
+#[tokio::test]
+async fn resource_check_leaves_a_second_rejection_vote_to_an_independent_member() {
+    let rig = resource_rig().await;
+    let (edge, other, center) = (rig.node(1).await, rig.node(2).await, rig.node(3).await);
+    for (id, report) in [
+        ("legacy", memory_max(5000)),
+        ("modern", allocation_failure()),
+    ] {
+        rig.enqueue(id);
+        assert_eq!(edge.submit(&edge.begin().await, report, &[]).await.0, 200);
+        let check = center.begin().await;
+        assert_eq!(
+            center.submit(&check, failed("type mismatch"), &[]).await.0,
+            200
+        );
+        assert_eq!(rig.state(id), InternalJobState::Queued);
+        assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
+        let vote = other.begin().await;
+        assert_eq!(rig.behind(&vote).0, id);
+        assert_eq!(
+            other.submit(&vote, failed("type mismatch"), &[]).await.0,
+            200
+        );
+        rig.until(id, InternalJobState::Completed).await;
+        let view = rig.store.job_status("L1", id).unwrap().unwrap().view;
+        let receipt: Value = serde_json::from_str(&view.signed.unwrap().payload).unwrap();
+        assert_eq!(receipt["failure_class"], "proof_rejected");
+    }
+}
+
+#[tokio::test]
+async fn resource_check_allows_a_t2_edge_after_center_promotion() {
+    let rig = resource_rig().await;
+    let (edge, center) = (rig.node(1).await, rig.node(3).await);
+    let large = rig.stranger(4, "trusted_verifier");
+    let mut hello = heartbeat(&large.worker_id, true);
+    let profile = hello.profile.as_mut().unwrap();
+    profile.memory_tier = MemoryTier::T2_32G;
+    profile.total_ram_mb = 32_768;
+    profile.sandbox_cap_ram_mb = 16_384;
+    assert_eq!(large.json(PATH_HEARTBEAT, &hello).await.0, 200);
+    for (id, report, attempts) in [
+        ("legacy", memory_max(5000), 0),
+        ("modern", allocation_failure(), 1),
+    ] {
+        rig.enqueue(id);
+        assert_eq!(edge.submit(&edge.begin().await, report, &[]).await.0, 200);
+        let check = center.begin().await;
+        assert_eq!(center.submit(&check, memory_max(7000), &[]).await.0, 200);
+        let job = rig.store.job("L1", id).unwrap().unwrap();
+        assert_eq!(job.schedule.min_memory_tier, MemoryTier::T2_32G);
+        assert_eq!((job.attempts, job.oom_escalations), (attempts, 1));
+        let mut request = claim_request(&large.worker_id, 2, "lean4:l1");
+        request.memory_tier = MemoryTier::T2_32G;
+        request.free_ram_mb = 32_768;
+        let reply = large.json(PATH_CLAIM, &request).await;
+        assert_eq!(reply.0, 200);
+        let lease = lease_of(&ClaimAssignment::decode(&reply.1).unwrap());
+        assert_eq!(rig.behind(&lease).0, id);
+        assert_eq!(large.start(&lease).await.0, 200);
+        let plain = kproof(100);
+        let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+        assert_eq!(
+            large.submit(&lease, pass, &[(PART_KPROOF, &plain)]).await.0,
+            200
+        );
+    }
+}
+
+#[tokio::test]
+async fn resource_faults_get_one_center_run_and_separate_signed_receipts() {
+    let rig = resource_rig().await;
+    let (edge, other, center) = (rig.node(1).await, rig.node(2).await, rig.node(3).await);
+    for (id, report, attempts) in [
+        ("legacy", memory_max(5000), 1),
+        ("modern", allocation_failure(), 2),
+    ] {
         rig.enqueue(id);
         let first = edge.begin().await;
         assert_eq!(edge.submit(&first, report, &[]).await.0, 200);
         assert_eq!(rig.state(id), InternalJobState::Queued);
         assert_eq!(other.claim_for(1, "lean4:l1").await.0, 204);
         let confirmation = center.begin().await;
-        let reply = center.submit(&confirmation, limited(), &[]).await;
+        let reply = center
+            .submit(&confirmation, allocation_failure(), &[])
+            .await;
         assert_eq!(reply.0, 200);
         assert_eq!(
             SubmitResultResponse::decode(&reply.1).unwrap().disposition,
