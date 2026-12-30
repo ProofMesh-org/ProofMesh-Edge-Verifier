@@ -1980,7 +1980,7 @@ impl CacheReporter {
             reported: HashSet::new(),
             packs: HashMap::new(),
             pending: None,
-            want_baseline: false,
+            want_baseline: true,
         }
     }
 

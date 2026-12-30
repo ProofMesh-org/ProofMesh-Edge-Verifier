@@ -608,11 +608,13 @@ impl Scheduler {
                     .next_challenge
                     .get(worker_id)
                     .is_none_or(|at| *at <= now_ms);
-            let warm = self.store.uptime_enabled()
-                && state
-                    .router
-                    .digest(worker_id)
-                    .is_some_and(|d| d.has_cached_keys());
+            // The router may defer requesting a baseline until it has room.
+            // In either case an unsynchronized digest says nothing about warmth.
+            let warm = state
+                .router
+                .digest(worker_id)
+                .filter(|d| self.store.uptime_enabled() && !d.needs_baseline())
+                .map(|d| d.has_cached_keys());
             (
                 silent,
                 passed,

@@ -2187,13 +2187,22 @@ fn a_requested_baseline_replaces_all_deltas() {
     };
     let mut cache = CacheReporter::new(7);
     let a = key(b"a");
-    assert_eq!(cache.next(Some(&store)).delta_added, [a]);
-    cache.acknowledged(true);
+    let first = cache.next(Some(&store));
+    let baseline = first.baseline.as_ref().unwrap();
+    assert_eq!((baseline.generation, baseline.covers_seq), (1, 0));
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(&baseline.filter_b64)
+        .unwrap();
+    assert!(BaselineFilter::decode(&wire).unwrap().contains(a));
+    assert_eq!(cache.next(Some(&store)), first);
+    cache.acknowledged(false);
     let b = key(b"b");
+    assert_eq!(cache.next(Some(&store)).delta_added, [b]);
+    cache.acknowledged(true);
     let report = cache.next(Some(&store));
     assert!(report.delta_seq == 0 && report.delta_added.is_empty());
     let baseline = report.baseline.clone().unwrap();
-    assert_eq!((baseline.generation, baseline.covers_seq), (1, 1));
+    assert_eq!((baseline.generation, baseline.covers_seq), (2, 1));
     let wire = base64::engine::general_purpose::STANDARD
         .decode(&baseline.filter_b64)
         .unwrap();
@@ -2209,7 +2218,7 @@ fn a_requested_baseline_replaces_all_deltas() {
         (2, vec![c], None)
     );
     cache.acknowledged(true);
-    assert_eq!(cache.next(Some(&store)).baseline.unwrap().generation, 2);
+    assert_eq!(cache.next(Some(&store)).baseline.unwrap().generation, 3);
 }
 
 #[test]
@@ -2226,7 +2235,7 @@ fn the_heartbeat_after_a_request_carries_the_baseline() {
             .take(3)
             .map(|h| h.cache.baseline.is_some())
             .collect();
-        assert_eq!(sent, [false, true, false]);
+        assert_eq!(sent, [true, true, false]);
     });
 }
 

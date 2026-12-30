@@ -180,6 +180,21 @@ impl Rig {
     /// Tell the scheduler what the node holds.
     fn holds(&self, node: &Node, keys: &[u64]) -> Advice {
         let filter = BaselineFilter::build(keys).unwrap();
+        self.heartbeat(
+            node,
+            CacheReport {
+                incarnation: 1,
+                baseline: Some(BaselineDigest {
+                    generation: 1,
+                    covers_seq: 0,
+                    filter_b64: STANDARD.encode(filter.encode()),
+                }),
+                ..CacheReport::default()
+            },
+        )
+    }
+
+    fn heartbeat(&self, node: &Node, cache: CacheReport) -> Advice {
         let request = HeartbeatRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: node.worker_id.clone(),
@@ -192,17 +207,7 @@ impl Rig {
                 uplink_kbps: 20_000,
                 upload_limit_kbps: 4_000,
             },
-            cache: CacheReport {
-                incarnation: 1,
-                delta_seq: 0,
-                delta_added: Vec::new(),
-                delta_evicted: Vec::new(),
-                baseline: Some(BaselineDigest {
-                    generation: 1,
-                    covers_seq: 0,
-                    filter_b64: STANDARD.encode(filter.encode()),
-                }),
-            },
+            cache,
             profile: None,
             custody_response: None,
             trust_root_version: None,
@@ -948,6 +953,42 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         1
     );
     assert_eq!(rig.scheduler.metrics.scheduler_backfill_dispatches.get(), 0);
+}
+
+#[test]
+fn points_distinguishes_missing_baselines_from_cold_and_failed_custody() {
+    let mut rig = Rig::with_options(StoreOptions {
+        uptime_from_ms: Some(1_800_000_000_000),
+        ..StoreOptions::default()
+    });
+    let [warm, cold, failed, unknown] = [1, 2, 3, 4].map(|id| node(id, T1));
+    for worker in [&warm, &cold, &failed, &unknown] {
+        rig.join(worker);
+    }
+    let pending = || CacheReport {
+        incarnation: 1,
+        ..CacheReport::default()
+    };
+    assert!(rig.heartbeat(&warm, pending()).need_baseline);
+    assert!(rig.heartbeat(&unknown, pending()).need_baseline);
+    assert!(!rig.holds(&cold, &[]).need_baseline);
+    rig.scheduler.note_custody(&failed.worker_id, false);
+
+    rig.wait(15_000);
+    // Recreate the scheduler with empty in-memory digests and the same store.
+    rig.scheduler = scheduler(&rig.store, &rig.now);
+    for worker in [&warm, &cold, &failed] {
+        assert!(!rig.holds(worker, &[1]).need_baseline);
+    }
+    assert!(rig.heartbeat(&unknown, pending()).need_baseline);
+    rig.wait(15_000);
+    rig.scheduler = scheduler(&rig.store, &rig.now);
+    assert!(rig.heartbeat(&warm, pending()).need_baseline);
+
+    rig.wait(HOUR / 2);
+    let window = rig.store.uptime_window(rig.now()).unwrap().unwrap();
+    let flags: Vec<_> = window.workers.iter().map(|w| w.lcas_warm).collect();
+    assert_eq!(flags, [true, false, false, false]);
 }
 
 #[test]

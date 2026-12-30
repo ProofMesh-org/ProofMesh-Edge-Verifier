@@ -47,7 +47,7 @@ fn register(store: &Store, worker: &str, member: &str, slots: u64) {
         .unwrap();
     for i in 0..slots {
         store
-            .record_heartbeat(worker, START + i * 15_000, true, member == "alice")
+            .record_heartbeat(worker, START + i * 15_000, true, Some(member == "alice"))
             .unwrap();
     }
 }
@@ -112,7 +112,7 @@ async fn points_retry_reopens_exact_roster_and_resumes_at_failed_worker() {
     let store = open(dir.path(), END);
     register(&store, "worker_09", "eve", 1);
     store
-        .record_heartbeat("worker_08", END - 1, false, false)
+        .record_heartbeat("worker_08", END - 1, false, Some(false))
         .unwrap();
     assert_eq!(client.pass(&store, END).await, Err(Failure::Status(409)));
     assert_eq!(client.pass(&store, END).await, Err(Failure::InvalidReply));

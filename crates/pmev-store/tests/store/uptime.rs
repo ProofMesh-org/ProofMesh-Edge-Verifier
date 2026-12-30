@@ -13,12 +13,45 @@ fn options(now: u64) -> StoreOptions {
 }
 
 #[test]
+fn uptime_cache_waits_for_sync_and_latches_only_confirmed_failures() {
+    let f = Fixture::with(options(T0));
+    let heartbeat = |worker, slot: u64, warm| {
+        f.store
+            .record_heartbeat(worker, T0 + slot * 15_000, true, warm)
+            .unwrap();
+    };
+    heartbeat("a", 0, None);
+    heartbeat("a", 1, Some(true));
+    heartbeat("a", 2, None); // A mid-window resync preserves prior evidence.
+    heartbeat("b", 0, Some(false));
+    heartbeat("b", 1, None);
+    heartbeat("b", 2, Some(true));
+    f.store.record_custody_failure("c", T0).unwrap();
+    heartbeat("c", 1, Some(true));
+    for slot in 0..120 {
+        heartbeat("d", slot, None);
+    }
+
+    let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
+    let roster: Vec<_> = window
+        .workers
+        .iter()
+        .map(|w| (w.worker_id.as_str(), w.lcas_warm))
+        .collect();
+    assert_eq!(
+        roster,
+        [("a", true), ("b", false), ("c", false), ("d", false)]
+    );
+    assert_eq!(window.workers[3].uptime_ratio, 1.0);
+}
+
+#[test]
 fn uptime_closed_roster_counts_slots_and_only_confirmed_work() {
     let f = Fixture::with(options(T0 + 1));
     for i in 0..120 {
         for worker in ["a", "b", "c", "d"] {
             f.store
-                .record_heartbeat(worker, T0 + i * 15_000, true, true)
+                .record_heartbeat(worker, T0 + i * 15_000, true, Some(true))
                 .unwrap();
         }
     }
@@ -52,7 +85,7 @@ fn uptime_closed_roster_counts_slots_and_only_confirmed_work() {
     )
     .unwrap();
     f.store
-        .record_heartbeat("a", T0 + WINDOW, false, false)
+        .record_heartbeat("a", T0 + WINDOW, false, Some(false))
         .unwrap();
     assert!(f.store.uptime_window(T0 + WINDOW - 1).unwrap().is_none());
     let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
@@ -76,14 +109,18 @@ fn uptime_restart_preserves_partial_roster_and_catches_up_after_gaps() {
     for id in ["b", "a"] {
         for i in 0..108 {
             f.store
-                .record_heartbeat(id, T0 + i * 15_000, true, true)
+                .record_heartbeat(id, T0 + i * 15_000, true, Some(true))
                 .unwrap();
         }
     }
-    f.store.record_heartbeat("a", T0 + 1, false, true).unwrap();
-    f.store.record_heartbeat("b", T0 + 2, true, false).unwrap();
     f.store
-        .record_heartbeat("d", T0 + WINDOW * 3, true, true)
+        .record_heartbeat("a", T0 + 1, false, Some(true))
+        .unwrap();
+    f.store
+        .record_heartbeat("b", T0 + 2, true, Some(false))
+        .unwrap();
+    f.store
+        .record_heartbeat("d", T0 + WINDOW * 3, true, Some(true))
         .unwrap();
     let later = T0 + WINDOW * 6;
     let window = f.store.uptime_window(later).unwrap().unwrap();
@@ -96,9 +133,9 @@ fn uptime_restart_preserves_partial_roster_and_catches_up_after_gaps() {
     let dir = f.dir;
     drop(f.store);
     let store = Store::open(dir.path(), options(later)).unwrap();
-    store.record_heartbeat("c", T0, true, true).unwrap();
+    store.record_heartbeat("c", T0, true, Some(true)).unwrap();
     store
-        .record_heartbeat("b", T0 + WINDOW - 1, false, false)
+        .record_heartbeat("b", T0 + WINDOW - 1, false, Some(false))
         .unwrap();
     let window = store.uptime_window(later).unwrap().unwrap();
     assert_eq!(
@@ -119,7 +156,7 @@ fn uptime_restart_preserves_partial_roster_and_catches_up_after_gaps() {
 #[test]
 fn uptime_disabled_has_no_schema_or_side_effects() {
     let f = Fixture::new();
-    f.store.record_heartbeat("a", T0, true, true).unwrap();
+    f.store.record_heartbeat("a", T0, true, Some(true)).unwrap();
     assert!(f.store.uptime_window(T0 + WINDOW).unwrap().is_none());
     let count: i64 = f
         .sql()
@@ -155,7 +192,9 @@ fn uptime_delayed_reaper_charges_expiry_before_sealing() {
 fn uptime_quarantine_and_custody_failure_invalidate_standby_without_adding_slots() {
     let f = Fixture::with(options(T0));
     for worker in ["a", "b"] {
-        f.store.record_heartbeat(worker, T0, true, true).unwrap();
+        f.store
+            .record_heartbeat(worker, T0, true, Some(true))
+            .unwrap();
     }
     f.store
         .quarantine_worker(
@@ -180,8 +219,10 @@ fn uptime_quarantine_and_custody_failure_invalidate_standby_without_adding_slots
 fn legacy_008_rollback_preserves_sealed_uptime_and_pending_worker() {
     let f = Fixture::with(options(T0));
     let end = T0 + WINDOW;
-    f.store.record_heartbeat("a", T0, true, true).unwrap();
-    f.store.record_heartbeat("b", T0, true, false).unwrap();
+    f.store.record_heartbeat("a", T0, true, Some(true)).unwrap();
+    f.store
+        .record_heartbeat("b", T0, true, Some(false))
+        .unwrap();
     f.store.uptime_window(end).unwrap().unwrap();
     f.store.acknowledge_uptime(T0, "a").unwrap();
 
@@ -207,7 +248,7 @@ fn legacy_008_rollback_preserves_sealed_uptime_and_pending_worker() {
         7
     );
     let store = Store::open(path, options(end)).unwrap();
-    store.record_heartbeat("c", T0, true, true).unwrap();
+    store.record_heartbeat("c", T0, true, Some(true)).unwrap();
     let window = store.uptime_window(end).unwrap().unwrap();
     assert_eq!((window.start_ms, window.next), (T0, 1));
     let roster: Vec<_> = window

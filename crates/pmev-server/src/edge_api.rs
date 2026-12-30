@@ -1778,7 +1778,7 @@ async fn heartbeat(
         };
         match result {
             Ok(TrustState::Quarantined) => {
-                store.record_heartbeat(&request.worker_id, now_ms(), false, false)?;
+                store.record_heartbeat(&request.worker_id, now_ms(), false, None)?;
                 Ok((Some(TrustState::Quarantined), Advice::default()))
             }
             Ok(state) => Ok((Some(state), scheduler.heartbeat(central, &request)?)),
