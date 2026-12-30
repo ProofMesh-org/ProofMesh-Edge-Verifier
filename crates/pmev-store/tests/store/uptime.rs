@@ -32,6 +32,16 @@ fn uptime_cache_waits_for_sync_and_latches_only_confirmed_failures() {
         heartbeat("d", slot, None);
     }
 
+    let db = f.sql();
+    let open: Vec<i64> = db
+        .prepare("SELECT lcas_warm FROM uptime_workers ORDER BY worker_id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(open, [1, 0, 0, 2]);
+
     let window = f.store.uptime_window(T0 + WINDOW).unwrap().unwrap();
     let roster: Vec<_> = window
         .workers
@@ -43,6 +53,44 @@ fn uptime_cache_waits_for_sync_and_latches_only_confirmed_failures() {
         [("a", true), ("b", false), ("c", false), ("d", false)]
     );
     assert_eq!(window.workers[3].uptime_ratio, 1.0);
+
+    // A rolled-back reader treats every nonzero integer as true.
+    for worker in &window.workers {
+        let (raw, legacy) = db
+            .query_row(
+                "SELECT worker_id, member_id, slots_lo, slots_hi, sandbox_ok, lcas_warm
+                 FROM uptime_workers WHERE start_ms = ?1 AND worker_id = ?2",
+                rusqlite::params![T0 as i64, worker.worker_id],
+                |row| Ok((row.get::<_, i64>(5)?, row.get::<_, bool>(5)?)),
+            )
+            .unwrap();
+        assert!(matches!(raw, 0 | 1));
+        assert_eq!(legacy, worker.lcas_warm);
+    }
+}
+
+#[test]
+fn legacy_cold_heartbeat_stays_cold_after_mid_window_upgrade() {
+    let f = Fixture::with(options(T0));
+    let db = f.sql();
+    drop(f.store);
+    // Seed the legacy boolean encoding independently of the current writer.
+    db.execute(
+        "INSERT INTO uptime_workers
+         SELECT ?1, worker_id, member_id, 1, 0, 1, 0, 0, 0, 0 FROM workers WHERE worker_id = 'a'",
+        [T0 as i64],
+    )
+    .unwrap();
+    let store = Store::open(f.dir.path(), options(T0 + 15_000)).unwrap();
+    store
+        .record_heartbeat("a", T0 + 15_000, true, Some(true))
+        .unwrap();
+    let raw: i64 = db
+        .query_row("SELECT lcas_warm FROM uptime_workers", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(raw, 0);
+    let window = store.uptime_window(T0 + WINDOW).unwrap().unwrap();
+    assert!(!window.workers[0].lcas_warm);
 }
 
 #[test]

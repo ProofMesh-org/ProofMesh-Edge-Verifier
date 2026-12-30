@@ -73,9 +73,9 @@ pub(crate) fn record(conn: &Connection, worker: &str, now: i64, event: Observati
     let slot = ms % UPTIME_WINDOW_MS / SLOT_MS;
     // Two 60-bit maps. Capacity refreshes and replayed heartbeats cannot add uptime.
     let mut slots = [0_i64; 2];
-    // The existing INTEGER column holds 0 for unknown, 1 for warm and -1
-    // for cold. Only a synchronized heartbeat or custody failure changes it.
-    let (mut sandbox, mut warm) = (true, 0);
+    // Preserve legacy 0 (cold) and 1 (warm). Only open windows use 2
+    // for observations that provide no cache evidence.
+    let (mut sandbox, mut warm) = (true, 2);
     let (mut env, mut timeout, mut weight) = (0, 0, 0);
     match event {
         Observation::Heartbeat {
@@ -85,9 +85,9 @@ pub(crate) fn record(conn: &Connection, worker: &str, now: i64, event: Observati
             slots[(slot / 60) as usize] = 1 << (slot % 60);
             sandbox = sandbox_ok;
             warm = match lcas_warm {
-                None => 0,
+                None => 2,
                 Some(true) => 1,
-                Some(false) => -1,
+                Some(false) => 0,
             };
         }
         Observation::Fault(FailureClass::Environment) => env = 1,
@@ -95,7 +95,7 @@ pub(crate) fn record(conn: &Connection, worker: &str, now: i64, event: Observati
         Observation::Fault(_) => return Ok(()),
         Observation::Verified(tier) => weight = tier,
         Observation::Quarantined => sandbox = false,
-        Observation::CustodyFailed => warm = -1,
+        Observation::CustodyFailed => warm = 0,
     }
     // The singleton fences both new entrants and updates after sealing, including
     // old timestamps queued behind the snapshot. Synthetic center leases have no worker.
@@ -109,8 +109,8 @@ pub(crate) fn record(conn: &Connection, worker: &str, now: i64, event: Observati
             slots_lo = slots_lo | excluded.slots_lo, slots_hi = slots_hi | excluded.slots_hi,
             sandbox_ok = sandbox_ok AND excluded.sandbox_ok,
             lcas_warm = CASE
-                WHEN excluded.lcas_warm = 0 THEN lcas_warm
-                WHEN lcas_warm < 0 THEN -1
+                WHEN excluded.lcas_warm = 2 THEN lcas_warm
+                WHEN lcas_warm = 0 THEN 0
                 ELSE excluded.lcas_warm END,
             env_faults = env_faults + excluded.env_faults, timeouts = timeouts + excluded.timeouts,
             weight = weight + excluded.weight",
@@ -243,6 +243,13 @@ impl Store {
                     .ok_or(StoreError::RevisionConflict)?,
                 Some(_) => return Err(StoreError::RevisionConflict),
                 None => {
+                    // Legacy readers treat any nonzero value as warm. Seal the
+                    // boolean roster and its settlement cursor atomically.
+                    conn.execute(
+                        "UPDATE uptime_workers SET lcas_warm = 0
+                         WHERE start_ms = ?1 AND lcas_warm <> 1",
+                        [window],
+                    )?;
                     conn.execute(
                         "UPDATE uptime_cursor SET start_ms = ?1, next_worker = ?2",
                         params![window, workers[0].worker_id],
