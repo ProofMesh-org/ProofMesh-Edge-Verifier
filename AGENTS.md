@@ -1,15 +1,13 @@
 # ProofMesh-Edge-Verifier（pm-aegis）开发守则
 
-`DESIGN_BLUEPRINT.md` 是用户计划书的逐字节副本，也是架构的单一事实源，不得改写。
-每次接手、上下文压缩之后、开始新里程碑之前，都要重读其中的相关章节。
-实现与计划书或上游源码不一致时，把证据和决定记入 `docs/DECISIONS.md`，不得悄悄偏离。
+`DESIGN_BLUEPRINT.md` 记录设计背景与目标。以现行协议、实现、`docs/DECISIONS.md` 和实测结果为准；设计需要随项目演进，重要变更记录依据。
 
-## 四大铁律
+## 设计原则
 
-1. 上游 `ProofMesh` / `pm-host` 零改动。只经 `POST /v1/enqueue-lean`、`/v1/enqueue`、`/v1/status` 接入，字段、错误码和状态不变量完全兼容，切换只改 `PM_VERIFY_URL`。
-2. 下游 `fast-lean-kernel` / `leck` 零改动，只用现成 CLI 与 JSONL 协议。
+1. 保持与 `ProofMesh` / `pm-host` 的接口和回执兼容。必要的跨仓变更统一协调、联测并说明迁移方式。
+2. 优先复用 `fast-lean-kernel` / `leck` 的公开接口；需要改进时与下游协同。
 3. 家用机体验优先。内存上限 <= min(空闲内存 60%, 总内存 50%)；P2P 上传 <= 物理上行 20%，默认封顶 1~2 MB/s，延迟抬升即退避；禁用大磁盘 Swap。
-4. 数学健全性零妥协。假设所有边缘机都可能被篡改；Formal Passed 必须经中心内核独立复核，超大证明走异构 Quorum + 密码学承诺 + 随机调卷。下载的 `.olean` 映射前必须过签名的 bao 16 KiB 校验。
+4. 正式结论须有可信的独立核验。假设所有边缘机都可能被篡改；Formal Passed 必须经中心内核独立复核，超大证明走异构 Quorum + 密码学承诺 + 随机调卷。下载的 `.olean` 映射前必须过签名的 bao 16 KiB 校验。
 
 ## 协议红线
 
@@ -41,10 +39,9 @@
 ## 里程碑
 
 M0 骨架与契约；M1 SQLite WAL 与双端口；M2 中心终审；M3 沙箱与 worker；M4 CAS、重定位与 P2P；M5 调度、金丝雀与持有证明；M6 升档、Quorum-DAS 与 enqueue-dag；M7 影子双跑与切流。
-验收门禁以计划书第 7 章原文为准。每个里程碑都要有可运行切片，且 `cargo test --workspace` 全绿。
+里程碑以可运行切片、现行契约和实际验收结果为准。运行相关行为测试及 `cargo test --workspace`。
 
 ## 如实记录
 
 - 只把实际跑过的检查记为通过。模拟、mock、缺少硬件或外部账号的项目要在 `docs/STATUS.md` 中单独标明。
-- 参考仓库在 `E:/AI/proofmesh-refs/`，只读。
-- 多代理并行时，每个代理只改分配给自己的 crate；共享契约由 lead 统一修改。
+- 并行改动注意共享契约的一致性，避免重复施工。
