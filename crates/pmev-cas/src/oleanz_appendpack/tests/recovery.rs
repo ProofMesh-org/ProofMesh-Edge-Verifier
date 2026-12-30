@@ -1,4 +1,57 @@
 #[test]
+fn failed_append_rolls_back_and_writer_can_append_and_seal() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("retry.pmap");
+    let limits = PackLimits::default();
+    let pack = OleanzAppendPack::create(&path, limits).unwrap();
+    let first = *blake3::hash(b"first").as_bytes();
+    pack.append_legacy_zstd_frame(first, b"first", 4).unwrap();
+    let offset = pack.summary().file_bytes;
+    {
+        let mut writer = pack.writer.as_ref().unwrap().lock().unwrap();
+        let err = writer
+            .append_with(&path, offset + FRAME_HEADER_LEN as u64, |file| {
+                file.write_all(&FRAME_MAGIC)?;
+                Err(io::ErrorKind::WriteZero.into())
+            })
+            .unwrap_err();
+        assert!(matches!(err, AppendPackError::Io(e) if e.kind() == io::ErrorKind::WriteZero));
+        assert_eq!(writer.write_offset, offset);
+        assert_eq!(writer.file.metadata().unwrap().len(), offset);
+        assert_eq!(writer.file.stream_position().unwrap(), offset);
+    }
+    let second = *blake3::hash(b"second").as_bytes();
+    let stats = pack.append_legacy_zstd_frame(second, b"second", 4).unwrap();
+    assert_eq!(stats.frame_offset, offset);
+    pack.seal_index().unwrap();
+    drop(pack);
+
+    let reader = OleanzAppendPack::open_readonly(&path, limits).unwrap();
+    assert_eq!(reader.read_legacy_blob(&first).unwrap(), b"first");
+    assert_eq!(reader.read_legacy_blob(&second).unwrap(), b"second");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_append_leaves_a_replaced_pack_and_its_original_untouched() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pack");
+    let original = dir.path().join("original");
+    let pack = OleanzAppendPack::create(&path, PackLimits::default()).unwrap();
+    let mut writer = pack.writer.as_ref().unwrap().lock().unwrap();
+    let err = writer
+        .append_with(&path, 4, |file| {
+            file.write_all(b"data")?;
+            std::fs::rename(&path, &original)?;
+            std::fs::write(&path, b"swap")
+        })
+        .unwrap_err();
+    assert!(matches!(err, AppendPackError::InvalidMetadata(_)));
+    assert_eq!(std::fs::read(original).unwrap(), b"data");
+    assert_eq!(std::fs::read(path).unwrap(), b"swap");
+}
+
+#[test]
 fn crash_recovery_truncates_incomplete_and_corrupt_tail() {
     let dir = tempdir().unwrap();
     let pack_path = dir.path().join("crash_tail.pmap");

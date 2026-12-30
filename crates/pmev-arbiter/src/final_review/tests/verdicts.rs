@@ -142,12 +142,28 @@ fn no_receipt_says_not_run() {
 }
 
 #[test]
+fn non_refuting_official_refusals_are_inconclusive_even_when_sieve_accepts() {
+    use KernelFailureKind as Kind;
+
+    for kind in [Kind::MissingDependency, Kind::NotChecked] {
+        let center = Center::new();
+        let reviewer = center.scripted(Gate::Open, sieve_accepts(), official_refuses(kind));
+        let review = reviewer.review(&center.goal(CONTROL));
+        let refusal = review.refusal().unwrap();
+        assert_eq!(refusal.basis, Basis::Inconclusive, "{kind:?}");
+        assert_eq!(refusal.class, FailureClass::Environment);
+        assert!(!review.kernels_disagree());
+        assert!(center.alerts.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(center.config().samples).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn kernels_that_disagree_never_sign_a_pass() {
     use KernelFailureKind as Kind;
     for (check, replay) in [
         (sieve_accepts(), official_refuses(Kind::ProofRejected)),
-        (sieve_accepts(), official_refuses(Kind::NotChecked)),
-        (sieve_accepts(), official_refuses(Kind::MissingDependency)),
+        (sieve_accepts(), official_refuses(Kind::NotAllowed)),
         (sieve_fails(Kind::ProofRejected), official_accepts()),
         (sieve_fails(Kind::NotAllowed), official_accepts()),
     ] {

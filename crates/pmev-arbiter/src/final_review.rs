@@ -393,6 +393,9 @@ impl FinalReviewer {
             .unwrap_or_else(|| self.kernels.replay(staged, &locked.roots, &guarded.imports));
         match (&sieve, &official) {
             (_, Err(ReplayFailure::NotChecked(failure))) => Err(inconclusive("official", failure)),
+            (_, Err(ReplayFailure::Refused(failure))) if !refutes(failure.kind) => {
+                Err(inconclusive("official", failure))
+            }
             (Ok(first), Ok(second)) => PassedEvidence::new(guarded, locked, first, second)
                 .ok_or_else(|| {
                     let why = "the confirmations are about different proofs";

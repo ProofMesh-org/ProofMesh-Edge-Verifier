@@ -78,18 +78,41 @@ impl Drop for WriteState {
 
 impl WriteState {
     pub(super) fn append(&mut self, path: &Path, first: &[u8], second: &[u8]) -> Result<u64> {
-        let offset = self.write_offset;
-        check_file(path, &self.file, Some(offset))?;
-        let end = offset
+        let end = self
+            .write_offset
             .checked_add(first.len() as u64)
             .and_then(|v| v.checked_add(second.len() as u64))
             .filter(|v| *v <= MAX_PACK_BYTES)
             .ok_or(AppendPackError::InvalidMetadata("pack exceeds size limit"))?;
+        self.append_with(path, end, |file| {
+            file.write_all(first)?;
+            file.write_all(second)
+        })
+    }
+
+    pub(super) fn append_with(
+        &mut self,
+        path: &Path,
+        end: u64,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<u64> {
+        let offset = self.write_offset;
+        check_file(path, &self.file, Some(offset))?;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(first)?;
-        self.file.write_all(second)?;
-        self.file.flush()?;
-        check_file(path, &self.file, Some(end))?;
+        let result = (|| {
+            write(&mut self.file)?;
+            self.file.flush()?;
+            check_file(path, &self.file, Some(end))
+        })();
+        if let Err(error) = result {
+            // Only undo growth within this append on the same named file.
+            // Preserve the original error even if rollback also fails.
+            if check_file(path, &self.file, None).is_ok_and(|len| offset < len && len <= end) {
+                let _ = self.file.set_len(offset);
+                let _ = self.file.seek(SeekFrom::Start(offset));
+            }
+            return Err(error);
+        }
         self.write_offset = end;
         Ok(offset)
     }
