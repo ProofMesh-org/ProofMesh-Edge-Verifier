@@ -23,7 +23,7 @@
 2. **铁律二（下游 `fast-lean-kernel` / `leck` 零破坏性复用）**：
    直接通过标准 CLI 与 `stdin/stdout` JSONL 协议（`--serve-kproof --kproof-root <dir>`、`--lazy-proofs`、`leck match --goal-id`）将团队现成二进制纳为后端可信终审引擎，不侵入修改下游内核仓库。
 3. **铁律三（家用机体验生命线 —— 宁可秒退任务，绝不卡死玩家鼠标一秒）**：
-   边缘客户端默认去 Docker 化（原生单二进制 + OS 级轻量沙箱），硬锁内存上限 `<= min(宿主机空闲内存 * 60%, 宿主机总内存 * 50%)`，禁用大磁盘 Swap 死抖，P2P 上传硬限 `<= 20% 物理上行带宽（默认封顶 1~2 MB/s）` 且遇延迟抬升立即退避。
+   边缘客户端提供原生单二进制 + OS 级轻量沙箱，硬锁内存上限 `<= min(宿主机空闲内存 * 60%, 宿主机总内存 * 50%)`，禁用大磁盘 Swap 死抖，P2P 上传硬限 `<= 20% 物理上行带宽（默认封顶 1~2 MB/s）` 且遇延迟抬升立即退避。
 4. **铁律四（数学健全性零妥协 —— 遵循 de Bruijn 准则）**：
    永远假设 100% 的社区边缘家用机都可能被黑客篡改了 OS 和二进制。任何进入 `Formal Passed` 并签发 HMAC 回执的结论，**必须经过中心可信 `fast-lean-kernel` 对 `.kproof` 证明凭证的独立复核**（或针对超大不可回传分片的 **异构独立多机 Quorum + 密码学承诺 + 随机抽签调卷复核**）。同时，任何从 P2P/CDN 下载到家用机的 `.olean` 数据块，**必须在映射进内存前通过主站 Ed25519 签名的 BLAKE3 `bao` 16KiB 流式哈希校验**，杜绝恶意 `.olean` 触发志愿者电脑 RCE。
 
@@ -323,7 +323,7 @@ ProofMesh-Edge-Verifier/
 │       └── src/
 │           ├── main.rs                # CLI: enroll / start / status / benchmark / cache-clean / upgrade
 │           ├── loop_runner.rs         # 容量自检 -> 心跳/质询应答 -> 长轮询领单 -> 沙箱执行 -> 凭证回传
-│           └── self_updater.rs        # 基于 Ed25519 签名清单 + SHA256 锁定的安全自升级 (彻底取代 Watchtower)
+│           └── self_updater.rs        # 基于 Ed25519 签名清单 + SHA256 锁定的安全自升级
 └── tests/
     ├── compat_pm_host_e2e.rs          # 直接复制 pm-host 的 verify_signed_status 逻辑做 100% 契约回归测试
     ├── canary_stealth_test.rs         # 验证金丝雀与真实任务在全部协议字段分布上的不可区分性
@@ -628,7 +628,7 @@ CREATE TABLE IF NOT EXISTS module_artifacts (
   1. 实现 Linux 双层保命沙箱（`cgroup v2` 50% RAM 硬顶 + ZRAM 探测 + 500ms 周期 `PSI` 与 `dRSS/dt > 2GB/s` 斜率熔断看门狗 + `RLIMIT_FSIZE = 2GiB` + `unshare` 物理禁网与挂载隔离 + `Landlock/seccomp`）及 WSL2/Windows `JobObject` 适配层。
   2. 实现 `kproof_exporter.rs`：在禁网沙箱内调用官方 `lean v4.36.0` 编译拼装源码并导出 `KPRF\x01` 凭证；若遇 `lean4:l1-draft`（`allow_sorry=true`）则走轻量草稿诊断流。
   3. 编写 `preload/aegis_mmap_lock.c` 锁死 `[64GB, 448GB)` 虚存池。
-  4. 实现基于 Ed25519 签名 Release 清单的单二进制安全自升级器与一键安装脚本（**彻底废弃 Docker Watchtower 挂 `docker.sock`**）。
+  4. 实现基于 Ed25519 签名 Release 清单的单二进制安全自升级器与一键安装脚本。
 - **验收门禁**：在一台 16 GB 内存的桌面 Linux / WSL2 测试机上故意投喂 50 GB 内存爆炸死循环毒单，沙箱在 `< 3 秒` 内精准击毙子进程，宿主机桌面帧率与鼠标响应 **零卡顿**，且在沙箱内执行任意恶意元程序无法读取宿主机 PAT 或访问外网。
 
 ### Milestone 4（第 6 ~ 7 周）：`pmev-cas` 零主站带宽体系（65% 剥离 + 39-bit 重定位 + R2 + 算力换带宽 + `iroh` P2P）
