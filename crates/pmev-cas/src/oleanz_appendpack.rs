@@ -1056,6 +1056,14 @@ struct WriteState {
     write_offset: u64,
 }
 
+impl Drop for WriteState {
+    fn drop(&mut self) {
+        // A concurrently spawned child can hold a duplicate until exec.
+        // Closing our descriptors alone would leave the writer lock held.
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
 impl WriteState {
     fn append(&mut self, path: &Path, first: &[u8], second: &[u8]) -> Result<u64> {
         let offset = self.write_offset;
@@ -1133,26 +1141,32 @@ impl OleanzAppendPack {
 
     fn writer(path: &Path, file: File, limits: PackLimits, recover: bool) -> Result<Self> {
         fs4::FileExt::try_lock(&file).map_err(io::Error::other)?;
-        let len = check_file(path, &file, None)?;
-        let (idx, write_offset) = if recover {
-            if load_sealed_index(&file, len, PackLimits::default(), None).is_ok() {
+        let mut writer = WriteState {
+            file,
+            write_offset: 0,
+        };
+        let file = &writer.file;
+        let idx = if recover {
+            let len = check_file(path, file, None)?;
+            if load_sealed_index(file, len, PackLimits::default(), None).is_ok() {
                 return Err(AppendPackError::PackSealed);
             }
-            let (idx, end) = scan_pmpl_frames(&file, len, limits)?;
-            check_file(path, &file, Some(len))?;
+            let (idx, end) = scan_pmpl_frames(file, len, limits)?;
+            check_file(path, file, Some(len))?;
             if end < len {
                 file.set_len(end)?;
                 file.sync_data()?;
             }
-            (idx, end)
+            writer.write_offset = end;
+            idx
         } else {
-            check_file(path, &file, Some(0))?;
-            (PackIndex::default(), 0)
+            check_file(path, file, Some(0))?;
+            PackIndex::default()
         };
         Ok(Self {
             path: path.into(),
             read_file: file.try_clone()?,
-            writer: Some(Mutex::new(WriteState { file, write_offset })),
+            writer: Some(Mutex::new(writer)),
             index: RwLock::new(idx),
             limits,
         })
@@ -2408,6 +2422,20 @@ mod tests {
             ro.read_module_group("Victim.ModuleA", GroupKind::Olean),
             Err(AppendPackError::InvalidMetadata(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_writer_releases_lock_even_with_an_inherited_fd() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pack");
+        let limits = PackLimits::default();
+        let pack = OleanzAppendPack::create(&path, limits).unwrap();
+        // Keep the same open file description alive as a child would before exec.
+        let _inherited = pack.read_file.try_clone().unwrap();
+        assert!(OleanzAppendPack::recover_local(&path, limits).is_err());
+        drop(pack);
+        OleanzAppendPack::recover_local(&path, limits).unwrap();
     }
 
     #[test]
