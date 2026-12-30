@@ -54,10 +54,41 @@ pub(crate) struct Held {
     pub(super) upload_extension_ms: Option<i64>,
     timeout_secs: u32,
     pub(super) expires_at_ms: i64,
+    /// A later claim already counted this lease as expired.
+    expired_at_claim: bool,
     pub(crate) released: bool,
 }
 
 impl Held {
+    /// A successful claim makes the expiries it observed irreversible, even
+    /// for requests timestamped before the claim and delayed on their way to
+    /// the writer. Keep one cutoff per affected worker. The reaper still owns
+    /// release, fault accounting and requeue, with the original expiry intact.
+    pub(super) fn fence_expired(conn: &Connection, worker_id: &str, now: i64) -> Result<()> {
+        // Once the reaper has handled the old leases the fence is obsolete.
+        // A clock correction must not fence a future, unrelated lease.
+        conn.prepare_cached(
+            "DELETE FROM meta WHERE key = 'lease_expired_through:' || ?1
+             AND NOT EXISTS (
+                 SELECT 1 FROM job_leases WHERE worker_id = ?1 AND released_at_ms IS NULL
+                   AND lease_state <> 'submitted' AND expires_at_ms <= meta.value
+             )",
+        )?
+        .execute([worker_id])?;
+        conn.prepare_cached(
+            "INSERT INTO meta (key, value)
+             SELECT 'lease_expired_through:' || ?1, MAX(expires_at_ms)
+             FROM job_leases INDEXED BY idx_leases_worker_active
+             WHERE worker_id = ?1 AND released_at_ms IS NULL
+               AND lease_state <> 'submitted' AND expires_at_ms <= ?2
+             HAVING MAX(expires_at_ms) IS NOT NULL
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE excluded.value > meta.value",
+        )?
+        .execute(params![worker_id, now])?;
+        Ok(())
+    }
+
     pub fn load(conn: &Connection, lease_id: &str) -> Result<Option<Self>> {
         let mut stmt = conn.prepare_cached(
             "SELECT j.job_id, j.lane_id, j.request_id, j.request_envelope,
@@ -71,8 +102,10 @@ impl Held {
                     j.run_budget_ms, l.trusted, l.central_attempts,
                     j.transient_failures, j.created_at_ms, j.give_up_at_ms, j.preferred_tier,
                     l.upload_extension_ms, j.center_confirms, j.center_only, j.capability,
-                    l.memory_cap_mb
-             FROM job_leases l JOIN jobs j USING (job_id) WHERE l.lease_id = ?1",
+                    l.memory_cap_mb, COALESCE(l.expires_at_ms <= fence.value, 0)
+             FROM job_leases l JOIN jobs j USING (job_id)
+             LEFT JOIN meta fence ON fence.key = 'lease_expired_through:' || l.worker_id
+             WHERE l.lease_id = ?1",
         )?;
         let mut rows = stmt.query([lease_id])?;
         let Some(r) = rows.next()? else {
@@ -111,6 +144,7 @@ impl Held {
             submission,
             acquired_at_ms: r.get(23)?,
             expires_at_ms: r.get(24)?,
+            expired_at_claim: r.get(41)?,
             released: r.get(25)?,
             started_at_ms: r.get(26)?,
             upload_extension_ms: r.get(36)?,
@@ -200,7 +234,7 @@ impl Held {
         if self.released {
             return Err(StoreError::StaleLease("lease is over"));
         }
-        if self.expires_at_ms <= now {
+        if self.expired_at_claim || self.expires_at_ms <= now {
             return Err(StoreError::StaleLease("lease has expired"));
         }
         Ok(())

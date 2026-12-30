@@ -21,7 +21,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -309,6 +309,7 @@ pub struct Updater {
     gate: ActivityGate,
     self_check_args: Vec<OsString>,
     self_check_timeout: Duration,
+    sync_executable_dir: fn(&Path) -> Result<()>,
     retry_delay: Duration,
     disk_margin: u64,
 }
@@ -347,6 +348,7 @@ impl Updater {
             gate,
             self_check_args: vec!["self-check".into()],
             self_check_timeout: SELF_CHECK_TIMEOUT,
+            sync_executable_dir: sync_parent,
             retry_delay: Duration::from_secs(1),
             disk_margin: DISK_MARGIN,
         };
@@ -414,7 +416,6 @@ use {
     download::MAX_STALLS,
     files::{create_private_dir, hash_file},
     sha2::{Digest, Sha256},
-    std::path::Path,
     std::process::{Command, Stdio},
 };
 

@@ -221,6 +221,7 @@ impl Store {
             let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
                 return Ok(None);
             };
+            Held::fence_expired(conn, &filter.worker_id, now)?;
             let attempt = found.attempts + 1;
             let epoch = found
                 .last_epoch
@@ -300,6 +301,7 @@ impl Store {
             let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
                 return Ok(None);
             };
+            Held::fence_expired(conn, &filter.worker_id, now)?;
             let attempt = found.attempts + 1;
             let epoch = found
                 .last_epoch

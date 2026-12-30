@@ -36,6 +36,81 @@ fn a_lease_is_over_at_its_expiry_even_if_not_reaped() {
 }
 
 #[test]
+fn delayed_start_or_renew_cannot_reclaim_a_reassigned_slot() {
+    for started in [true, false] {
+        let f = Fixture::new();
+        f.enqueue("first");
+        let claim = |now| {
+            f.store
+                .claim_with_slots(filter("a"), 1, now)
+                .unwrap()
+                .unwrap()
+                .lease
+        };
+        let first = claim(T0);
+        let a = first.lease_ref();
+        let expiry = if started {
+            f.store.start(&a, "a", TTL, T0).unwrap()
+        } else {
+            first.expires_at_ms
+        };
+        // The request sampled time before it stalled outside the writer.
+        let sampled = expiry - 1;
+        assert_eq!(f.store.active_leases("a", sampled), Ok(1));
+        f.enqueue("second");
+        let now = expiry + 1;
+        let second = claim(now);
+        assert_eq!(second.request_id, "second");
+
+        // No reaper pass between B's claim and A's delayed request.
+        stale(f.store.renew(&a, "a", TTL, sampled));
+        stale(f.store.start(&a, "a", TTL, sampled));
+        assert_eq!(f.attempts("first"), u32::from(started));
+        f.store.start(&second.lease_ref(), "a", TTL, now).unwrap();
+        assert_eq!(f.store.active_leases("a", now), Ok(1));
+        assert_eq!(
+            f.store.reap_expired(now, 10).unwrap().requeued,
+            [(LANE.into(), "first".into())]
+        );
+        assert_eq!(f.store.active_leases("a", now), Ok(1));
+    }
+}
+
+#[test]
+fn reused_slot_stays_fenced_after_return_but_not_after_reaping_and_clock_reset() {
+    let f = Fixture::new();
+    f.enqueue("first");
+    let first = f.run("a", T0);
+    let expiry = T0 + TTL;
+    f.enqueue("second");
+    let second = f
+        .store
+        .claim_with_slots(filter("a"), 1, expiry)
+        .unwrap()
+        .unwrap()
+        .lease;
+    f.store
+        .give_back(&second.lease_ref(), "a", TTL, expiry)
+        .unwrap();
+    let f = f.reopen();
+    stale(f.store.renew(&first.lease_ref(), "a", TTL, expiry - 1));
+    assert_eq!(f.store.reap_expired(expiry, 10).unwrap().requeued.len(), 1);
+
+    // A corrected clock can put the next expiry before the previous cutoff.
+    f.enqueue("third");
+    let third = f
+        .store
+        .claim_with_slots(filter("a"), 1, T0 - TTL)
+        .unwrap()
+        .unwrap()
+        .lease;
+    assert_eq!(third.request_id, "third");
+    f.store
+        .start(&third.lease_ref(), "a", TTL, T0 - TTL)
+        .unwrap();
+}
+
+#[test]
 fn every_lease_field_is_checked() {
     let f = Fixture::new();
     f.enqueue("r");

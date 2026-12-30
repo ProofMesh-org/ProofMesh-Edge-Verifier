@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use semver::Version;
 
 use super::components::components_dir;
-use super::files::{copy_synced, hash_file, rename_executable, rename_retrying, sync_parent};
+use super::files::{copy_synced, hash_file, rename_executable, rename_retrying};
 use super::{
     io_err, now_ms, self_check_line, Activated, Pending, Release, ReleaseFile, Result, Startup,
     State, UpdateError, Updater, VerifiedBundle, MAX_PROBATION_STARTS,
@@ -19,14 +19,6 @@ impl Updater {
     /// 自检候选程序，装好附件，再原子替换。有任务在执行时返回 [`UpdateError::Busy`]，
     /// 空闲后可以重试，不必重新下载。
     pub fn activate(&self, bundle: &VerifiedBundle) -> Result<Activated> {
-        self.activate_with_sync(bundle, sync_parent)
-    }
-
-    pub(super) fn activate_with_sync(
-        &self,
-        bundle: &VerifiedBundle,
-        sync_executable_dir: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<Activated> {
         let _operation = self.lock_operation()?;
         let mut state = self.load_state()?;
         if state.pending.is_some() {
@@ -85,7 +77,7 @@ impl Updater {
         // 普通 Err 会让更新循环恢复领单。只有确定旧程序仍在时才允许清理并继续。
         activated.durability =
             match rename_executable(&staged, executable, &self.sibling("displaced")) {
-                Ok(()) => sync_executable_dir(executable),
+                Ok(()) => (self.sync_executable_dir)(executable),
                 Err(error) if hash_file(executable).is_ok_and(|hash| hash == from_sha256) => {
                     state.pending = None;
                     self.save_state(&state)?;
@@ -141,7 +133,9 @@ impl Updater {
         };
         let current = hash_file(&self.config.executable)?;
         if current == pending.to_sha256 {
-            if pending.starts >= MAX_PROBATION_STARTS {
+            // 目录未同步时，断电可能撤销已记账的回滚。不能再次试用已拒绝的版本。
+            if pending.starts >= MAX_PROBATION_STARTS || state.rejected.contains(&pending.to_sha256)
+            {
                 return self.roll_back(state);
             }
             pending.starts += 1;
@@ -167,14 +161,20 @@ impl Updater {
     pub fn confirm_startup(&self) -> Result<()> {
         let _operation = self.lock_operation()?;
         let mut state = self.load_state()?;
-        let confirmed = state.pending.as_ref().is_some_and(|pending| {
-            pending.starts > 0 && pending.to_version == self.config.running_version
-        });
-        if confirmed {
-            state.pending = None;
-            self.save_state(&state)?;
-            self.remove_leftovers();
+        let Some(pending) = &state.pending else {
+            return Ok(());
+        };
+        // 回滚后的旧进程仍可能发出心跳。确认前还要核对磁盘上的程序。
+        if pending.starts == 0
+            || pending.to_version != self.config.running_version
+            || state.rejected.contains(&pending.to_sha256)
+            || hash_file(&self.config.executable)? != pending.to_sha256
+        {
+            return Ok(());
         }
+        state.pending = None;
+        self.save_state(&state)?;
+        self.remove_leftovers();
         Ok(())
     }
 
@@ -195,9 +195,20 @@ impl Updater {
             &self.config.executable,
             &self.sibling("displaced"),
         )?;
-        sync_parent(&self.config.executable)?;
+        // 改名后当前进程必须退出。目录同步失败时同时保存拒绝记录和待核对的哈希，
+        // 下次启动按实际安装的程序收尾。记账失败也不能让已回滚的进程继续领单。
         state.reject(&pending.to_sha256);
-        self.save_state(&state)?;
+        if let Err(error) = (self.sync_executable_dir)(&self.config.executable) {
+            state.pending = Some(pending.clone());
+            crate::log!(
+                "rollback directory sync failed, retaining pending update for restart: {error}"
+            );
+        }
+        if let Err(error) = self.save_state(&state) {
+            crate::log!(
+                "executable restored, cannot persist rollback state before restart: {error}"
+            );
+        }
         Ok(Startup::RolledBack {
             failed: pending.to_version,
             restored: pending.from_version,
