@@ -1,5 +1,11 @@
 # 当前状态
 
+## PR #57 二轮修正（2026-12-30）
+
+在 a6000 上，新增回归测试先在 `fb1e594` 复现 `unrecognized schema 8`。修复后，`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `ulimit -n 16384 && RUST_TEST_THREADS=8 cargo test -p pmev-store -p pmev-server -j 12` 通过，共 550 项通过、20 项默认忽略。缺表、增列或额外索引仍会拒绝开库，原库字节不变。
+
+使用本次修复和 `ad41507` 的中心二进制在同一临时库实测 7 → 8 → 7。手工注入两节点已封名单和第二节点待发游标，关闭积分重新升级后逐行核对一致。重新启用时，回环模拟接收端仅收到第二节点的声明，携带两节点全名单。确认后游标推进，未连接真实账本。另单独运行默认忽略的 `upgrade_and_rollback_preserve_votes_receipts_and_queued_work`，通过。
+
 ## 验证机半小时积分结算（2026-12-30）
 
 在 a6000 上运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `cargo run -p xtask -- check-layers`，均通过。共享 target 曾复用其他工作树的产物，最终验证设置 `CARGO_INCREMENTAL=0`。默认 SSH 文件描述符软上限 1024 导致并行 SQLite 测试报错，复测仅在测试进程内设为 65536，`RUST_TEST_THREADS=8`。

@@ -175,3 +175,47 @@ fn uptime_quarantine_and_custody_failure_invalidate_standby_without_adding_slots
     assert!(!window.workers[1].lcas_warm);
     assert!(window.workers.iter().all(|w| w.uptime_ratio == 1.0 / 120.0));
 }
+
+#[test]
+fn legacy_008_rollback_preserves_sealed_uptime_and_pending_worker() {
+    let f = Fixture::with(options(T0));
+    let end = T0 + WINDOW;
+    f.store.record_heartbeat("a", T0, true, true).unwrap();
+    f.store.record_heartbeat("b", T0, true, false).unwrap();
+    f.store.uptime_window(end).unwrap().unwrap();
+    f.store.acknowledge_uptime(T0, "a").unwrap();
+
+    // Reproduce the original 008 binary opening the same version 7 store.
+    let db = f.sql();
+    drop(f.store);
+    let version = |db: &rusqlite::Connection| {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(version(&db), 7);
+    db.execute_batch(include_str!("../../src/008_resource_backoff.sql"))
+        .unwrap();
+    db.pragma_update(None, "user_version", 8).unwrap();
+    assert_eq!(version(&db), 8);
+    drop(db);
+
+    // Re-upgrade with Points disabled, then resume settlement after re-enabling.
+    let path = f.dir.path();
+    drop(Store::open(path, StoreOptions::default()).unwrap());
+    assert_eq!(
+        version(&rusqlite::Connection::open(path.join("pmev.sqlite3")).unwrap()),
+        7
+    );
+    let store = Store::open(path, options(end)).unwrap();
+    store.record_heartbeat("c", T0, true, true).unwrap();
+    let window = store.uptime_window(end).unwrap().unwrap();
+    assert_eq!((window.start_ms, window.next), (T0, 1));
+    let roster: Vec<_> = window
+        .workers
+        .iter()
+        .map(|w| (w.worker_id.as_str(), w.lcas_warm))
+        .collect();
+    assert_eq!(roster, [("a", true), ("b", false)]);
+    store.acknowledge_uptime(T0, "b").unwrap();
+    assert!(store.uptime_window(end).unwrap().is_none());
+}
