@@ -2611,18 +2611,25 @@ impl Edge {
                         return Err(error);
                     }
                 };
-            let confirm_failure_at_center =
-                if matches!(report, WorkerReport::Failed { .. }) && !pending.central {
-                    match shared.should_ask_center(&pending.lease) {
-                        Ok(ask) => ask,
-                        Err(error) => {
-                            cleanup(vault_hold);
-                            return Err(error);
+            let confirm_failure_at_center = if !pending.central
+                && matches!(
+                    report,
+                    WorkerReport::Failed { .. }
+                        | WorkerReport::InfraFault {
+                            failure_class: FailureClass::ResourceLimit,
+                            ..
                         }
+                ) {
+                match shared.should_ask_center(&pending.lease) {
+                    Ok(ask) => ask,
+                    Err(error) => {
+                        cleanup(vault_hold);
+                        return Err(error);
                     }
-                } else {
-                    false
-                };
+                }
+            } else {
+                false
+            };
             let lease_id = pending.lease.lease_id.clone();
             let submission = Submission {
                 lease: pending.lease,

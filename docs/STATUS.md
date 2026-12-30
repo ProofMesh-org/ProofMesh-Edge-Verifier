@@ -1,5 +1,13 @@
 # 当前状态
 
+## Issue #27 资源故障复核与混合版本退避（2026-12-30）
+
+本地 Linux 上 `cargo test --workspace --locked --no-fail-fast` 通过，1,303 项通过，0 项失败，69 项默认忽略。远端 Linux 上 `cargo fmt --check`、`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings` 和 `cargo run --locked -p xtask -- check-layers` 通过。
+
+远端首次全量运行耗尽进程的 1,024 个文件描述符。将测试进程的软上限调至 8,192，并将测试线程数限制为 12 后，全量仅余 `pmev-sandbox` 的 `memory_bomb_is_killed_quickly` 峰值断言失败。该机 Linux 5.15 缺少 `memory.peak`，回退采样未观测到 200 MiB。远端单跑其余 crate 通过 1,258 项，沙箱单元测试通过 27 项。本地 Linux 7.3 上沙箱委派测试单跑和全量都通过。未修改沙箱。
+
+模拟旧版和新版 Worker 的报告，使用真实 SQLite、可控时钟和回环 HTTP 验证两种复核路径及回执绑定。230 个影子 ID 的 T4 测试中，12,288 MiB 报价在窗口内共领取 4 次，另 228 单等待。12,289 MiB 报价可立即领取。另测了混合版本、窗口边界、升档、环境切换及旧库兼容。未重放生产流量或运行真实 Lean，不能据此推算线上节省量。策略见 D66。
+
 ## PR-S4 二轮修正（2026-12-30）
 
 本地 Linux 上，`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings` 和 `cargo test --locked -p pmev-store -p pmev-server` 通过。服务端 348 项通过、20 项默认忽略，存储层 189 项通过，合计 0 项失败。临时 SQLite 库实读 `user_version = 7`，本轮未改表结构、迁移或协议。

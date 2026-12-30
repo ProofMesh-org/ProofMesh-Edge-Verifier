@@ -351,9 +351,9 @@ impl EscalationState {
                 .reporters
                 .iter()
                 .any(|r| r.member_id.eq_ignore_ascii_case(report.member_id));
-        let believed = report.consistent()
-            && !repeated
-            && (report.trusted || allow_budget(report.member_id, now_ms));
+        let consistent = report.consistent();
+        let believed =
+            consistent && !repeated && (report.trusted || allow_budget(report.member_id, now_ms));
         let runaway = report.runaway();
         if !repeated && !report.trusted {
             self.reporters.push(Reporter {
@@ -369,11 +369,20 @@ impl EscalationState {
         let mut escalated = false;
         let mut min_offer_mb = 0;
         let cause = if !believed {
-            if report.trusted && self.trusted_only {
+            // Older workers also reported Lean allocation failures as MemoryMax.
+            // Ask the center once, without treating a low peak as proof of OOM.
+            // A budget denial or a malformed PSI report is a different case.
+            let low_peak = !consistent
+                && report.evidence == ResourceEvidence::MemoryCap
+                && report.limit_bytes > 0
+                && report.peak_bytes > 0;
+            if report.trusted
+                && (self.trusted_only || (low_peak && report.worker_tier.next().is_none()))
+            {
                 Some(TerminalCause::Unverifiable)
             } else {
                 self.unconfirmed = self.unconfirmed.saturating_add(1);
-                self.trusted_only |= central && self.unconfirmed >= MAX_UNCONFIRMED;
+                self.trusted_only |= central && (low_peak || self.unconfirmed >= MAX_UNCONFIRMED);
                 None
             }
         } else if runaway || self.policy.max_escalations == 0 {
@@ -921,7 +930,7 @@ mod tests {
             duration_ms,
         };
         let cases = [
-            (ResourceEvidence::MemoryCap, GIB, 8 * GIB),
+            (ResourceEvidence::MemoryCap, 0, 8 * GIB),
             (ResourceEvidence::MemoryCap, u64::MAX, 0),
             (stall(19, 60_000), 8 * GIB, 8 * GIB),
             (stall(101, 60_000), 8 * GIB, 8 * GIB),
@@ -945,6 +954,61 @@ mod tests {
         };
         let decision = leaf(T1).observe(&mut ReportBudget::new(), &report, true, 0);
         assert_eq!(decision, retry(T1, T2, false, true));
+    }
+
+    #[test]
+    fn low_peak_memory_max_requests_one_center_check_without_proving_oom() {
+        let mut budget = ReportBudget::new();
+        let edge = ResourceReport {
+            peak_bytes: 9791 * MIB,
+            limit_bytes: 12288 * MIB,
+            ..oom("edge", T4, false)
+        };
+        let center = ResourceReport {
+            trusted: true,
+            member_id: "center",
+            worker_id: "center",
+            ..edge
+        };
+        let mut s = leaf(T4);
+        assert_eq!(
+            s.preview(&budget, &edge, true, 0),
+            (retry(T4, T4, true, false), false)
+        );
+        assert_eq!(s.excluded_members(), ["edge"]);
+        let mut restored = EscalationState::from_json(&s.to_json()).unwrap();
+        assert_eq!(
+            cause(restored.observe(&mut budget, &center, true, 1)),
+            Some(TerminalCause::Unverifiable)
+        );
+        assert_eq!(restored.escalations(), 0);
+
+        // The first center verdict also decides at T4 even without a live
+        // center in the scheduler snapshot. An edge alone never does.
+        let mut offline = leaf(T4);
+        assert_eq!(
+            offline.observe(&mut budget, &edge, false, 0),
+            retry(T4, T4, false, false)
+        );
+        assert_eq!(
+            cause(leaf(T4).observe(&mut budget, &center, false, 0)),
+            Some(TerminalCause::Unverifiable)
+        );
+
+        // Actual center OOM still promotes, even after a suspect edge report.
+        let mut lower = leaf(T1);
+        let suspect = ResourceReport {
+            worker_tier: T1,
+            ..edge
+        };
+        assert_eq!(
+            lower.observe(&mut budget, &suspect, true, 0),
+            retry(T1, T1, true, false)
+        );
+        assert_eq!(
+            lower.observe(&mut budget, &oom("center", T1, true), true, 1),
+            retry(T2, T2, true, true)
+        );
     }
 
     #[test]

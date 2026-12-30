@@ -692,6 +692,24 @@ mod tests {
     }
 
     #[test]
+    fn allocation_failure_at_9791_of_12288_mib_is_not_memory_max() {
+        let mut run = report(Termination::Signaled(6), &[]);
+        run.memory_limit_bytes = 12_288 * MIB;
+        run.peak_memory_bytes = 9_791 * MIB;
+        for stderr in ["std::bad_alloc", "lean::memory_exception", LIBCXX_ABORT] {
+            run.stderr.bytes = stderr.into();
+            let verdict = stopped_by_limits(&run, run.memory_limit_bytes).unwrap();
+            assert_eq!(fault(verdict), FailureClass::ResourceLimit);
+        }
+        run.termination = Termination::Killed(KillReason::MemoryLimit);
+        let actual = oom(stopped_by_limits(&run, run.memory_limit_bytes).unwrap());
+        assert_eq!(
+            (actual.trigger, actual.peak_rss_mb),
+            (OomTrigger::MemoryMax, 9791)
+        );
+    }
+
+    #[test]
     fn lean_limits_take_precedence_over_other_json_errors() {
         for data in [
             LEAN_MEMORY_ERROR,

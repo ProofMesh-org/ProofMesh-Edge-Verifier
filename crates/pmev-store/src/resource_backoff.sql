@@ -28,8 +28,25 @@
                 AND l.reported_outcome = 'infra_fault'
                 AND l.reported_failure_class = 'resource_limit'
                 AND l.lease_state IN ('submitted', 'faulted', 'oom_escalated')
-                AND l.claim_resource_profile = :profile
                 AND l.worker_tier >= :worker_tier AND l.memory_cap_mb >= :memory_cap
+                AND (l.claim_resource_profile = :profile OR (
+                    -- Mixed fleet: only the reporting edge worker also waits
+                    -- after the center confirmed its failure on another build.
+                    -- Count the trusted winner once, never the edge lease.
+                    l.lease_id = h.winner_lease_id
+                    AND substr(l.claim_resource_profile, 1, 32) = substr(:profile, 1, 32)
+                    AND EXISTS (
+                        SELECT 1 FROM job_leases e
+                        WHERE e.job_id = h.job_id AND e.epoch < l.epoch
+                          AND (:worker IS NULL OR e.worker_id = :worker)
+                          AND e.trusted = 0 AND e.started_at_ms IS NOT NULL
+                          AND e.released_at_ms > :now - :window
+                          AND e.lease_state IN ('faulted', 'oom_escalated')
+                          AND e.reported_failure_class = 'resource_limit'
+                          AND e.claim_resource_profile = :profile
+                          AND e.worker_tier >= :worker_tier AND e.memory_cap_mb >= :memory_cap
+                    )
+                ))
                 AND EXISTS (SELECT 1 FROM job_leases w WHERE w.lease_id = h.winner_lease_id
                             AND w.trusted = 1 AND w.reported_failure_class = 'resource_limit'))
           )

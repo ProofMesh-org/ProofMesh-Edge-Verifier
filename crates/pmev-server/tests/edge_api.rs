@@ -2553,6 +2553,61 @@ impl FinalReview for Bell {
 }
 
 #[tokio::test]
+async fn resource_faults_get_one_center_run_and_separate_signed_receipts() {
+    let rig = rig_with(EdgeHooks::default(), |c| {
+        c.central_members = ["member-3".to_owned()].into();
+    })
+    .await;
+    let (edge, other, center) = (rig.node(1).await, rig.node(2).await, rig.node(3).await);
+    assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
+    let limited = || {
+        EdgeResult::InfraFault(InfraFaultReport {
+            failure_class: FailureClass::ResourceLimit,
+            detail: Some("Lean reported memory exhaustion".into()),
+        })
+    };
+    let legacy = EdgeResult::OomExceededTier(OomReport {
+        trigger: OomTrigger::MemoryMax,
+        peak_rss_mb: 5000,
+        peak_zram_mb: 0,
+        samples: vec![MemorySample {
+            at_ms: 1,
+            rss_mb: 5000,
+        }],
+    });
+    for (id, report, attempts) in [("legacy", legacy, 1), ("modern", limited(), 2)] {
+        rig.enqueue(id);
+        let first = edge.begin().await;
+        assert_eq!(edge.submit(&first, report, &[]).await.0, 200);
+        assert_eq!(rig.state(id), InternalJobState::Queued);
+        assert_eq!(other.claim_for(1, "lean4:l1").await.0, 204);
+        let confirmation = center.begin().await;
+        let reply = center.submit(&confirmation, limited(), &[]).await;
+        assert_eq!(reply.0, 200);
+        assert_eq!(
+            SubmitResultResponse::decode(&reply.1).unwrap().disposition,
+            SubmitDisposition::Accepted
+        );
+        rig.until(id, InternalJobState::Completed).await;
+        assert_eq!(rig.store.lease_history("L1", id).unwrap().len(), 2);
+        let view = rig.store.job_status("L1", id).unwrap().unwrap().view;
+        assert_eq!(view.attempts, attempts);
+        let signed = serde_json::to_value(view.signed.unwrap()).unwrap();
+        assert!(mac_is_valid(RECEIPT, &signed));
+        let receipt: Value = serde_json::from_str(signed["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["request_id"], id);
+        assert_eq!(receipt["attempt"], attempts);
+        assert_eq!(receipt["outcome"], "infra_fault");
+        assert_eq!(receipt["failure_class"], "resource_limit");
+    }
+    rig.enqueue("repeat");
+    assert_eq!(center.claim_for(1, "lean4:l1").await.0, 204);
+    assert_eq!(edge.claim_for(1, "lean4:l1").await.0, 204);
+    let view = rig.store.job_status("L1", "repeat").unwrap().unwrap().view;
+    assert_eq!((view.attempts, view.signed), (0, None));
+}
+
+#[tokio::test]
 async fn faults_and_memory_limits_go_back_to_the_queue() {
     let bell = Arc::new(Bell(AtomicUsize::new(0)));
     let hooks = EdgeHooks {

@@ -816,21 +816,28 @@ impl Held {
         }
     }
 
-    /// The second comparable trusted run is the confirmation. Count actual
-    /// started leases, since a lossless OOM retry refunds its attempt.
-    fn repeated_resource_limit(&self, conn: &Connection) -> Result<bool> {
+    /// Called only for flat retries. A center run decides at the top of the
+    /// ladder, or when independently confirming an edge resource fault. On
+    /// lower tiers allow one comparable center retry for a center-first fault.
+    fn final_resource_limit(&self, conn: &Connection) -> Result<bool> {
         if !self.trusted || !self.is_formal() || self.capability == DAG_MODULE_CAPABILITY {
             return Ok(false);
+        }
+        if self.worker_tier.next().is_none() || !self.escalation_allowed {
+            return Ok(true);
         }
         Ok(conn
             .prepare_cached(
                 "SELECT EXISTS (
                 SELECT 1 FROM job_leases prev JOIN job_leases cur ON cur.job_id = prev.job_id
                 WHERE cur.lease_id = ?1 AND prev.epoch < cur.epoch
-                  AND prev.trusted = 1 AND prev.started_at_ms IS NOT NULL
+                  AND prev.started_at_ms IS NOT NULL
                   AND prev.lease_state IN ('oom_escalated', 'faulted')
                   AND prev.reported_failure_class = 'resource_limit'
-                  AND prev.claim_resource_profile = cur.claim_resource_profile
+                  AND ((prev.trusted = 1 AND prev.claim_resource_profile = cur.claim_resource_profile)
+                    OR (prev.trusted = 0 AND prev.member_id <> cur.member_id COLLATE NOCASE
+                        AND substr(prev.claim_resource_profile, 1, 32)
+                          = substr(cur.claim_resource_profile, 1, 32)))
                   AND prev.worker_tier >= cur.worker_tier
                   AND prev.memory_cap_mb >= cur.memory_cap_mb
             )",
@@ -1971,16 +1978,27 @@ impl Store {
             for index in affected {
                 let job = &mut jobs[index];
                 for ((profile, tier, cap), workers) in &groups {
-                    let allowed: bool = eligible.query_row(
-                        named_params! {
-                            ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
-                            ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
-                        },
-                        |row| row.get(0),
-                    )?;
-                    if !allowed {
-                        job.backing_off
-                            .extend(workers.iter().map(|s| s.to_string()));
+                    let mut allowed = |worker: Option<&str>| {
+                        eligible.query_row(
+                            named_params! {
+                                ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
+                                ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
+                                ":worker": worker,
+                            },
+                            |row| row.get::<_, bool>(0),
+                        )
+                    };
+                    // NULL includes every edge worker. If even that history
+                    // is insufficient, the whole group can run. An empty ID
+                    // matches none, leaving only the profile-wide evidence.
+                    if workers.len() > 1 && allowed(None)? {
+                        continue;
+                    }
+                    let all = workers.len() > 1 && !allowed(Some(""))?;
+                    for &worker in workers {
+                        if all || !allowed(Some(worker))? {
+                            job.backing_off.push(worker.to_owned());
+                        }
                     }
                 }
             }
@@ -2148,6 +2166,8 @@ pub(crate) struct Claimant {
 
 impl Claimant {
     fn resource_profile(&self, policy: crate::db::ResourcePolicy) -> Vec<u8> {
+        // resource_backoff.sql compares the fixed 32-byte runtime prefix
+        // separately when an edge and a center run different worker versions.
         [policy.runtime.as_slice(), self.version.as_bytes()].concat()
     }
 }
@@ -2799,10 +2819,9 @@ impl Store {
         self.submit_with_center_confirmation(submission, false, now_ms)
     }
 
-    /// Like [`Store::submit`], and when `confirm_failure_at_center` is set on a committed,
-    /// non-replayed, non-canary [`WorkerReport::Failed`] submission, marks
-    /// `jobs.center_confirms = 1` atomically inside the same write transaction so failed
-    /// or unstarted submissions never leave uncommitted DB state behind.
+    /// Like [`Store::submit`], but when a center can confirm a formal failure,
+    /// record that requirement atomically with the report. Unstarted and
+    /// replayed submissions cannot change the routing decision.
     pub fn submit_with_center_confirmation(
         &self,
         submission: Submission,
@@ -2833,15 +2852,24 @@ impl Store {
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
-            if confirm_failure_at_center
-                && !held.canary
-                && !held.is_draft()
-                && matches!(submission.report, WorkerReport::Failed { .. })
-                && !held.center_confirms
-            {
-                conn.prepare_cached("UPDATE jobs SET center_confirms = 1 WHERE job_id = ?1")?
-                    .execute([held.job_id])?;
-                held.center_confirms = true;
+            if confirm_failure_at_center && held.is_formal() {
+                match submission.report {
+                    WorkerReport::Failed { .. } if !held.center_confirms => {
+                        conn.prepare_cached(
+                            "UPDATE jobs SET center_confirms = 1 WHERE job_id = ?1",
+                        )?
+                        .execute([held.job_id])?;
+                        held.center_confirms = true;
+                    }
+                    WorkerReport::InfraFault {
+                        failure_class: FailureClass::ResourceLimit,
+                        ..
+                    } if !held.trusted && held.capability != DAG_MODULE_CAPABILITY => {
+                        conn.prepare_cached("UPDATE jobs SET trusted_only = 1 WHERE job_id = ?1")?
+                            .execute([held.job_id])?;
+                    }
+                    _ => {}
+                }
             }
             let outcome = apply_report(conn, ctx, &held, &submission.report, now)?;
             let reply = serde_json::to_string(&outcome)
@@ -3273,7 +3301,7 @@ fn apply_report(
                 || (!escalated
                     && min_tier <= held.worker_tier
                     && min_offer_mb <= held.memory_cap_mb
-                    && held.repeated_resource_limit(conn)?)
+                    && held.final_resource_limit(conn)?)
             {
                 return conclude(conn, ctx, held, &reported, now);
             }
@@ -3354,7 +3382,7 @@ fn apply_report(
             if held.is_final(now)
                 || timeout_final
                 || (*failure_class == FailureClass::ResourceLimit
-                    && held.repeated_resource_limit(conn)?)
+                    && held.final_resource_limit(conn)?)
             {
                 return conclude(conn, ctx, held, &reported, now);
             }
