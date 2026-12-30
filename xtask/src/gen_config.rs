@@ -1094,11 +1094,15 @@ mod tests {
         assert!(err.contains("ltoc.draft"), "{err}");
     }
 
+    fn lean_executable() -> String {
+        format!("bin/lean{}", std::env::consts::EXE_SUFFIX)
+    }
+
     #[test]
     fn central_json_hashes_all_native_files_and_libraries() {
         let tmp = TempDir::new().unwrap();
         let lean = tmp.path().join("lean");
-        write_file(&lean.join("bin/lean"), b"lean-binary");
+        write_file(&lean.join(lean_executable()), b"lean-binary");
         write_file(&lean.join("bin/leanc"), b"leanc-binary");
         write_file(&lean.join("lib/lean/libleanshared.so"), b"shared-so");
         write_file(&lean.join("lib/lean/libfoo.so.1.2"), b"versioned-so");
@@ -1190,7 +1194,7 @@ mod tests {
         assert_eq!(official_cfg["lean436"].replay.sha256, sha(b"replay-bin"));
 
         let expected_native = BTreeMap::from([
-            ("bin/lean".to_owned(), sha(b"lean-binary")),
+            (lean_executable(), sha(b"lean-binary")),
             ("bin/leanc".to_owned(), sha(b"leanc-binary")),
             ("lib/lean/helper.DLL".to_owned(), sha(b"windows-dll")),
             ("lib/lean/libfoo.so.1.2".to_owned(), sha(b"versioned-so")),
@@ -1211,7 +1215,7 @@ mod tests {
     fn central_rejects_missing_files_and_bad_options() {
         let tmp = TempDir::new().unwrap();
         let lean = tmp.path().join("lean");
-        write_file(&lean.join("bin/lean"), b"lean");
+        write_file(&lean.join(lean_executable()), b"lean");
         let exporter = tmp.path().join("exporter/kproof-export");
         write_file(&exporter, b"exp");
         let ok_bin = tmp.path().join("bins/ok-bin");
@@ -1399,7 +1403,7 @@ mod tests {
     fn central_merge_preserves_existing_environment_resources() {
         let tmp = TempDir::new().unwrap();
         let lean = tmp.path().join("lean");
-        write_file(&lean.join("bin/lean"), b"lean");
+        write_file(&lean.join(lean_executable()), b"lean");
         let exporter = tmp.path().join("exporter/kproof-export");
         write_file(&exporter, b"exp");
         let bin = tmp.path().join("bins/bin");
@@ -1413,7 +1417,7 @@ mod tests {
         let existing = serde_json::json!({
             "existing-env": {
                 "lean": resolved(&lean).unwrap(),
-                "native": { "bin/lean": sha(b"lean") },
+                "native": { (lean_executable()): sha(b"lean") },
                 "exporter": { "program": resolved(&exporter).unwrap(), "sha256": sha(b"exp") },
                 "library": [{ "dir": resolved(&lib).unwrap(), "manifests": [] }],
                 "sieve": { "program": resolved(&bin).unwrap(), "sha256": sha(b"bin") },
