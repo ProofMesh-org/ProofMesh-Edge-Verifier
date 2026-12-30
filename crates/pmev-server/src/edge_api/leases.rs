@@ -1,0 +1,155 @@
+//! Resolve public lease handles and manage lease lifetimes.
+
+use super::protocol::no_content;
+use super::{blocking, message, Edge, EdgeError, Shared, EDGE_ATTEMPT, EDGE_EPOCH};
+use crate::now_ms;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use pmev_contract::edge_v2::{
+    DeclineReason, DeclineRequest, LeaseRef, RenewRequest, RenewResponse, StartRequest,
+    StartResponse, EDGE_PROTOCOL_VERSION, RENEW_INTERVAL_SECS,
+};
+use pmev_store::{LeaseLookup, LeaseState, Store, StoreError};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+const RUN_TTL_MS: u64 = 120_000;
+
+pub(super) async fn start(
+    State(edge): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, EdgeError> {
+    let caller = edge.admit(peer, &headers, Duration::ZERO).await?;
+    let request: StartRequest = edge
+        .receive(&caller, body, |m: &StartRequest| &m.worker_id)
+        .await?;
+    let shared = edge.clone();
+    let expires_at_ms = blocking(&edge.writes, move || {
+        let lease = shared.resolve(&request.lease)?;
+        let expires = shared
+            .store
+            .start(&lease, &request.worker_id, RUN_TTL_MS, now_ms())?;
+        shared.extensions.renew(&lease.lease_id, expires);
+        Ok(expires)
+    })
+    .await?;
+    message(&StartResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        expires_at_ms,
+    })
+}
+
+pub(super) async fn renew(
+    State(edge): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, EdgeError> {
+    let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let request: RenewRequest = edge
+        .receive(&caller, body, |m: &RenewRequest| &m.worker_id)
+        .await?;
+    let shared = edge.clone();
+    let (expires_at_ms, cancel) = blocking(&edge.writes, move || {
+        let lease = shared.resolve(&request.lease)?;
+        shared.extend(&lease, &request.worker_id, now_ms())
+    })
+    .await?;
+    message(&RenewResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        expires_at_ms,
+        cancel,
+    })
+}
+
+pub(super) async fn decline(
+    State(edge): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, EdgeError> {
+    let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let request: DeclineRequest = edge
+        .receive(&caller, body, |m: &DeclineRequest| &m.worker_id)
+        .await?;
+    let retry_after_ms = match request.reason {
+        DeclineReason::ShuttingDown => Some(0),
+        DeclineReason::HostBusy => Some(60_000),
+        DeclineReason::InsufficientMemory | DeclineReason::InsufficientDisk => Some(300_000),
+        DeclineReason::DependencyUnavailable => Some(600_000),
+        DeclineReason::UnsupportedEnvironment => None,
+    };
+    let shared = edge.clone();
+    blocking(&edge.writes, move || {
+        let lease = shared.resolve(&request.lease)?;
+        Ok(shared
+            .store
+            .decline(&lease, &request.worker_id, retry_after_ms, now_ms())?)
+    })
+    .await?;
+    edge.wake.notify_waiters();
+    Ok(no_content())
+}
+
+/// Only a started lease that still runs may bring a certificate.
+pub(super) fn may_upload(store: &Store, lease_id: &str) -> Result<bool, StoreError> {
+    let Some(LeaseLookup { lane_id, lease, .. }) = store.find_lease(lease_id)? else {
+        return Ok(false);
+    };
+    let history = store.lease_history(&lane_id, &lease.request_id)?;
+    Ok(history.iter().any(|record| {
+        record.lease.lease_id == lease_id
+            && record.state == LeaseState::Started
+            && record.lease.expires_at_ms > now_ms()
+    }))
+}
+
+impl Edge {
+    /// Replace the handle a node knows by the request id it stands for. An unknown
+    /// lease and a wrong handle get the same answer.
+    pub(super) fn resolve(&self, lease: &LeaseRef) -> Result<LeaseRef, EdgeError> {
+        if (lease.epoch, lease.attempt) != (EDGE_EPOCH, EDGE_ATTEMPT) {
+            return Err(EdgeError::STALE);
+        }
+        let found = self
+            .store
+            .find_lease(&lease.lease_id)?
+            .ok_or(EdgeError::STALE)?;
+        let LeaseLookup {
+            lane_id,
+            lease: held,
+            ..
+        } = found;
+        if !self
+            .handles
+            .matches(&lease.request_id, &lane_id, &held.request_id, held.epoch)
+        {
+            return Err(EdgeError::STALE);
+        }
+        Ok(held.lease_ref())
+    }
+
+    /// Renew a started or unstarted lease and tell whether it is about to end anyway.
+    /// During an upload in chunks only new chunks keep it, see decision D36.
+    pub(super) fn extend(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        now: u64,
+    ) -> Result<(u64, bool), EdgeError> {
+        let left = self.chunks.time_left_ms(&lease.lease_id, now);
+        let ttl = left.map_or(RUN_TTL_MS, |left| left.min(RUN_TTL_MS));
+        if ttl == 0 {
+            return Err(EdgeError::STALE);
+        }
+        let expires = self.store.renew(lease, worker_id, ttl, now)?;
+        self.extensions.renew(&lease.lease_id, expires);
+        // The store caps the total time. Close to the cap, another renewal is no use.
+        let cancel = expires < now + ttl.min(u64::from(RENEW_INTERVAL_SECS) * 1000);
+        Ok((expires, cancel))
+    }
+}

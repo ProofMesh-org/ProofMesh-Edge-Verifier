@@ -1,0 +1,232 @@
+//! Chunk uploads, upload slots and certificate storage.
+
+use super::chunks::Sender;
+use super::upload::{PartSpec, StoredPart, Upload};
+use super::vault::VaultHold;
+use super::{
+    blocking, may_upload, message, Caller, Edge, EdgeError, Identity, Shared, LOG_TARGET, SLOT_WAIT,
+};
+use crate::now_ms;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use pmev_contract::edge_v2::{
+    EdgeMessage, EdgeResult, KproofChunkRequest, KproofChunkResponse, LeaseRef,
+    SubmitResultRequest, EDGE_PROTOCOL_VERSION,
+};
+use pmev_contract::kproof_meta::{inspect_kproof_header, KPROOF_HEADER_BYTES};
+use pmev_store::StoreError;
+use std::net::SocketAddr;
+use std::sync::{Arc, PoisonError};
+use tokio::time::timeout;
+
+/// A member with many nodes must not take all of them.
+const MAX_MEMBER_UPLOADS: usize = 4;
+/// Slowest uplink that is given the time for a certificate, see decision D36.
+const UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// One upload per node at a time, and a few per member.
+pub(super) struct UploadSlot<'a> {
+    edge: &'a Edge,
+    worker_id: &'a str,
+}
+
+impl<'a> UploadSlot<'a> {
+    pub(super) fn take(edge: &'a Edge, identity: &'a Identity) -> Option<Self> {
+        let worker_id = &identity.worker_id;
+        let member = identity.member_id.to_ascii_lowercase();
+        let mut uploading = edge
+            .uploading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let others = uploading.values().filter(|of| **of == member).count();
+        if uploading.contains_key(worker_id) || others >= MAX_MEMBER_UPLOADS {
+            return None;
+        }
+        uploading.insert(worker_id.clone(), member);
+        Some(Self { edge, worker_id })
+    }
+}
+
+impl Drop for UploadSlot<'_> {
+    fn drop(&mut self) {
+        self.edge
+            .uploading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.worker_id);
+    }
+}
+
+/// Take one chunk of a large certificate, or tell which are missing.
+pub(super) async fn kproof_chunk(
+    State(edge): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, EdgeError> {
+    // The identity is confirmed afresh when the result is submitted.
+    let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let (meta, upload) = Upload::open(&headers, body, edge.config.upload_timeouts).await?;
+    let (request, lease, mut missing) = match edge.check_chunk(&caller, &meta).await {
+        Ok(checked) => checked,
+        Err(error) => {
+            upload.discard().await;
+            return Err(error);
+        }
+    };
+    match request.chunk {
+        None => {
+            upload.receive(Vec::new(), &edge.staging).await?;
+        }
+        Some(chunk) => {
+            let Some(size) = request.kproof.chunk_len(chunk.index) else {
+                upload.discard().await;
+                return Err(EdgeError::INVALID);
+            };
+            let spec = PartSpec::chunk(&chunk.sha256, size);
+            let part = edge
+                .receive_part(&caller, &request.lease, upload, spec)
+                .await?;
+            let shared = edge.clone();
+            missing = blocking(&edge.writes, move || {
+                let (kproof, now) = (&request.kproof, now_ms());
+                let missing = shared
+                    .chunks
+                    .put(&lease.lease_id, kproof, chunk.index, part, now)?;
+                shared.extend(&lease, &request.worker_id, now)?;
+                Ok(missing)
+            })
+            .await?;
+        }
+    }
+    message(&KproofChunkResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        missing,
+    })
+}
+
+impl Edge {
+    /// Check the sender of a chunk and make room for the upload.
+    async fn check_chunk(
+        self: &Arc<Self>,
+        caller: &Caller,
+        meta: &[u8],
+    ) -> Result<(KproofChunkRequest, LeaseRef, Vec<u32>), EdgeError> {
+        let request = KproofChunkRequest::decode(meta)?;
+        if request.worker_id != caller.identity.worker_id || !caller.identity.trusted {
+            return Err(EdgeError::UNAUTHORIZED);
+        }
+        let member = caller.identity.member_id.to_ascii_lowercase();
+        let edge = self.clone();
+        blocking(&self.writes, move || {
+            let lease = edge.resolve(&request.lease)?;
+            let payload = edge
+                .store
+                .leased_payload(&lease, &request.worker_id, now_ms())?;
+            let result = EdgeResult::KproofUploaded(request.kproof.clone());
+            if !result.fits_capability(&payload.request.capability) {
+                return Err(EdgeError::INVALID);
+            }
+            edge.check_size(&result)?;
+            if !may_upload(&edge.store, &lease.lease_id)? {
+                // It may also have ended since the check above.
+                edge.store
+                    .leased_payload(&lease, &request.worker_id, now_ms())?;
+                return Err(StoreError::NotStarted.into());
+            }
+            let (worker_id, now) = (&request.worker_id, now_ms());
+            let sender = Sender {
+                worker_id: worker_id.clone(),
+                member_id: member,
+            };
+            let missing =
+                edge.chunks
+                    .begin(&lease.lease_id, sender, &request.kproof, now, |id| {
+                        may_upload(&edge.store, id).unwrap_or(true)
+                    })?;
+            // Only the first size announced for a lease counts.
+            let size = request.kproof.encoded_size_bytes;
+            let more_ms = size.saturating_mul(1000).div_ceil(UPLOAD_BYTES_PER_SEC);
+            edge.store
+                .extend_for_upload(&lease, worker_id, more_ms, now)?;
+            edge.extend(&lease, worker_id, now)?;
+            Ok((request, lease, missing))
+        })
+        .await
+    }
+
+    /// Receive what the result announces and keep it. The files are in place before the
+    /// result is recorded, so a waiting job always has its certificate.
+    pub(super) async fn receive_attachments(
+        self: &Arc<Self>,
+        caller: &Caller,
+        request: &SubmitResultRequest,
+        upload: Upload,
+    ) -> Result<Option<VaultHold>, EdgeError> {
+        let EdgeResult::KproofUploaded(report) = &request.result else {
+            upload.receive(Vec::new(), &self.staging).await?;
+            return Ok(None);
+        };
+        let part = if report.is_chunked() {
+            upload.receive(Vec::new(), &self.staging).await?;
+            let edge = self.clone();
+            let (lease_id, report) = (request.lease.lease_id.clone(), report.clone());
+            blocking(&self.joins, move || {
+                edge.chunks.assemble(&lease_id, &report, &edge.staging)
+            })
+            .await?
+        } else {
+            self.receive_part(caller, &request.lease, upload, PartSpec::kproof(report))
+                .await?
+        };
+        self.keep_certificate(part, report).await.map(Some)
+    }
+
+    pub(super) async fn keep_certificate(
+        &self,
+        part: StoredPart,
+        report: &pmev_contract::edge_v2::KproofReport,
+    ) -> Result<VaultHold, EdgeError> {
+        let limit = self.config.max_kproof_bytes;
+        let (vault, report) = (self.vault.clone(), report.clone());
+        blocking(&self.writes, move || {
+            let head = &part.head[..part.head.len().min(KPROOF_HEADER_BYTES)];
+            inspect_kproof_header(head, report.kproof_size_bytes, limit)
+                .map_err(|_| EdgeError::INVALID)?;
+            vault
+                .keep_guarded(part, &report.kproof_sha256)
+                .map_err(|error| {
+                    tracing::error!(target: LOG_TARGET, kind = ?error.kind(), "cannot keep an attachment");
+                    EdgeError::busy(30)
+                })
+        })
+        .await
+    }
+
+    /// Receive one large part. A node sends one at a time.
+    async fn receive_part(
+        &self,
+        caller: &Caller,
+        lease: &LeaseRef,
+        upload: Upload,
+        spec: PartSpec,
+    ) -> Result<StoredPart, EdgeError> {
+        let slot = UploadSlot::take(self, &caller.identity);
+        let permit = match &slot {
+            Some(_) => timeout(SLOT_WAIT, self.uploads.acquire()).await.ok(),
+            None => None,
+        };
+        if permit.is_none() {
+            upload.discard().await;
+            if slot.is_some() {
+                // The node could not help it, so it is no stall.
+                self.chunks.excuse(&lease.lease_id, now_ms());
+            }
+            return Err(EdgeError::busy(5));
+        }
+        let mut parts = upload.receive(vec![spec], &self.staging).await?;
+        parts.pop().ok_or(EdgeError::INVALID)
+    }
+}
