@@ -3,6 +3,7 @@
 //!
 //! `accepted_by_guard_and_lean_but_unsound` is the list of cases that only the
 //! central kernel and the statement lock can stop.
+use super::header::{mask_comments, ABSORBING_TOKENS};
 use super::*;
 use std::{
     io::Write,
