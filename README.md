@@ -4,7 +4,7 @@ ProofMesh 的下一代证明验证服务。边缘节点编译证明，中心锁�
 
 **目前不能用于生产，也不能切流。** 0.4.0 小试点接手请先读 [12 月 28 日交接总览](docs/handoff-040/README.md)，再看 [项目状态](docs/STATUS.md) 和 [早期交接记录](docs/HANDOVER.md)。
 
-- 需求来源：[DESIGN_BLUEPRINT.md](DESIGN_BLUEPRINT.md)（计划书原文，不改写）
+- 需求来源：[DESIGN_BLUEPRINT.md](DESIGN_BLUEPRINT.md)（设计背景与目标）
 - 开发守则：[AGENTS.md](AGENTS.md)
 - 与计划书的偏差及依据：[docs/DECISIONS.md](docs/DECISIONS.md)
 - [家用机安装排障卡](docs/worker/install-check.md) 说明安装中断、重装、体检命令和卸载后保留的数据。
