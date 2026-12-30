@@ -156,18 +156,23 @@ impl Drop for Slots<'_> {
 
 #[derive(Clone, Copy)]
 struct Group<'a> {
+    module: &'a str,
     files: &'a [FileEntry],
     raw_len: u64,
 }
 
 impl<'a> Group<'a> {
-    fn new(files: &'a [FileEntry]) -> Result<Self, PackError> {
+    fn new(module: &'a str, files: &'a [FileEntry]) -> Result<Self, PackError> {
         let raw_len = files
             .iter()
             .try_fold(0u64, |n, f| n.checked_add(f.raw_len))
             .filter(|&len| len > 0 && len <= crate::packfile::MAX_GROUP_RAW_LEN)
             .ok_or(PackError::LimitExceeded("group raw bytes"))?;
-        Ok(Self { files, raw_len })
+        Ok(Self {
+            module,
+            files,
+            raw_len,
+        })
     }
 
     fn leader(&self) -> &FileEntry {
@@ -453,6 +458,8 @@ pub trait RangeSource: Send + Sync {
 /// 阻塞式下载器，可在多个线程间共享，克隆共用连接池。
 #[derive(Clone)]
 pub struct HttpFetcher {
+    delta_origin: Option<String>,
+    delta_stats: Arc<DeltaStats>,
     gate: Arc<InflightRawGate>,
     limits: UnpackerLimits,
     agent: ureq::Agent,
@@ -500,6 +507,8 @@ impl HttpFetcher {
         Self {
             gate,
             limits,
+            delta_origin: None,
+            delta_stats: Arc::default(),
             agent: builder.build().into(),
             config,
             cancel: Arc::default(),
@@ -676,7 +685,23 @@ impl HttpFetcher {
             self.fetch_outboard_cached(&pack.outboard_url, bao_root, pack.size, store)?;
         // The existing outboard cache authenticates local spans too. A cold
         // hit needs neither a dictionary nor an origin request.
-        let plan = self.prepare(&manifest, &outboard, store, &entries)?;
+        let mut plan = self.prepare(&manifest, &outboard, store, &entries)?;
+        if let Some(origin) = self
+            .delta_origin
+            .as_deref()
+            .filter(|_| !store.is_private_pack(&bao_root) && !is_presigned_pack(pack))
+        {
+            self.try_deltas(
+                DeltaInstall {
+                    origin,
+                    target: &manifest,
+                    outboard: &outboard,
+                    trust,
+                    store,
+                },
+                &mut plan,
+            )?;
+        }
         if plan.missing.is_empty() {
             return self
                 .resolve(store, &entries)
@@ -931,7 +956,12 @@ impl HttpFetcher {
         }
         let mut plan = InstallPlan::default();
         let mut seen = HashSet::new();
-        for files in modules.iter().flat_map(|module| module.storage_groups()) {
+        for (name, files) in modules.iter().flat_map(|module| {
+            module
+                .storage_groups()
+                .into_iter()
+                .map(|g| (module.name.as_str(), g))
+        }) {
             self.check_cancel()?;
             if !seen.insert(files[0].offset) {
                 continue;
@@ -947,7 +977,7 @@ impl HttpFetcher {
                 }
             }
             if missing {
-                plan.missing.push(Group::new(files)?);
+                plan.missing.push(Group::new(name, files)?);
             }
         }
         if let Some(cold) = store.cold().filter(|_| manifest.uses_oleanz()) {
@@ -1702,6 +1732,292 @@ impl HttpFetcher {
     }
 }
 
+/// Optional delta failures are counted separately from transport misses.
+/// Never include URLs, bearer grants or raw bytes in diagnostics.
+#[derive(Default)]
+pub struct DeltaStats {
+    pub installed: AtomicUsize,
+    pub unavailable: AtomicUsize,
+    pub invalid: AtomicUsize,
+}
+
+struct DeltaInstall<'a> {
+    origin: &'a str,
+    target: &'a VerifiedManifest,
+    outboard: &'a Outboard,
+    trust: &'a TrustStore,
+    store: &'a LocalStore,
+}
+
+enum LocalBase {
+    Hot(Vec<Vec<u8>>),
+    Cold(VerifiedRange),
+}
+
+impl HttpFetcher {
+    /// An explicit public directory only. Never derive it from a pack URL.
+    pub fn with_delta_origin(mut self, origin: Option<&str>) -> Result<Self, FetchError> {
+        self.delta_origin = match origin {
+            None => None,
+            Some(value) => {
+                let url = self.parse_url(value)?;
+                if url.query().is_some() || value.contains('#') || value.len() > 2048 {
+                    return Err(FetchError::BadUrl("invalid delta directory"));
+                }
+                Some(url.as_str().trim_end_matches('/').to_owned())
+            }
+        };
+        Ok(self)
+    }
+
+    pub fn delta_stats(&self) -> &DeltaStats {
+        &self.delta_stats
+    }
+
+    fn try_deltas(
+        &self,
+        context: DeltaInstall<'_>,
+        plan: &mut InstallPlan<'_>,
+    ) -> Result<(), FetchError> {
+        // No peer source, retries or redirects for optional immutable objects.
+        let mut direct = self.clone();
+        direct.config.max_redirects = 0;
+        direct.config.max_attempts = 1;
+        direct.source = None;
+        for group in std::mem::take(&mut plan.missing) {
+            self.check_cancel()?;
+            if group.leader().codec != crate::packfile::Codec::OleanzS11 {
+                plan.missing.push(group);
+                continue;
+            }
+            let counter = match direct.install_delta(&context, group) {
+                Ok(Some(pins)) => {
+                    plan.pins.extend(pins.into_iter().map(|p| (p.hash(), p)));
+                    &self.delta_stats.installed
+                }
+                Err(
+                    error @ (FetchError::Cancelled
+                    | FetchError::Store(_)
+                    | FetchError::Status {
+                        status: 401 | 403, ..
+                    }
+                    | FetchError::Pack(
+                        PackError::LimitExceeded(_)
+                        | PackError::Oleanz(crate::oleanz::OleanzError::Allocation),
+                    )),
+                ) => return Err(error),
+                result => {
+                    plan.missing.push(group);
+                    match result {
+                        Ok(None)
+                        | Err(FetchError::Transport { .. } | FetchError::Status { .. }) => {
+                            &self.delta_stats.unavailable
+                        }
+                        _ => &self.delta_stats.invalid,
+                    }
+                }
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.check_cancel()
+    }
+
+    fn install_delta(
+        &self,
+        ctx: &DeltaInstall<'_>,
+        group: Group<'_>,
+    ) -> Result<Option<Vec<Pinned>>, FetchError> {
+        use crate::oleanz::{self, TransformMode};
+        use crate::oleanz_delta::{self as delta, DeltaError, DeltaLimits};
+        use crate::packfile::{
+            delta_group_id, delta_members, Codec, MAX_DELTA_OFFER, MAX_GROUP_RAW_LEN,
+        };
+        let target = ctx.target;
+        let store = ctx.store;
+        let id = delta_group_id(target, group.module, group.files);
+        let name = format!("{}/{}-{id}.pmds", ctx.origin, target.lcas_root);
+        let signed = self.document(&name, MAX_DELTA_OFFER as u64)?;
+        let span = ctx.outboard.align(group.stored_range())?;
+        let offer =
+            ctx.trust
+                .verify_delta(&signed, target, group.module, group.files, span.clone())?;
+        if store.is_private_pack(&offer.base_root) {
+            return Ok(None);
+        }
+        // Resolve exactly once, locally, from the prior standalone manifest.
+        // There is deliberately no call to install_selection or delta discovery.
+        let Some(toc) = store.cached_manifest(&offer.base_root) else {
+            return Ok(None);
+        };
+        let prior = ctx.trust.open_manifest(&toc)?;
+        if prior.lcas_root != offer.base_root || prior.toolchain != target.toolchain {
+            return Err(PackError::ContentMismatch.into());
+        }
+        let Some(files) = prior.module(group.module).and_then(|m| {
+            m.storage_groups()
+                .into_iter()
+                .find(|g| g[0].kind == group.leader().kind)
+        }) else {
+            return Ok(None);
+        };
+        if files[0].codec != Codec::OleanzS11 {
+            return Ok(None);
+        }
+        if delta_group_id(&prior, group.module, files) != offer.base_group {
+            return Err(PackError::ContentMismatch.into());
+        }
+        let base = Group::new(group.module, files)?;
+        let total = base.raw_len + group.raw_len;
+        if total > MAX_GROUP_RAW_LEN {
+            return Ok(None);
+        }
+        if [base, group].iter().any(|g| {
+            g.raw_len > self.limits.max_group_raw_len
+                || g.files.iter().any(|f| f.raw_len > self.limits.max_file_len)
+        }) {
+            return Err(PackError::LimitExceeded("delta group").into());
+        }
+        // Do not require delta workspace for a base that was already evicted.
+        if files.iter().any(|f| !store.contains(&f.hash))
+            && store
+                .cold()
+                .and_then(|c| c.pin(crate::cold_tier::key(&prior, false, files)))
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let _range = RANGES.acquire_range(offer.len, &self.cancel)?;
+        let _writer = WRITERS.acquire(1, total > SMALL_FILE_BYTES, &self.cancel)?;
+        // Combined raw, transform tables, dictionary, compressor and both spans.
+        let extra =
+            2 * offer.len + 2 * (files[0].stored_len + group.leader().stored_len) + (64 << 20);
+        let _permit = self.gate.materialize(total, extra, true, &self.cancel)?;
+        let Some(local) = self.local_delta_base(store, &prior, files)? else {
+            return Ok(None);
+        };
+        self.check_cancel()?;
+        let url = format!("{}/{}", ctx.origin, offer.delta_root);
+        let tree = self.fetch_outboard(&format!("{url}.obao"), offer.delta_root, offer.len)?;
+        let data = self.fetch_aligned(&format!("{url}.pmd1"), &tree, 0..offer.len)?;
+        let frame = data.data();
+        if crate::oleanz_appendpack::crc32_ieee(&[frame]) != offer.crc {
+            return Err(PackError::ContentMismatch.into());
+        }
+        let limits = DeltaLimits {
+            max_segment_bytes: self.limits.max_file_len,
+            max_group_bytes: self.limits.max_group_raw_len,
+            max_window_log: self.limits.max_zstd_window_log,
+            ..Default::default()
+        };
+        let header =
+            delta::inspect_delta_header(frame, limits).map_err(|_| PackError::ContentMismatch)?;
+        let base_members = delta_members(files);
+        if header.base_group_blake3 != delta::compute_delta_group_digest(&base_members)
+            || header.target_members != delta_members(group.files)
+        {
+            return Err(PackError::ContentMismatch.into());
+        }
+        self.check_cancel()?;
+        let decoded = match local {
+            LocalBase::Cold(range) => delta::apply_delta_from_pmoz_v1(
+                frame,
+                &base_members,
+                range
+                    .slice(files[0].stored_range())
+                    .ok_or(PackError::NotCovered)?,
+                limits,
+            ),
+            LocalBase::Hot(raw) => {
+                let inputs: Vec<_> = base_members
+                    .iter()
+                    .zip(&raw)
+                    .map(|(m, b)| crate::oleanz_appendpack::GroupMemberInput {
+                        file_kind: m.0,
+                        bytes: b,
+                    })
+                    .collect();
+                delta::apply_delta_from_raw_v1(frame, &inputs, limits)
+            }
+        }
+        .map_err(|e| match e {
+            DeltaError::Oleanz(oleanz::OleanzError::Allocation) => {
+                PackError::LimitExceeded("delta allocation")
+            }
+            _ => PackError::ContentMismatch,
+        })?;
+        self.check_cancel()?;
+        let slices: Vec<_> = decoded.iter().map(|m| m.bytes.as_slice()).collect();
+        let pmoz = oleanz::compress_group(&slices, &[], TransformMode::S11, offer.level, true)
+            .map_err(PackError::from)?
+            .ok_or(PackError::ContentMismatch)?;
+        if pmoz.len() as u64 != group.leader().stored_len {
+            return Err(PackError::ContentMismatch.into());
+        }
+        drop(decoded);
+        let verified = ctx
+            .outboard
+            .verify_range(span.start, [offer.before, &pmoz, offer.after].concat())?;
+        drop(pmoz);
+        self.check_cancel()?;
+        let raw = Unpacker::from_root_with_limits(target.lcas_root, None, self.limits)?
+            .extract_group(group.files, &verified)?;
+        let pins = self.publish_group(store, group, raw)?;
+        if let Some(cold) = store.cold() {
+            let _ = cold.put(
+                crate::cold_tier::key(target, false, group.files),
+                verified.data(),
+            );
+        }
+        Ok(Some(pins))
+    }
+
+    fn local_delta_base(
+        &self,
+        store: &LocalStore,
+        prior: &VerifiedManifest,
+        files: &[FileEntry],
+    ) -> Result<Option<LocalBase>, FetchError> {
+        if let Some(pin) = store
+            .cold()
+            .and_then(|c| c.pin(crate::cold_tier::key(prior, false, files)))
+        {
+            let len = Outboard::encoded_len(prior.lcas_len)?;
+            let bytes = if len == 0 {
+                Some(Vec::new())
+            } else {
+                store.cached_outboard(&prior.lcas_root, len)
+            };
+            if let Some(bytes) = bytes {
+                let tree = Outboard::parse(prior.lcas_root, prior.lcas_len, &bytes)?;
+                if let Some(data) = pin.read(&tree, &files[0]) {
+                    return Ok(Some(LocalBase::Cold(data)));
+                }
+                pin.invalidate();
+                return Err(PackError::ContentMismatch.into());
+            }
+        }
+        let mut raw = Vec::new();
+        for (_, len, hash) in crate::packfile::delta_members(files) {
+            self.check_cancel()?;
+            let Some(pin) = store.delta_base_pin(&hash)? else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len as usize + 1)
+                .map_err(|_| PackError::LimitExceeded("base allocation"))?;
+            pin.open()
+                .and_then(|file| file.take(len + 1).read_to_end(&mut bytes))
+                .map_err(|_| PackError::ContentMismatch)?;
+            if bytes.len() as u64 != len || blake3::hash(&bytes) != hash {
+                return Err(PackError::ContentMismatch.into());
+            }
+            raw.push(bytes);
+        }
+        Ok(Some(LocalBase::Hot(raw)))
+    }
+}
+
 struct Head {
     url: Url,
     status: u16,
@@ -2394,10 +2710,199 @@ pub(crate) mod tests {
         (server, pack)
     }
 
+    #[test]
+    fn signed_delta_origin_hot_cold_and_one_full_fallback() {
+        use crate::packfile::{signing::build_delta, PackCompression};
+        let old = structured_fixture(PackCompression::OleanzS11, 2400);
+        let new = structured_fixture(PackCompression::OleanzS11, 2403);
+        let trust = new.trust();
+        let prior = trust.open_manifest(&old.signed_toc()).unwrap();
+        let target = trust.open_manifest(&new.signed_toc()).unwrap();
+        let data = |f: &Fixture| {
+            f.pack
+                .outboard
+                .verify_range(0, f.pack.lcas.clone())
+                .unwrap()
+        };
+        let old_range = data(&old);
+        let new_range = data(&new);
+        let module = &target.modules[0];
+        let mut objects = HashMap::new();
+        for group in module.storage_groups() {
+            let update = build_delta(
+                &trust,
+                (&prior, &old_range),
+                (&target, &new_range),
+                &module.name,
+                group[0].offset,
+                3,
+                &[key(1)],
+            )
+            .unwrap()
+            .unwrap();
+            let span = new.pack.outboard.align(group[0].stored_range()).unwrap();
+            let verify = |doc: &[u8]| {
+                trust
+                    .verify_delta(doc, &target, &module.name, group, span.clone())
+                    .is_ok()
+            };
+            assert!(verify(&update.sidecar));
+            assert!(!verify(&update.sidecar[..update.sidecar.len() - 1]));
+            assert!(!verify(&vec![0; crate::packfile::MAX_DELTA_OFFER + 1]));
+            assert!(trust
+                .verify_delta(&update.sidecar, &prior, &module.name, group, span)
+                .is_err());
+            let root = update.outboard.root();
+            objects.insert(format!("/{}", update.name), update.sidecar);
+            objects.insert(format!("/{root}.pmd1"), update.delta);
+            objects.insert(format!("/{root}.obao"), update.outboard.encode());
+        }
+        let (origin, base_pack) = pack_server(&old);
+        for case in [
+            "off",
+            "hot",
+            "gate",
+            "redirect",
+            "bad-target",
+            "cold",
+            "missing",
+            "corrupt",
+            "bad-base",
+            "bad-sig",
+            "unavailable",
+            "denied",
+            "private",
+        ] {
+            let objects = objects.clone();
+            let updates = Server::start(move |req| {
+                if case == "redirect" {
+                    return reply(302, &[("Location", "/other".into())], b"");
+                }
+                if case == "denied" {
+                    return sized(403, b"");
+                }
+                if case == "unavailable" {
+                    return sized(404, b"");
+                }
+                let Some(bytes) = objects.get(&req.path) else {
+                    return sized(404, b"");
+                };
+                let mut bytes = bytes.clone();
+                if req.path.ends_with(".pmd1") {
+                    if case == "corrupt" {
+                        bytes[0] ^= 1;
+                    }
+                    serve(&bytes, req)
+                } else {
+                    if case == "bad-sig" && req.path.ends_with(".pmds") {
+                        bytes[46] ^= 1;
+                    }
+                    sized(200, &bytes)
+                }
+            });
+            let (server, mut pack) = pack_server(&new);
+            if case == "bad-target" {
+                pack.manifest_url = server.url("/forged.ltoc");
+            }
+            let dir = TempDir::new().unwrap();
+            let store = if case == "cold" {
+                LocalStore::open_two_tier(dir.path(), 2 << 20, 1 << 20)
+            } else {
+                LocalStore::open(dir.path(), 2 << 20)
+            }
+            .unwrap();
+            let http = if case == "gate" {
+                HttpFetcher::with_unpack_gate(
+                    config(),
+                    UnpackerLimits::default(),
+                    Arc::new(InflightRawGate::with_workspace_limit(1 << 28, || 32 << 20)),
+                )
+            } else {
+                fetcher()
+            }
+            .with_delta_origin((case != "off").then_some(updates.base.as_str()))
+            .unwrap();
+            if case != "missing" {
+                fetcher()
+                    .install_whole_pack(&base_pack, &prior.toolchain, &trust, &store)
+                    .unwrap();
+            }
+            if case == "cold" {
+                store.shrink_to(0);
+            }
+            if case == "private" {
+                store.mark_private_pack(&target.lcas_root).unwrap();
+            }
+            if case == "bad-base" {
+                for group in prior.modules[0].storage_groups() {
+                    let path = store.get(&group[0].hash).unwrap().path();
+                    crate::local_store::remove(&path).unwrap();
+                    std::fs::write(&path, vec![0; group[0].raw_len as usize]).unwrap();
+                    crate::local_store::set_read_only(&path).unwrap();
+                }
+            }
+            let prior_requests = origin.count();
+            let result = http.install_whole_pack(&pack, &target.toolchain, &trust, &store);
+            assert_eq!(prior_requests, origin.count(), "must never fetch a base");
+            assert_eq!(http.gate.inflight_bytes(), 0);
+            if case == "gate" || case == "bad-target" {
+                if case == "gate" {
+                    assert!(matches!(
+                        result,
+                        Err(FetchError::Pack(PackError::LimitExceeded(_)))
+                    ));
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(updates.count(), 0);
+                }
+                assert!(server.ranges().is_empty());
+                continue;
+            }
+            if case == "denied" {
+                assert!(matches!(
+                    result,
+                    Err(FetchError::Status { status: 403, .. })
+                ));
+                assert!(server.ranges().is_empty());
+                continue;
+            }
+            let installed = result.unwrap();
+            for (actual, (_, expected)) in installed[0].files.iter().zip(&new.modules[0].files) {
+                assert_eq!(std::fs::read(actual.file.path()).unwrap(), *expected);
+            }
+            if matches!(case, "hot" | "cold") {
+                assert_eq!(
+                    http.delta_stats().installed.load(Ordering::Relaxed),
+                    2,
+                    "{case}"
+                );
+                assert!(server.ranges().is_empty());
+                assert_eq!(updates.ranges().len(), 2);
+            } else {
+                assert_eq!(server.ranges().len(), 1, "{case}");
+                if matches!(case, "off" | "private") {
+                    assert_eq!(updates.count(), 0);
+                }
+                if matches!(case, "corrupt" | "bad-sig" | "bad-base") {
+                    assert_eq!(
+                        http.delta_stats().invalid.load(Ordering::Relaxed),
+                        2,
+                        "{case}"
+                    );
+                }
+                if matches!(case, "missing" | "unavailable" | "redirect") {
+                    assert_eq!(updates.count(), 2);
+                }
+            }
+        }
+    }
+
     fn grouped_fixture() -> Fixture {
+        structured_fixture(crate::packfile::PackCompression::OleanzS4, 2400)
+    }
+    fn structured_fixture(compression: crate::packfile::PackCompression, n: usize) -> Fixture {
         use crate::packfile::{
-            build_pack_with_compression, FileInput, FileKind, ModuleInput, PackCompression,
-            PackSpec, BASE_WINDOW,
+            build_pack_with_compression, FileInput, FileKind, ModuleInput, PackSpec, BASE_WINDOW,
         };
         let mut fixture = Fixture::new();
         let mut module = fixture.modules.remove(0);
@@ -2408,7 +2913,7 @@ pub(crate) mod tests {
                 let base = BASE_WINDOW.start + ((i as u64) << 20);
                 (
                     kind,
-                    crate::packfile::testing::valid_olean_region(base, 2400, None),
+                    crate::packfile::testing::valid_olean_region(base, n, None),
                 )
             })
             .collect();
@@ -2429,7 +2934,7 @@ pub(crate) mod tests {
                     .collect(),
             }],
             Some(&fixture.dictionary),
-            PackCompression::OleanzS4,
+            compression,
         )
         .unwrap();
         fixture.modules = vec![module];
@@ -2761,7 +3266,7 @@ pub(crate) mod tests {
         small.raw_len = SMALL_FILE_BYTES;
         let mut large = small.clone();
         large.raw_len += 1;
-        let group = |f| Group::new(std::slice::from_ref(f)).unwrap();
+        let group = |f| Group::new("", std::slice::from_ref(f)).unwrap();
         let files = [&small, &small, &large, &large, &small, &small].map(group);
         let lengths: Vec<_> = write_batches(&files).map(<[_]>::len).collect();
         assert_eq!(lengths, [2, 1, 1, 2]);

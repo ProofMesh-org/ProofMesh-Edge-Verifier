@@ -812,3 +812,145 @@ fn lean_436_seeds() {
         assert!(OleanzAppendPack::open_readonly(&path, PackLimits::default()).is_err());
     }
 }
+
+#[test]
+fn delta_matrix_and_standalone_only_bases() {
+    use pmev_cas::oleanz_delta::*;
+    let mut rng = Rng(SEED);
+    let limits = DeltaLimits {
+        max_group_bytes: u64::MAX,
+        max_segment_bytes: u64::MAX,
+        max_window_log: 31,
+        max_stream_dict_bytes: usize::MAX,
+    };
+    let windows: Vec<_> = (25..=31).map(|w| streaming(&[1; 4096], w)).collect();
+    let bomb = zstd::bulk::compress(&vec![0; 64 << 20], 4).unwrap();
+    let mut checked = HashSet::new();
+    for i in 0..CASES {
+        let base = region(0x10_0000_0000, &mut rng);
+        let mut target = base.clone();
+        target[104 + rng.below(8)] ^= 1;
+        let old = [GroupMemberInput {
+            file_kind: FileKind::Olean,
+            bytes: &base,
+        }];
+        let new = [GroupMemberInput {
+            file_kind: FileKind::Olean,
+            bytes: &target,
+        }];
+        let meta = [(FileKind::Olean, base.len() as u64, blake3::hash(&base))];
+        let pmoz = compress_group(&[&base], &[], Mode::S11, 4, true)
+            .unwrap()
+            .unwrap();
+        let (delta, stats) = encode_delta_from_raw(&old, &new, 4, limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            encode_delta_from_pmoz_v1(&meta, &pmoz, &new, 4, limits)
+                .unwrap()
+                .unwrap()
+                .0,
+            delta
+        );
+        assert!(stats.patched_streams > 0);
+        assert_eq!(
+            apply_delta_from_pmoz_v1(&delta, &meta, &pmoz, limits).unwrap()[0].bytes,
+            target
+        );
+        assert!(matches!(
+            apply_delta_from_pmoz_v1(&delta, &meta, &delta, limits),
+            Err(DeltaError::MultiHopDisallowed(2))
+        ));
+        let wrong = compress_group(&[&target], &[], Mode::S11, 4, true)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            apply_delta_from_pmoz_v1(&delta, &meta, &wrong, limits),
+            Err(DeltaError::DeltaMissFallback {
+                reason: FallbackReason::BaseDigestMismatch,
+                ..
+            })
+        ));
+        let table = 76 + 41;
+        let start = table + 26 * 8;
+        let end = start + u32::from_le_bytes(delta[table..table + 4].try_into().unwrap()) as usize;
+        assert!(end > start);
+        for (class, label) in CLASSES.iter().enumerate() {
+            let mut bad = delta.clone();
+            let replace_first = |bad: &mut Vec<u8>, frame: &[u8]| {
+                bad[table..table + 4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+                bad.splice(start..end, frame.iter().copied());
+            };
+            match class {
+                0 => bad.truncate(rng.below(delta.len())),
+                // Wave 13 case 151, byte 74 bit 6 marks empty column 22.
+                1 if i == 151 => {
+                    assert_eq!(&bad[table + 22 * 8..table + 23 * 8], &[0; 8]);
+                    bad[74] ^= 1 << 6;
+                }
+                1 if i % 2 == 0 => bad[75] |= 0x80,
+                1 => bad[6] |= 2,
+                2 => bad[77..85].copy_from_slice(&u64::MAX.to_le_bytes()),
+                3 if i % 2 == 0 => bad[table + 4..table + 8].fill(255),
+                3 => replace_first(&mut bad, &bomb),
+                4 => replace_first(&mut bad, &windows[i % windows.len()]),
+                5 => bad[77..85].copy_from_slice(&(target.len() as u64 + 8).to_le_bytes()),
+                6 => replace_first(&mut bad, &[&delta[start..end], &delta[start..end]].concat()),
+                7 => bad[5] = if i == 0 { 0 } else { (i + 1) as u8 },
+                8 => bad[start + 4] |= 1, // forbidden zstd dictionary ID
+                _ => {
+                    // A decodable change inside the scalar column must fail
+                    // against the original member digest, even with valid zstd.
+                    let mut changed = target.clone();
+                    changed[120 + rng.below(8)] ^= 2;
+                    let forged = [GroupMemberInput {
+                        file_kind: FileKind::Olean,
+                        bytes: &changed,
+                    }];
+                    bad = encode_delta_from_raw(&old, &forged, 4, limits)
+                        .unwrap()
+                        .unwrap()
+                        .0;
+                    bad[40..72].copy_from_slice(&delta[40..72]);
+                    bad[85..117].copy_from_slice(&delta[85..117]);
+                }
+            }
+            use DeltaError as E;
+            for (source, result) in [
+                ("raw", apply_delta_from_raw_v1(&bad, &old, limits)),
+                ("PMOZ", apply_delta_from_pmoz_v1(&bad, &meta, &pmoz, limits)),
+            ] {
+                let err = result.err();
+                let expected = matches!(
+                    (class, err.as_ref()),
+                    (0, Some(E::Truncated(_)))
+                        | (
+                            1,
+                            Some(E::Corrupt(_) | E::InvalidFlags(_) | E::InvalidPatchMask(_))
+                        )
+                        | (2, Some(E::SegmentTooLarge { .. }))
+                        | (
+                            3,
+                            Some(E::DecompressionBomb { .. } | E::StreamBudgetExceeded { .. })
+                        )
+                        | (4 | 6, Some(E::Zstd(_)))
+                        | (5 | 9, Some(E::HashMismatch))
+                        | (7, Some(E::MultiHopDisallowed(_)))
+                        | (8, Some(E::Corrupt(_)))
+                );
+                assert!(
+                    expected,
+                    "seed={SEED:#x} PMD1 {source} class={label} case={i} offset={} {err:?}",
+                    offset(&bad, &delta)
+                );
+                assert!(checked.insert((source, class, i)));
+            }
+        }
+    }
+    for (class, label) in CLASSES.iter().enumerate() {
+        let n = checked.iter().filter(|(_, c, _)| *c == class).count();
+        assert_eq!(n, 2 * CASES);
+        eprintln!("PMD1 {label} rejected {n}/500");
+    }
+    assert_eq!(checked.len(), 5000);
+}

@@ -231,7 +231,9 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
                 fetch_config(&client, p2p.keep_packs()),
                 limits,
                 Arc::new(gate),
-            ),
+            )
+            .with_delta_origin(config.delta_origin.as_deref())
+            .map_err(|e| e.to_string())?,
             trust: match &config.pack_trust_root {
                 Some(root) => {
                     let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
@@ -863,11 +865,15 @@ mod tests {
         let mut config = Config::parse(
             br#"{
             "server_url":"https://e.org","cache_max_gb":4,"disk_reserve_gb":0,
-            "cold_cache_mib":512,"constrained_unpack":true
+            "cold_cache_mib":512,"constrained_unpack":true,"delta_origin":"https://delta.example.com"
         }"#,
         )
         .unwrap();
         assert!(config.constrained_unpack);
+        assert_eq!(
+            config.delta_origin.as_deref(),
+            Some("https://delta.example.com")
+        );
         let store = open_store(&dirs, &config).unwrap();
         assert_eq!(store.cold_usage().unwrap().capacity, 512 * MIB);
         let hash = blake3::hash(b"raw");

@@ -346,6 +346,9 @@ pub struct Config {
     pub cold_cache_mib: u32,
     #[serde(default)]
     pub constrained_unpack: bool,
+    /// Optional HTTPS directory for signed public one-hop S11 updates.
+    #[serde(default)]
+    pub delta_origin: Option<String>,
     /// 缓存再大也给磁盘留出的空间。
     #[serde(default = "default_reserve_gb")]
     pub disk_reserve_gb: u32,
@@ -518,6 +521,7 @@ mod tests {
         assert_eq!(config.slots, 1);
         assert_eq!(config.cold_cache_mib, 0);
         assert!(!config.constrained_unpack);
+        assert!(config.delta_origin.is_none());
         assert!(config.yield_policy.when_active && config.yield_policy.pause_on_battery);
         assert!(config.max_memory_mb.is_none() && config.update_feed_url.is_none());
         assert_eq!(config.mmap_lock, MmapLockMode::Auto);

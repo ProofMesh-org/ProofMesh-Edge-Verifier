@@ -9,6 +9,7 @@
 //! pmev-pack attach OUT_DIR DRAFT PUBLIC_KEY SIGNATURE
 //! pmev-pack merge OUT_DIR TRUST_ROOT PART_DIR...
 //! pmev-pack unpack PACKS OUT THRESHOLD PUBLIC_KEY...
+//! pmev-pack delta OUT TRUST_ROOT BASE.ltoc TARGET.ltoc LEVEL KEY_FILE...
 //! pmev-pack public KEY_FILE
 //! ```
 //!
@@ -322,6 +323,61 @@ fn build(args: &[String]) -> Result<()> {
     if keys.is_empty() {
         println!("NOT SIGNED: the {DRAFT} files still need `sign` and `merge`");
     }
+    Ok(())
+}
+
+// Both complete signed packs remain in place as standalone fallbacks.
+fn delta(args: &[String]) -> Result<()> {
+    let [out, root, base, target, level, first, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let trust = TrustStore::new(load_document(Path::new(root))?.1.open_current_root()?);
+    let keys = std::iter::once(first)
+        .chain(rest)
+        .map(|key| signing_key(key))
+        .collect::<Result<Vec<_>>>()?;
+    let level = level.parse()?;
+    let load = |path: &Path| -> Result<_> {
+        let manifest = load_document(path)?.1.approve_manifest(trust.root())?;
+        let obao = read_bounded(
+            &path.with_extension("obao"),
+            Outboard::encoded_len(manifest.lcas_len)?,
+        )?;
+        let tree = Outboard::parse(manifest.lcas_root, manifest.lcas_len, &obao)?;
+        let bytes = read_bounded(&path.with_extension("lcas"), manifest.lcas_len)?;
+        if bytes.len() as u64 != manifest.lcas_len {
+            return Err("incomplete standalone pack".into());
+        }
+        let data = tree.verify_range(0, bytes)?;
+        Ok((manifest, data))
+    };
+    let (base, old) = load(Path::new(base))?;
+    let (target, new) = load(Path::new(target))?;
+    let out = Path::new(out);
+    fs::create_dir_all(out)?;
+    let mut count = 0;
+    for module in &target.modules {
+        for group in module.storage_groups() {
+            let Some(update) = pmev_cas::packfile::signing::build_delta(
+                &trust,
+                (&base, &old),
+                (&target, &new),
+                &module.name,
+                group[0].offset,
+                level,
+                &keys,
+            )?
+            else {
+                continue;
+            };
+            let root = update.outboard.root();
+            write_new(&out.join(format!("{root}.pmd1")), &update.delta)?;
+            write_new(&out.join(format!("{root}.obao")), &update.outboard.encode())?;
+            write_new(&out.join(update.name), &update.sidecar)?;
+            count += 1;
+        }
+    }
+    println!("{count} public S11 updates");
     Ok(())
 }
 
@@ -651,6 +707,7 @@ const USAGE: &str = "usage:
   pmev-pack attach OUT_DIR DRAFT PUBLIC_KEY SIGNATURE
   pmev-pack merge OUT_DIR TRUST_ROOT|- PART_DIR...
   pmev-pack unpack PACKS OUT THRESHOLD PUBLIC_KEY...
+  pmev-pack delta OUT TRUST_ROOT BASE.ltoc TARGET.ltoc LEVEL KEY_FILE...
   pmev-pack public KEY_FILE";
 
 fn main() -> Result<()> {
@@ -660,6 +717,7 @@ fn main() -> Result<()> {
 fn run(args: &[String]) -> Result<()> {
     match args.split_first() {
         Some((command, rest)) if command == "build" => build(rest),
+        Some((command, rest)) if command == "delta" => delta(rest),
         Some((command, rest)) if command == "unpack" => unpack(rest),
         Some((command, rest)) if command == "root" => draft_root(rest),
         Some((command, rest)) if command == "sign" => sign(rest),

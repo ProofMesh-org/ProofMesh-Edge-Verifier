@@ -183,6 +183,133 @@ impl Document {
     }
 }
 
+/// One immutable optional update. Publish the complete target pack independently.
+pub struct DeltaPublication {
+    pub name: String,
+    pub sidecar: Vec<u8>,
+    pub delta: Vec<u8>,
+    pub outboard: crate::bao_verify::Outboard,
+}
+
+/// Both inputs must be authenticated standalone generations. Only public
+/// publishers should invoke this function. No delta graph is accepted as input.
+pub fn build_delta(
+    trust: &TrustStore,
+    base: (&VerifiedManifest, &crate::bao_verify::VerifiedRange),
+    target: (&VerifiedManifest, &crate::bao_verify::VerifiedRange),
+    module: &str,
+    offset: u64,
+    level: i32,
+    keys: &[SigningKey],
+) -> Result<Option<DeltaPublication>, PackError> {
+    use super::{delta_group_id, delta_members, Codec, Unpacker, UnpackerLimits};
+    use crate::oleanz::{compress_group, TransformMode};
+    use crate::oleanz_appendpack::{crc32_ieee, GroupMemberInput};
+    use crate::oleanz_delta::{encode_delta_from_pmoz_v1, DeltaLimits, DEFAULT_DELTA_ZSTD_LEVEL};
+    let (old, old_data) = base;
+    let (new, new_data) = target;
+    if old.toolchain != new.toolchain || old.lcas_root == new.lcas_root || !(1..=9).contains(&level)
+    {
+        return Err(Signing("incompatible generations or target level"));
+    }
+    let files = new
+        .module(module)
+        .and_then(|m| {
+            m.storage_groups()
+                .into_iter()
+                .find(|g| g[0].offset == offset)
+        })
+        .ok_or(PackError::NotCovered)?;
+    let Some(prior) = old.module(module).and_then(|m| {
+        m.storage_groups()
+            .into_iter()
+            .find(|g| g[0].kind == files[0].kind)
+    }) else {
+        return Ok(None);
+    };
+    if files[0].codec != Codec::OleanzS11 || prior[0].codec != Codec::OleanzS11 {
+        return Ok(None);
+    }
+    if old_data.root() != old.lcas_root || new_data.root() != new.lcas_root {
+        return Err(PackError::ContentMismatch);
+    }
+    let old_frame = old_data
+        .slice(prior[0].stored_range())
+        .ok_or(PackError::NotCovered)?;
+    let mut unpacker =
+        Unpacker::from_root_with_limits(new.lcas_root, None, UnpackerLimits::default())?;
+    let raw = unpacker.extract_group(files, new_data)?;
+    let order = super::oleanz_dep_order(&files.iter().map(|f| f.kind).collect::<Vec<_>>());
+    let inputs: Vec<_> = order
+        .iter()
+        .map(|&i| GroupMemberInput {
+            file_kind: files[i].kind,
+            bytes: &raw[i],
+        })
+        .collect();
+    let range = files[0].stored_range();
+    let slices: Vec<_> = inputs.iter().map(|m| m.bytes).collect();
+    if compress_group(&slices, &[], TransformMode::S11, level, true)?.as_deref()
+        != new_data.slice(range.clone())
+    {
+        return Err(Signing("target compression level or encoder differs"));
+    }
+    let Some((delta, _)) = encode_delta_from_pmoz_v1(
+        &delta_members(prior),
+        old_frame,
+        &inputs,
+        DEFAULT_DELTA_ZSTD_LEVEL,
+        DeltaLimits::default(),
+    )
+    .map_err(|_| Signing("invalid standalone S11 base or delta"))?
+    else {
+        return Ok(None);
+    };
+    if delta.len() as u64 >= files[0].stored_len || delta.len() as u64 > super::MAX_DELTA_BYTES {
+        return Ok(None);
+    }
+    let outboard = crate::bao_verify::Outboard::create(&delta)?;
+    let id = delta_group_id(new, module, files);
+    let mut body = Vec::new();
+    for hash in [
+        old.lcas_root,
+        delta_group_id(old, module, prior),
+        id,
+        outboard.root(),
+    ] {
+        body.extend_from_slice(hash.as_bytes());
+    }
+    body.extend_from_slice(&(delta.len() as u64).to_le_bytes());
+    body.extend_from_slice(&crc32_ieee(&[&delta]).to_le_bytes());
+    body.push(level as u8);
+    let group = crate::bao_verify::GROUP_LEN as u64;
+    let span = range.start / group * group..range.end.next_multiple_of(group).min(new.lcas_len);
+    for edge in [span.start..range.start, range.end..span.end] {
+        if !edge.is_empty() {
+            body.extend_from_slice(new_data.slice(edge).ok_or(PackError::NotCovered)?);
+        }
+    }
+    if keys.len() > super::MAX_KEYS {
+        return Err(Signing("too many delta signers"));
+    }
+    let mut signers = keys.to_vec();
+    signers.sort_by_key(|key| key.verifying_key().to_bytes());
+    let sidecar = super::seal_envelope(
+        super::DELTA_MAGIC,
+        super::DELTA_DOMAIN,
+        &body,
+        super::MAX_DELTA_OFFER,
+        &signers,
+    )?;
+    trust.verify_delta(&sidecar, new, module, files, span)?;
+    Ok(Some(DeltaPublication {
+        name: format!("{}-{id}.pmds", new.lcas_root),
+        sidecar,
+        delta,
+        outboard,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::{key, trust_root, Fixture};

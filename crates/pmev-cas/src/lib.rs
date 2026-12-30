@@ -7,6 +7,7 @@ pub mod inflight_gate;
 pub mod local_store;
 pub mod oleanz;
 pub mod oleanz_appendpack;
+pub mod oleanz_delta;
 #[cfg(feature = "p2p")]
 pub mod p2p_swarm;
 pub mod packfile;

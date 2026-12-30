@@ -11,7 +11,9 @@
 //! `trusted` always means a machine of the center itself, by configuration. A role the
 //! Host gave to a member does not count.
 
+mod custody_pool;
 mod slurm;
+use custody_pool::References;
 
 use crate::edge_api::canary::{trust_record, write_back};
 use crate::edge_api::dispatch::Demand;
@@ -19,9 +21,9 @@ use crate::edge_api::{EdgeEnvironment, PackIndex};
 use crate::metrics::Metrics;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use pmev_cas::local_store::{LocalStore, Pinned, StoreError as CasError};
+use pmev_cas::local_store::StoreError as CasError;
 use pmev_cas::packfile::VerifiedManifest;
-use pmev_cas::r2_fetcher::{FetchError, HttpFetcher, PackSource};
+use pmev_cas::r2_fetcher::{FetchError, HttpFetcher};
 use pmev_cas::Hash;
 use pmev_contract::cache_digest::digest_key;
 use pmev_contract::edge_v2::{
@@ -31,7 +33,7 @@ use pmev_contract::edge_v2::{
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_contract::tier::{MemoryTier, HOME_LEAF_ESTIMATE_MB};
 use pmev_scheduler::chbl_router::{Closure, JobDemand, ModuleWeight, NodeSpec, Offer, Router};
-use pmev_scheduler::custody::{Answer, CustodyLedger, GroupFile, SlicePlan, Verdict};
+use pmev_scheduler::custody::{Answer, CustodyLedger, Verdict};
 use pmev_scheduler::digest::{Baseline, BaselineFilter, Delta};
 use pmev_scheduler::escalation::{
     Decision, EscalationPolicy, EscalationState, ReportBudget, ResourceEvidence, ResourceReport,
@@ -41,7 +43,6 @@ use pmev_store::{
     WorkerReport,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -71,7 +72,6 @@ const CHALLENGE_RETRY_MS: u64 = 10 * 60_000;
 /// Runs of a member are counted over this time to see how often they fail.
 pub const FAULT_WINDOW_MS: u64 = 60 * 60_000;
 const MIN_FAULTS: u32 = 5;
-const REFERENCE_CAPACITY: u64 = 1 << 30;
 /// Modules per pack that nodes can be asked about. They are replaced one by one.
 const REFERENCES_PER_PACK: usize = 8;
 /// Larger modules are never asked about.
@@ -115,17 +115,6 @@ impl Pick {
         self.backfill_until_ms
             .is_none_or(|until| slurm::finishes_by(now, timeout_secs, until))
     }
-}
-
-/// The files of one module of a pack, held to check custody answers.
-struct Reference {
-    pack: [u8; 32],
-    files: Vec<Pinned>,
-}
-
-struct References {
-    store: LocalStore,
-    held: Mutex<Vec<Arc<Reference>>>,
 }
 
 #[derive(Default)]
@@ -513,13 +502,9 @@ impl Scheduler {
         }
     }
 
-    /// Keep files to check custody answers against in `directory`. Without them, or
-    /// before the first are loaded, no node is challenged.
-    pub fn with_references(mut self, directory: &Path) -> Result<Self, CasError> {
-        self.references = Some(References {
-            store: LocalStore::open(directory, REFERENCE_CAPACITY)?,
-            held: Mutex::default(),
-        });
+    /// Enable memory-only references. Leave any legacy directory untouched.
+    pub fn with_references(mut self, _directory: &Path) -> Result<Self, CasError> {
+        self.references = Some(References::default());
         Ok(self)
     }
 
@@ -643,151 +628,21 @@ impl Scheduler {
         })
     }
 
-    /// Ask for a random slice of something the node claims to hold.
-    fn challenge(&self, worker_id: &str, now_ms: u64) -> Option<CustodyChallenge> {
-        let references = self.references.as_ref()?;
-        let held = references.held().clone();
-        let mut claimed: Vec<([u8; 32], Vec<&Pinned>)> = Vec::new();
-        {
-            let state = self.state();
-            let digest = state.router.digest(worker_id)?;
-            for reference in &held {
-                if digest.contains(digest_key(&reference.pack)) {
-                    claimed.push((reference.pack, reference.files.iter().collect()));
-                    continue;
-                }
-                for file in &reference.files {
-                    let key = *file.hash().as_bytes();
-                    if digest.contains(digest_key(&key)) {
-                        claimed.push((key, vec![file]));
-                    }
-                }
-            }
-        }
-        if claimed.is_empty() {
-            return None;
-        }
-        let [which, file, offset] = self.random_words()?;
-        let (key, files) = &claimed[(which % claimed.len() as u64) as usize];
-        let group: Vec<GroupFile> = files
-            .iter()
-            .map(|f| GroupFile {
-                blake3: *f.hash().as_bytes(),
-                len: f.len(),
-            })
-            .collect();
-        let plan = SlicePlan::new(*key, &group, [file, offset]).ok()?;
-        let source = files
-            .iter()
-            .find(|f| *f.hash().as_bytes() == plan.file_blake3())?;
-        let slice = match read_slice(source, plan.offset(), plan.len()) {
-            Ok(slice) => slice,
-            Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "reference file unreadable");
-                return None;
-            }
-        };
-        let seed = self.random::<32>()?;
-        let mut state = self.state();
-        let challenge = state
-            .custody
-            .issue(worker_id, plan, &slice, &seed, now_ms)
-            .ok()?;
-        state.asked.insert(worker_id.to_owned(), false);
-        Some(CustodyChallenge {
-            file_blake3: Hash::from_bytes(challenge.file_blake3).to_hex().to_string(),
-            byte_offset: challenge.byte_offset,
-            nonce: Hash::from_bytes(challenge.nonce).to_hex().to_string(),
-        })
-    }
-
-    // ---------------------------------------------------------- references
-
-    /// Fetch one more module of `pack` to ask nodes about. When enough are held, it
-    /// takes the place of the oldest.
-    pub fn load_reference(
-        &self,
-        fetcher: &HttpFetcher,
-        pack: &PackRef,
-        manifest: &VerifiedManifest,
-    ) -> Result<(), FetchError> {
-        let Some(references) = &self.references else {
-            return Ok(());
-        };
-        let root = *manifest.lcas_root.as_bytes();
-        let known: HashSet<Hash> = references
-            .held()
-            .iter()
-            .flat_map(|r| r.files.iter().map(Pinned::hash))
-            .collect();
-        let suitable: Vec<&str> = manifest
-            .modules
-            .iter()
-            .filter(|m| {
-                let bytes: u64 = m.files.iter().map(|f| f.raw_len).sum();
-                bytes <= MAX_REFERENCE_BYTES
-                    && !m.files.is_empty()
-                    && !m
-                        .files
-                        .iter()
-                        .any(|f| f.raw_len == 0 || known.contains(&f.hash))
-            })
-            .map(|m| m.name.as_str())
-            .collect();
-        let Some([word]) = self.random_words().filter(|_| !suitable.is_empty()) else {
-            return Ok(());
-        };
-        let name = suitable[(word % suitable.len() as u64) as usize];
-        let outboard = fetcher.fetch_outboard(&pack.outboard_url, manifest.lcas_root, pack.size)?;
-        let dictionary = match &pack.dictionary_url {
-            Some(url) => fetcher.fetch_dictionary(url, manifest)?,
-            None => None,
-        };
-        let source = PackSource {
-            lcas_url: &pack.r2_url,
-            manifest,
-            outboard: &outboard,
-            dictionary: dictionary.as_ref(),
-        };
-        let files = fetcher
-            .install_modules(source, &references.store, &[name])?
-            .into_iter()
-            .flat_map(|module| module.files)
-            .map(|resolved| resolved.file)
-            .collect();
-        let evicted = {
-            let mut held = references.held();
-            let evicted = if held.iter().filter(|r| r.pack == root).count() >= REFERENCES_PER_PACK {
-                held.iter()
-                    .position(|r| r.pack == root)
-                    .map(|oldest| held.remove(oldest))
-            } else {
-                None
-            };
-            held.push(Arc::new(Reference { pack: root, files }));
-            evicted
-        };
-        // Drop the retired Reference outside the lock so its Pinned handles release,
-        // then immediately reclaim unpinned custody files from tmpfs instead of letting
-        // dead references accumulate up to the 1 GiB REFERENCE_CAPACITY ceiling.
-        if let Some(retired) = evicted {
-            drop(retired);
-            references.store.shrink_to(0);
-        }
-        Ok(())
-    }
-
     /// Keep the references of all packs filled and changing until shutdown.
     pub(crate) async fn keep_references(
         self: Arc<Self>,
         index: Arc<PackIndex>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        let Some(refs) = &self.references else { return };
+        let mut periodic = true;
+        let mut next = tokio::time::Instant::now() + REFERENCE_INTERVAL;
         let cancel = Arc::new(AtomicBool::new(false));
         loop {
             let (this, index, stop) = (self.clone(), index.clone(), cancel.clone());
-            let mut work =
-                tokio::task::spawn_blocking(move || this.refresh_references(&index, stop));
+            let mut work = tokio::task::spawn_blocking(move || {
+                this.refresh_references(&index, stop, periodic)
+            });
             tokio::select! {
                 () = crate::http_util::stopped(&mut shutdown) => {
                     cancel.store(true, Ordering::Relaxed);
@@ -798,14 +653,15 @@ impl Scheduler {
                 }
                 _ = &mut work => {}
             }
-            tokio::select! {
+            periodic = tokio::select! {
                 () = crate::http_util::stopped(&mut shutdown) => return,
-                () = tokio::time::sleep(REFERENCE_INTERVAL) => {}
-            }
+                () = tokio::time::sleep_until(next) => {next=tokio::time::Instant::now()+REFERENCE_INTERVAL;true},
+                () = refs.wake.notified()=>false,
+            };
         }
     }
 
-    fn refresh_references(&self, index: &PackIndex, cancel: Arc<AtomicBool>) {
+    fn refresh_references(&self, index: &PackIndex, cancel: Arc<AtomicBool>, periodic: bool) {
         let Some(references) = &self.references else {
             return;
         };
@@ -815,16 +671,37 @@ impl Scheduler {
                 break;
             }
             let Some(manifest) = index.manifest(&pack.bao_root) else {
+                if let Some(root) = hash_of(&pack.bao_root) {
+                    references.retire(root);
+                }
                 continue;
             };
             let root = *manifest.lcas_root.as_bytes();
-            let held = references.held().iter().filter(|r| r.pack == root).count();
-            for _ in 0..REFERENCES_PER_PACK.saturating_sub(held).max(1) {
+            let held = references.count(root);
+            for _ in 0..if periodic {
+                REFERENCES_PER_PACK.saturating_sub(held).max(1)
+            } else {
+                held
+            } {
+                if cancel.load(Ordering::Relaxed) || (!periodic && !references.needs_refresh(root))
+                {
+                    break;
+                }
                 let Some(pack) = index.for_read(pack) else {
+                    references.retire(root);
                     tracing::warn!(pack = %pack.pack_id, "cannot authorize custody read");
                     break;
                 };
                 if let Err(error) = self.load_reference(&fetcher, &pack, &manifest) {
+                    if matches!(
+                        error,
+                        FetchError::Status {
+                            status: 401 | 403,
+                            ..
+                        }
+                    ) {
+                        references.retire(root);
+                    }
                     tracing::warn!(kind = ?error.kind(), pack = %pack.pack_id, "no custody reference");
                     break;
                 }
@@ -1237,20 +1114,5 @@ pub struct ResourceReportEffect {
     now_ms: u64,
 }
 
-impl References {
-    fn held(&self) -> MutexGuard<'_, Vec<Arc<Reference>>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-fn read_slice(file: &Pinned, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    let mut source = file.open()?;
-    source.seek(SeekFrom::Start(offset))?;
-    // At most one slice of 4 KiB.
-    let mut slice = vec![0; len as usize];
-    source.read_exact(&mut slice)?;
-    Ok(slice)
-}

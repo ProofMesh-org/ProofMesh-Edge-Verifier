@@ -932,6 +932,21 @@ impl LocalStore {
         Ok(self.check_object(hash, true)?.is_some())
     }
 
+    // Distinguish an absent optional base from a changed generation. The
+    // latter is forgotten by pin_inner just like any other damaged hot hit.
+    pub(crate) fn delta_base_pin(
+        &self,
+        hash: &Hash,
+    ) -> Result<Option<Pinned>, crate::packfile::PackError> {
+        let mut state = self.0.lock();
+        if !state.objects.contains_key(hash) {
+            return Ok(None);
+        }
+        self.pin_inner(&mut state, hash, true)
+            .map(Some)
+            .ok_or(crate::packfile::PackError::ContentMismatch)
+    }
+
     /// 用于签名清单指定的文件。不能只凭文件名、长度与只读位交给 Lean。
     pub(crate) fn get_verified(&self, hash: &Hash) -> Result<Option<Pinned>, StoreError> {
         self.check_object(hash, false)

@@ -12,6 +12,38 @@ use std::io::{self, Read};
 use io_bits::{put_uleb, Cursor};
 pub(crate) use transform::NUM_STREAMS;
 
+/// Encode `1..=3` Lean compacted-region segments into raw shift-invariant `S11` streams
+/// without zstd compression (for 1-hop `C2-S11` delta encoder).
+pub(crate) fn encode_s11_raw_streams(
+    segs: &[&[u8]],
+    enable_prefilter: bool,
+) -> Result<Option<(bool, [Vec<u8>; NUM_STREAMS])>> {
+    check_inputs(segs)?;
+    if segs.is_empty() || segs.len() > MAX_GROUP_SEGS {
+        return Err(OleanzError::SegmentCountMismatch {
+            expected: MAX_GROUP_SEGS,
+            actual: segs.len(),
+        });
+    }
+    let Some(enc) = transform::encode(segs, &[], TransformMode::S11, enable_prefilter)? else {
+        return Ok(None);
+    };
+    let budget = 2 * segs.iter().map(|s| s.len() as u64).sum::<u64>() + STREAM_BUDGET_SLACK;
+    if enc.streams.iter().map(|s| s.len() as u64).sum::<u64>() > budget {
+        return Ok(None);
+    }
+    Ok(Some((enc.has_exceptions, enc.streams)))
+}
+
+/// Reconstruct `1..=3` Lean compacted-region segments from raw `S11` streams.
+pub(crate) fn decode_s11_raw_streams(
+    streams: &[Vec<u8>; NUM_STREAMS],
+    seg_lens: &[usize],
+    has_exceptions: bool,
+) -> Result<Vec<Vec<u8>>> {
+    transform::decode(streams, seg_lens, &[], TransformMode::S11, has_exceptions)
+}
+
 pub(crate) struct UnpackedPmozStreams {
     pub(crate) mode: TransformMode,
     pub(crate) has_exceptions: bool,

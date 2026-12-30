@@ -1,5 +1,15 @@
 # 当前状态
 
+## PR-CAS-3　单跳增量与内存持有挑战（2026-12-30）
+
+从 `3dda675`（#58）接入。Rust 检查全部在 Linux `a6000` 上执行。两机时钟有偏差，同步后在远端刷新源文件时间再构建。格式、全目标 Clippy（警告视为错误）、`xtask check-layers`、独立 worker 与 publisher 构建、Bash 密钥生成检查通过。worker 的正常和构建依赖只启用 CAS 默认特性，开发依赖另含 publisher。
+
+- **五包测试通过**。文件描述符上限 16384，8 个测试线程，`-j 12`。CAS 180、worker 243、server 364、store 198、xtask 39，合计 1024 通过、30 默认忽略、0 失败。另跑 publisher 特性 180 通过、3 忽略，`pmev-scheduler custody` 10 通过。
+- **模拟及回环验证**。固定种子 `0x20261227A1BEEF`，PMOZ、PMPL 和 PMD1 共 15000 例，各类 PMD1 变异各检查 250 个原文基座和 250 个 PMOZ 基座。1 GiB cgroup、禁用交换、90 秒超时，串行 4.11 秒、峰值 RSS 10448 KiB，双线程 2.40 秒、11596 KiB，均退出 0，OOM 计数保持 0。回环测试覆盖热冷命中、缺失或损坏、签名错误、重定向、403、私有包隔离和完整回退。持有测试覆盖归还清零、并发与 panic、预算、调度轨迹、100 个伪造摘要节点及 v2 私有和 IR 跟随成员。
+- **真实编译产物**。另显式运行默认忽略的 `lean_436_seeds`，Lean 4.36.0 的 Arg、AutoBound 三件套和 IR 两件套通过。用归档 Wave 3 生成器的 400 块 module 模式在远端编译 ModV1 与 ModV2_mid5（生成的基准源码）。临时探针核对原文与 PMOZ 两种输入生成相同 PMD1，均逐字节恢复三件套。目标原文 1963824 字节、独立 S11 77379 字节、增量 70333 字节。经重定位后，双测试密钥换序生成的 CLI 产物一致，增量 70312 字节、旁车含边界 797 字节、增量树 256 字节，完整 LCAS 77824 字节。PMD1 SHA-256 为 `9bbf0c9bcb1c46a59dc93ccf418689b45fef6fefbccfb9c3c88ac31c9351d85f`。回环探针四次安装（热、冷、缺失、关闭）合计两次请求目标 LCAS，两次请求 PMD1，所有文件一致。四次合计 1.62 秒，用户态 1.43 秒，内核态 0.07 秒，包含回环服务与本地基座安装。此小样本不代表公网速度或真实库压缩率。
+- **完整工作区未全绿**。`cargo test --locked --workspace --no-fail-fast -j 12` 中 `pmev-sandbox` 的 `linux_sandbox::delegated_suite` 在 `memory_bomb_is_killed_quickly` 第 316 行峰值 ≥ 200 MiB 断言失败。单独同步未改动的 `origin/dev`（`3dda675`）重跑该目标，复现同一失败。该机 5.15 内核没有 `memory.peak`，与 #58 记录一致。未修改沙箱或跳过该门禁。
+- **未执行**。生产签发、R2 或公网灰度、整库更新、6 GiB 边缘机和 Windows 实机验证仍待独立验收。未上线，默认设置与回退见 D69。
+
 ## PR-CAS-2　第二轮审计修正（2026-12-30）
 
 分支更新至 `2b84ae2`（#57）。在 `a6000` 上通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `xtask check-layers`。五包测试采用 `-j 12`、8 个测试线程及 16384 个文件描述符上限，CAS 170、worker 243、server 359、store 198、xtask 39 项通过，合计 1009 项通过、30 项默认忽略、0 失败。本轮未重跑整个工作区。

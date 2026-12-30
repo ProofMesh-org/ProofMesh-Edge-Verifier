@@ -314,7 +314,7 @@ fn file_kind_from_u8(tag: u8) -> Result<FileKind> {
 }
 
 /// Pure-Rust IEEE 802.3 CRC32 (matches `pmev-store::payload::crc32_ieee` bit-for-bit).
-fn crc32_ieee(chunks: &[&[u8]]) -> u32 {
+pub(crate) fn crc32_ieee(chunks: &[&[u8]]) -> u32 {
     const fn make_table() -> [u32; 256] {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -447,6 +447,12 @@ pub(crate) fn compute_group_key_hash(
     *hasher.finalize().as_bytes()
 }
 
+pub(crate) struct VerifiedPmozGroup {
+    pub members: Vec<(FileKind, u64, Hash)>,
+    pub frame: Vec<u8>,
+    pub disk_bytes: u64,
+}
+
 struct ParsedGroupEnvelope<'a> {
     module: String,
     group_kind: GroupKind,
@@ -455,7 +461,7 @@ struct ParsedGroupEnvelope<'a> {
     codec_body: &'a [u8],
 }
 
-fn check_members(family: GroupKind, members: &[(FileKind, u64, Hash)]) -> Result<()> {
+pub(crate) fn check_members(family: GroupKind, members: &[(FileKind, u64, Hash)]) -> Result<()> {
     use FileKind::*;
     let valid = matches!(
         (family, members),
@@ -1601,16 +1607,15 @@ impl OleanzAppendPack {
         Ok((key, body))
     }
 
-    fn decode_group_at(
+    fn checked_envelope<'a>(
         &self,
         expected_module: &str,
         loc: &GroupLoc,
         trusted: Option<Hash>,
-    ) -> Result<DecodedGroup> {
-        let (hdr_key, body) = self.read_frame(loc.frame_offset, loc.comp_len, loc.codec)?;
-        let disk_bytes_read = (FRAME_HEADER_LEN + body.len()) as u64;
-        let codec = loc.codec;
-        let env = parse_group_envelope(&body, self.limits)?;
+        hdr_key: [u8; 32],
+        body: &'a [u8],
+    ) -> Result<ParsedGroupEnvelope<'a>> {
+        let env = parse_group_envelope(body, self.limits)?;
         // Enforce index-vs-frame module, group_kind, and raw_bytes consistency BEFORE decoding
         // so a forged footer cannot alias another module's frame or understate raw size.
         if env.module != expected_module || env.group_kind != loc.group_kind {
@@ -1629,6 +1634,60 @@ impl OleanzAppendPack {
             return Err(AppendPackError::HashMismatch);
         }
 
+        Ok(env)
+    }
+
+    // A delta never resolves a base through another delta. Read an indexed
+    // standalone frame only. The caller verifies all decoded member hashes.
+    pub(crate) fn read_group_pmoz_bytes<'a>(
+        &self,
+        module: &str,
+        kind: GroupKind,
+        gate: &'a InflightRawGate,
+        target: u64,
+        delta_len: u64,
+    ) -> Result<(
+        VerifiedPmozGroup,
+        crate::inflight_gate::InflightRawPermit<'a>,
+    )> {
+        let loc = self.group_location(module, kind)?;
+        let permit = gate.materialize(
+            loc.raw_bytes.saturating_add(target),
+            u64::from(loc.comp_len) + delta_len + (32 << 20),
+            true,
+            &AtomicBool::new(false),
+        )?;
+        let (key, mut body) = self.read_frame(loc.frame_offset, loc.comp_len, loc.codec)?;
+        let env = self.checked_envelope(module, &loc, None, key, &body)?;
+        let disk_bytes = (FRAME_HEADER_LEN + body.len()) as u64;
+        let start = body.len() - env.codec_body.len();
+        let members = env.members;
+        if loc.codec == FrameCodec::OleanzS11 {
+            body.drain(..start);
+        } else {
+            body.clear();
+        }
+        self.check_read()?;
+        Ok((
+            VerifiedPmozGroup {
+                members,
+                frame: body,
+                disk_bytes,
+            },
+            permit,
+        ))
+    }
+
+    fn decode_group_at(
+        &self,
+        expected_module: &str,
+        loc: &GroupLoc,
+        trusted: Option<Hash>,
+    ) -> Result<DecodedGroup> {
+        let (hdr_key, body) = self.read_frame(loc.frame_offset, loc.comp_len, loc.codec)?;
+        let disk_bytes_read = (FRAME_HEADER_LEN + body.len()) as u64;
+        let codec = loc.codec;
+        let env = self.checked_envelope(expected_module, loc, trusted, hdr_key, &body)?;
         let expected_lens: Vec<u64> = env.members.iter().map(|m| m.1).collect();
         let decoded_segs: Vec<Vec<u8>> = match codec {
             FrameCodec::OleanzS4 => decompress_group(
