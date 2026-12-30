@@ -1,0 +1,297 @@
+use super::*;
+use std::net::TcpStream;
+use std::time::SystemTime;
+
+pub(super) fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+pub(super) fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    let head = loop {
+        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match stream.read(&mut chunk).ok()? {
+            0 => return None,
+            n => bytes.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let text = String::from_utf8(bytes[..head].to_vec()).ok()?;
+    let length: usize = header(&text, "content-length")?.parse().ok()?;
+    let mut body = bytes.split_off(head);
+    while body.len() < length {
+        match stream.read(&mut chunk).ok()? {
+            0 => return None,
+            n => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let path = text.split(' ').nth(1)?.to_owned();
+    Some((path, text, body))
+}
+
+pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
+    // Windows 上接受的连接会继承监听套接字的非阻塞模式。
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let Some((path, headers, body)) = read_request(&mut stream) else {
+        return;
+    };
+    if lock(inner).offline {
+        lock(inner).refused_connections += 1;
+        return;
+    }
+    assert_eq!(
+        header(&headers, "authorization").unwrap(),
+        format!("Bearer {TOKEN}")
+    );
+    if matches!(
+        path.as_str(),
+        PATH_KPROOF_UPLOAD_TICKET | PATH_KPROOF_UPLOAD_COMPLETE
+    ) {
+        assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    }
+    if ![PATH_HEARTBEAT, PATH_CLAIM, PATH_RENEW].contains(&path.as_str()) {
+        lock(inner).progress += 1;
+    }
+    let (status, reply) = match answer(&path, &headers, &body, inner) {
+        Ok(Some(reply)) => (200, reply),
+        Ok(None) => (204, Vec::new()),
+        Err(code) => {
+            let status = match code {
+                EdgeErrorCode::Unauthorized => 401,
+                EdgeErrorCode::ServerBusy => 503,
+                EdgeErrorCode::InvalidRequest => 400,
+                EdgeErrorCode::PayloadTooLarge => 413,
+                _ => 409,
+            };
+            (
+                status,
+                serde_json::to_vec(&EdgeErrorBody { error: code }).unwrap(),
+            )
+        }
+    };
+    if let Some(left) = lock(inner).lost_replies.get_mut(path.as_str()) {
+        if *left > 0 {
+            *left -= 1;
+            return;
+        }
+    }
+    let offer = if path == PATH_CLAIM && lock(inner).r2.advertise {
+        format!("{HEADER_KPROOF_UPLOAD}: {KPROOF_UPLOAD_R2_PUT_V1}\r\n")
+    } else if path == PATH_HEARTBEAT && lock(inner).advertise_capacity {
+        format!("{HEADER_ACCEPT_CAPACITY_REPORT}: {ACCEPT_CAPACITY_REPORT_VALUE}\r\n")
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "HTTP/1.1 {status} X\r\n{offer}Date: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        httpdate::fmt_http_date(SystemTime::now()),
+        reply.len()
+    );
+    let _ = stream.write_all(&[head.as_bytes(), &reply].concat());
+}
+
+fn answer(
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    inner: &Mutex<Inner>,
+) -> Result<Option<Vec<u8>>, EdgeErrorCode> {
+    if let Some(code) = lock(inner).refuse.get(path) {
+        return Err(*code);
+    }
+    let now = system_now_ms();
+    let mut state = lock(inner);
+    let expires_at_ms = now + state.lease_ms;
+    let encoded = match path {
+        PATH_HEARTBEAT => {
+            let request = HeartbeatRequest::decode(body).unwrap();
+            let report = header(headers, HEADER_CAPACITY_REPORT).map(|value| {
+                let report: CapacityReport = serde_json::from_str(value).unwrap();
+                report.validate().unwrap();
+                assert_eq!(request.sandbox_slots_free, report.available_slots);
+                report
+            });
+            state.reports.push(report);
+            state.heartbeats.push(request);
+            let reply = HeartbeatResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                drain: state.drain,
+                next_heartbeat_secs: state.heartbeat_secs,
+                need_profile: false,
+                need_baseline: state.heartbeats.len() == 1,
+                custody_challenge: state.custody.take(),
+                prewarm_packs: state.prewarm_packs.clone(),
+                min_trust_root_version: state.min_trust_root_version,
+                trust_root_base_url: state.trust_root_base_url.clone(),
+            }
+            .encode();
+            let hold = state.hold_heartbeat.clone();
+            drop(state);
+            if let Some(release) = hold {
+                wait_until("release heartbeat reply", PATIENCE, || {
+                    release.load(Ordering::SeqCst)
+                });
+            }
+            reply
+        }
+        PATH_CLAIM => {
+            let request = ClaimRequest::decode(body).unwrap();
+            // 中心只在领单入口取一次容量，长轮询期间后到的心跳不改变这次快照。
+            let capacity = state
+                .reports
+                .last()
+                .and_then(Option::as_ref)
+                .map(|r| (r.capacity_reason.clone(), r.available_slots));
+            state.capacity_at_claim.push(capacity);
+            let offer = state
+                .match_offers
+                .as_ref()
+                .map(|profile| center_cap(profile, request.free_ram_mb));
+            state.claims.push(request);
+            state.claim_times.push(Instant::now());
+            state.pending_claims += 1;
+            state.peak_claims = state.peak_claims.max(state.pending_claims);
+            let until = Instant::now() + Duration::from_millis(state.poll_ms);
+            loop {
+                let next = state.jobs.iter().position(|job| {
+                    offer.is_none_or(|cap| job.execution_spec.memory_cap_mb <= cap)
+                });
+                if let Some(mut job) = next.and_then(|index| state.jobs.remove(index)) {
+                    state.pending_claims -= 1;
+                    job.lease.expires_at_ms = system_now_ms() + state.lease_ms;
+                    if let Some(cap) = offer {
+                        job.execution_spec.memory_cap_mb = cap;
+                    }
+                    break job.encode();
+                }
+                if Instant::now() >= until {
+                    state.pending_claims -= 1;
+                    return Ok(None);
+                }
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = lock(inner);
+            }
+        }
+        PATH_START => {
+            let lease = StartRequest::decode(body).unwrap().lease;
+            state.started.insert(lease.lease_id.clone());
+            state.starts.push(lease);
+            let delay = state.start_delay;
+            drop(state);
+            thread::sleep(delay);
+            StartResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                expires_at_ms,
+            }
+            .encode()
+        }
+        PATH_RENEW => {
+            let request = RenewRequest::decode(body).unwrap();
+            let started = state.started.contains(&request.lease.lease_id);
+            if !started && request.phase != ExecutionPhase::FetchingDeps {
+                return Err(EdgeErrorCode::NotStarted);
+            }
+            state.renews.push(request.phase);
+            RenewResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                expires_at_ms,
+                cancel: state.cancel,
+            }
+            .encode()
+        }
+        PATH_DECLINE => {
+            let request = DeclineRequest::decode(body).unwrap();
+            if state.started.contains(&request.lease.lease_id) {
+                return Err(EdgeErrorCode::AlreadyStarted);
+            }
+            state.declines.push(request.reason);
+            return Ok(None);
+        }
+        PATH_KPROOF_UPLOAD_TICKET => {
+            let ticket = KproofUploadTicketRequest::decode(body).unwrap();
+            assert!(state.started.contains(&ticket.lease.lease_id));
+            state.r2.ticket(ticket, expires_at_ms).encode()
+        }
+        PATH_KPROOF_UPLOAD_COMPLETE => {
+            let complete = KproofUploadCompleteRequest::decode(body).unwrap();
+            assert!(state.started.contains(&complete.submit.lease.lease_id));
+            state.r2.complete(complete, body)?.encode()
+        }
+        PATH_KPROOF_CHUNK => {
+            let mark = body.windows(2).position(|w| w == b"\r\n").unwrap();
+            let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
+            let request = KproofChunkRequest::decode(&body[at..at + len]).unwrap();
+            assert!(state.started.contains(&request.lease.lease_id));
+            state
+                .chunk_requests
+                .push(request.chunk.as_ref().map(|chunk| chunk.index));
+            if let Some(chunk) = request.chunk {
+                let rest = &body[at + len + 2..];
+                let at = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                // 结尾是 `\r\n`、分隔符、`--\r\n`。
+                let bytes = &rest[at..rest.len() - mark - 6];
+                assert_eq!(
+                    request.kproof.chunk_len(chunk.index),
+                    Some(bytes.len() as u64)
+                );
+                assert_eq!(chunk.sha256, hex::encode(sha2::Sha256::digest(bytes)));
+                if !state.drop_chunks {
+                    state.chunks.insert(chunk.index, bytes.to_vec());
+                }
+            }
+            KproofChunkResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                missing: state.missing(&request.kproof),
+            }
+            .encode()
+        }
+        PATH_SUBMIT_RESULT => {
+            let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let len = body[at..].windows(4).position(|w| w == b"\r\n--").unwrap();
+            let meta = SubmitResultRequest::decode(&body[at..at + len]).unwrap();
+            if !state.started.contains(&meta.lease.lease_id) {
+                return Err(EdgeErrorCode::NotStarted);
+            }
+            let disposition = match meta.result {
+                EdgeResult::OomExceededTier(_) => SubmitDisposition::Escalated,
+                EdgeResult::InfraFault(_) => SubmitDisposition::Requeued,
+                _ => SubmitDisposition::Accepted,
+            };
+            if let EdgeResult::KproofUploaded(report) = &meta.result {
+                if state.too_large_at_submit {
+                    return Err(EdgeErrorCode::PayloadTooLarge);
+                }
+                if report.is_chunked() {
+                    if state.lose_at_submit > 0 {
+                        state.lose_at_submit -= 1;
+                        state.chunks.remove(&0);
+                    }
+                    if !state.missing(report).is_empty() {
+                        return Err(EdgeErrorCode::IncompleteUpload);
+                    }
+                    if state.reject_whole {
+                        state.chunks.clear();
+                        return Err(EdgeErrorCode::InvalidRequest);
+                    }
+                }
+            }
+            state.submissions.push((body.to_vec(), meta));
+            SubmitResultResponse {
+                protocol_version: EDGE_PROTOCOL_VERSION,
+                disposition,
+                retain_kproof_until_ms: None,
+            }
+            .encode()
+        }
+        _ => panic!("unexpected path {path}"),
+    };
+    Ok(Some(encoded.unwrap()))
+}
