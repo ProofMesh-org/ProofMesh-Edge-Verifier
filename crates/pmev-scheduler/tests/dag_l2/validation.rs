@@ -184,10 +184,14 @@ fn chain(length: usize, fan: usize) -> Manifest {
 #[test]
 fn limits_are_exact() {
     assert_eq!(MAX_MANIFEST_BYTES, 2 * 1024 * 1024);
-    assert_eq!(MAX_MODULES, 64);
+    assert_eq!(MAX_USER_MODULES, 64);
+    assert_eq!(MAX_HOST_ANCHOR_MODULES, 1);
+    assert_eq!(MAX_MODULES, 65);
     assert_eq!(MAX_DAG_MODULE_SOURCE_BYTES, 4 * 1024 * 1024);
     assert_eq!(MAX_DEFINITIONS_SOURCE_BYTES, 2 * 1024 * 1024);
-    assert_eq!(MAX_TOTAL_SOURCE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_USER_TOTAL_SOURCE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_HOST_ANCHOR_HEADROOM_BYTES, 64 * 1024);
+    assert_eq!(MAX_TOTAL_SOURCE_BYTES, 16 * 1024 * 1024 + 64 * 1024);
 
     let plan = parse(&chain(MAX_MODULES, MAX_MODULES)).unwrap();
     assert_eq!(plan.modules().next().unwrap().module_name, "Big.M0");
@@ -278,7 +282,8 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
     s.insert(sha(&exact_4m), exact_4m);
     assert_eq!(parse(&m).unwrap().check_sources(&s), Ok(()));
 
-    // 64 modules (1 definitions + 63 proofs) totalling exactly 16 MiB.
+    // 64 user modules (1 definitions + 63 proofs = 16 MiB exact) + 1 Host `PmSeal.Anchor`
+    // seal root module (up to 64 KiB headroom) = 65 modules & 16 MiB + 64 KiB admitted!
     let mut modules = Vec::with_capacity(MAX_MODULES);
     let mut map = BTreeMap::new();
     let defs_src = DEFS.to_owned();
@@ -291,10 +296,11 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
         imports: BTreeSet::from(["Init".into()]),
         signatures: Vec::new(),
     });
-    let remaining = MAX_TOTAL_SOURCE_BYTES - defs_src.len();
-    let proof_count = MAX_MODULES - 1;
-    for idx in 0..proof_count {
-        let target_len = remaining / proof_count + usize::from(idx < remaining % proof_count);
+    let remaining_user = MAX_USER_TOTAL_SOURCE_BYTES - defs_src.len();
+    let user_proof_count = MAX_USER_MODULES - 1;
+    for idx in 0..user_proof_count {
+        let target_len =
+            remaining_user / user_proof_count + usize::from(idx < remaining_user % user_proof_count);
         let name = format!("Gray.P{idx}");
         let sig = format!("theorem {name}.ok : Big.two = 2");
         let head = format!("{sig} := rfl\n");
@@ -315,27 +321,74 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
             signatures: vec![sig],
         });
     }
-    let full_64 = Manifest {
+    assert_eq!(modules.len(), MAX_USER_MODULES);
+    assert_eq!(
+        map.values().map(String::len).sum::<usize>(),
+        MAX_USER_TOTAL_SOURCE_BYTES
+    );
+
+    let anchor_sig = "theorem PmSeal.Anchor.goal : Big.two = 2".to_owned();
+    let anchor_head = format!(
+        "{anchor_sig} := Gray.P{}.ok\n",
+        user_proof_count - 1
+    );
+    let anchor_code = format!(
+        "{anchor_head}{}",
+        " ".repeat(MAX_HOST_ANCHOR_HEADROOM_BYTES - anchor_head.len())
+    );
+    let anchor_sha = sha(&anchor_code);
+    map.insert(anchor_sha.clone(), anchor_code);
+    modules.push(Module {
+        module_name: "PmSeal.Anchor".into(),
+        role: Role::Proof,
+        source_sha256: anchor_sha,
+        deps: vec![
+            "Gray.Defs".to_owned(),
+            format!("Gray.P{}", user_proof_count - 1),
+        ],
+        imports: BTreeSet::from(["Init".into()]),
+        signatures: vec![anchor_sig],
+    });
+    assert_eq!(modules.len(), MAX_MODULES);
+    assert_eq!(
+        map.values().map(String::len).sum::<usize>(),
+        MAX_TOTAL_SOURCE_BYTES
+    );
+
+    let full_65 = Manifest {
         schema_version: 1,
-        root: format!("Gray.P{}", proof_count - 1),
+        root: "PmSeal.Anchor".into(),
         modules,
     };
-    let full_plan = parse(&full_64).unwrap();
+    let full_plan = parse(&full_65).unwrap();
     assert_eq!(full_plan.check_sources(&map), Ok(()));
 
-    // +1 byte pushes total source past 16 MiB.
-    let mut over_16m = full_64.clone();
-    let last = over_16m.modules.last_mut().unwrap();
+    // 66 modules is rejected with ModuleCount.
+    let mut over_66 = full_65.clone();
+    over_66.modules.push(Module {
+        module_name: "PmSeal.Extra".into(),
+        role: Role::Proof,
+        source_sha256: sha("theorem PmSeal.Extra.ok : True := trivial\n"),
+        deps: vec!["PmSeal.Anchor".into()],
+        imports: BTreeSet::from(["Init".into()]),
+        signatures: vec!["theorem PmSeal.Extra.ok : True".into()],
+    });
+    over_66.root = "PmSeal.Extra".into();
+    assert_eq!(parse(&over_66).unwrap_err(), ManifestError::ModuleCount);
+
+    // +1 byte pushes total source past 16 MiB + 64 KiB.
+    let mut over_total = full_65;
+    let last = over_total.modules.last_mut().unwrap();
     let old_code = map.remove(&last.source_sha256).unwrap();
     let bigger = format!("{old_code} ");
     last.source_sha256 = sha(&bigger);
     map.insert(last.source_sha256.clone(), bigger);
     assert_eq!(
-        parse(&over_16m).unwrap().check_sources(&map),
+        parse(&over_total).unwrap().check_sources(&map),
         Err(ManifestError::SourceTooLarge)
     );
 
-    // Pre-deduplication total > 16 MiB via shared source_sha256 is also refused.
+    // Pre-deduplication total > 16 MiB + 64 KiB via shared source_sha256 is also refused.
     let shared_code = format!("-- shared\n{}", " ".repeat(3_500_000));
     let shared_sha = sha(&shared_code);
     let mut shared_map = BTreeMap::from([(sha(DEFS), DEFS.to_owned()), (shared_sha.clone(), shared_code)]);

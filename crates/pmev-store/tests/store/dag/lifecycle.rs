@@ -89,11 +89,23 @@ fn dags_are_bounded() {
     let many = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
     let mut plain = dag("d", &["A"]);
     plain.job = job("d", FORMAL);
+    let exact_max_sources = {
+        let mut list: Vec<String> = (0..4)
+            .map(|i| format!("{i}{}", long(4 * mib - 1)))
+            .collect();
+        list.push(long(64 * 1024));
+        list
+    };
+    let over_max_sources = {
+        let mut list = exact_max_sources.clone();
+        list[4].push('x');
+        list
+    };
     for bad in [
         with(Vec::new(), String::new()),
-        with(many(65), String::new()),
+        with(many(66), String::new()),
         with(vec![long(4 * mib + 1)], String::new()),
-        with(vec![long(4 * mib); 5], String::new()),
+        with(over_max_sources, String::new()),
         with(many(1), long(2 * mib + 1)),
         plain,
     ] {
@@ -107,8 +119,15 @@ fn dags_are_bounded() {
         Err(StoreError::Invalid(_))
     ));
     f.store
-        .enqueue_dag(with(many(64), long(2 * mib)), T0)
+        .enqueue_dag(with(many(65), long(2 * mib)), T0)
         .unwrap();
+    let mut anchored = NewDag {
+        job: dag_job("d-16m-anchor"),
+        sources: exact_max_sources,
+        progress: String::new(),
+    };
+    anchored.progress = "ok".into();
+    f.store.enqueue_dag(anchored, T0).unwrap();
     assert!(matches!(
         f.store.save_dag(LANE, "d", 1, long(2 * mib + 1), T0),
         Err(StoreError::Invalid(_))

@@ -35,7 +35,8 @@ use tokio::time::timeout;
 
 /// Room for the largest manifest and sources, and for escapes in the JSON strings.
 /// Sources made mostly of escaped characters can hit this before their own limit.
-pub const MAX_BODY_BYTES: usize = MAX_MANIFEST_BYTES + MAX_TOTAL_SOURCE_BYTES + (14 << 20);
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const _: () = assert!(MAX_BODY_BYTES >= MAX_MANIFEST_BYTES + MAX_TOTAL_SOURCE_BYTES);
 const SMALL_BODY_BYTES: usize = 64 * 1024;
 /// Bodies held in memory at once.
 const BODIES: usize = 2;
