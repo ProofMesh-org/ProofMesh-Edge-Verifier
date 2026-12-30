@@ -105,6 +105,8 @@ pub struct ModuleDecisionRecord {
     pub delivery: Delivery,
     pub reason: Reason,
     pub missing_zst_bytes: u64,
+    pub missing_raw_bytes: u64,
+    pub decode_raw_bytes: u64,
     /// True when `ArtifactFetchPolicy` selected `CompileFromSource` but safety checks
     /// or protocol ceilings required falling back to `Precompiled`.
     pub fell_back_to_precompiled: bool,
@@ -555,17 +557,7 @@ pub fn plan_dependencies(
             Some(entry) => {
                 let expected_olean = verify_d7_manifest_entry(&entry)?;
                 let pack_cached = module_key64(&pack_ref.bao_root).is_some_and(&worker_has_key);
-                let files = entry
-                    .files
-                    .iter()
-                    .map(|f| {
-                        let cached = pack_cached || worker_has_key(digest_key(f.hash.as_bytes()));
-                        FileCost {
-                            zst_bytes: f.stored_len,
-                            cached,
-                        }
-                    })
-                    .collect();
+                let files = file_costs(&entry, |key| pack_cached || worker_has_key(key));
                 (files, Some(expected_olean))
             }
             None => (Vec::new(), None),
@@ -626,6 +618,8 @@ pub fn plan_dependencies(
             delivery: decision.delivery,
             reason: decision.reason,
             missing_zst_bytes: decision.missing_zst_bytes,
+            missing_raw_bytes: decision.missing_raw_bytes,
+            decode_raw_bytes: decision.decode_raw_bytes,
             fell_back_to_precompiled,
         });
     }
@@ -970,6 +964,20 @@ fn resolve_pack_and_manifest<'a>(
 }
 
 type OwnedOrBorrowedEntry = ModuleEntry;
+
+fn file_costs(entry: &ModuleEntry, cached: impl Fn(u64) -> bool) -> Vec<FileCost> {
+    // Preserve signed order and zero-length followers. The policy charges
+    // each physical frame once, even when its leader is cached.
+    entry
+        .files
+        .iter()
+        .map(|file| FileCost {
+            zst_bytes: file.stored_len,
+            raw_bytes: file.raw_len,
+            cached: cached(digest_key(file.hash.as_bytes())),
+        })
+        .collect()
+}
 
 pub(super) fn verify_d7_manifest_entry(entry: &ModuleEntry) -> Result<String, StrategyBError> {
     let has = |kind| entry.files.iter().any(|f| f.kind == kind);
@@ -2104,6 +2112,50 @@ mod tests {
         bad_sha.modules[0].source_sha256 = Some("f".repeat(64));
         let bad_json = serde_json::to_vec(&bad_sha).unwrap();
         assert!(ModuleIndexCatalog::parse_index_json(&bad_json).is_err());
+    }
+
+    #[test]
+    fn grouped_d7_keeps_private_sidecar_and_bills_a_missing_follower_once() {
+        use pmev_cas::packfile::{Codec, FileEntry, BASE_ALIGN};
+        let mut entry = ModuleEntry {
+            name: "Community.Group".into(),
+            layout: ModuleLayout::WithSidecars,
+            files: FileKind::ALL[..3]
+                .iter()
+                .enumerate()
+                .map(|(i, &kind)| FileEntry {
+                    kind,
+                    codec: if i == 0 {
+                        Codec::OleanzS11
+                    } else {
+                        Codec::OleanzGroupMember
+                    },
+                    offset: 0,
+                    stored_len: if i == 0 { 2048 } else { 0 },
+                    raw_len: 4096,
+                    hash: pmev_cas::Hash::from_bytes([i as u8; 32]),
+                    target_base_addr: BASE_WINDOW.start + i as u64 * BASE_ALIGN,
+                })
+                .collect(),
+        };
+        assert_eq!(
+            verify_d7_manifest_entry(&entry).unwrap(),
+            entry.files[0].hash.to_hex().to_string()
+        );
+        let missing = digest_key(entry.files[2].hash.as_bytes());
+        let costs = file_costs(&entry, |key| key != missing);
+        let decision = ArtifactFetchPolicy::default().decide(
+            &CompileProfile {
+                compile_ms: 1_000,
+                peak_rss_mb: 512,
+            },
+            &costs,
+        );
+        assert_eq!(decision.missing_zst_bytes, 2048);
+        assert_eq!(decision.missing_raw_bytes, 4096);
+        assert_eq!(decision.decode_raw_bytes, 3 * 4096);
+        entry.files.pop();
+        assert!(verify_d7_manifest_entry(&entry).is_err());
     }
 
     #[test]

@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pmev_cas::inflight_gate::InflightRawGate;
 use pmev_cas::local_store::{LocalStore, StoreError};
-use pmev_cas::packfile::TrustRootLedger;
+use pmev_cas::packfile::{TrustRootLedger, UnpackerLimits, MAX_PACK_RAW_LEN};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::NodeProfile;
 use pmev_contract::tier::MemoryTier;
@@ -210,12 +211,27 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
     let profile = profile(config)?;
     let threads = lean_threads(config, profile.cpu_logical_cores);
+    // All job, prewarm and peer-source clones share this gate. Account for
+    // other slots and sample live host/cgroup headroom (including tmpfs).
+    let limits = if config.constrained_unpack {
+        UnpackerLimits::constrained_edge()
+    } else {
+        UnpackerLimits::default()
+    };
+    let slot_share = u64::from(profile.sandbox_cap_ram_mb) * MIB / u64::from(config.slots);
+    let gate = InflightRawGate::with_workspace_limit(limits.max_inflight_raw_bytes, move || {
+        host::host_memory().map_or(0, |memory| memory.sandbox_cap().min(slot_share))
+    });
     let mut engine = LeanEngine::new(
         EngineConfig {
             toolchains,
             store,
             jobs_root: jobs_root(dirs),
-            fetcher: HttpFetcher::new(fetch_config(&client, p2p.keep_packs())),
+            fetcher: HttpFetcher::with_unpack_gate(
+                fetch_config(&client, p2p.keep_packs()),
+                limits,
+                Arc::new(gate),
+            ),
             trust: match &config.pack_trust_root {
                 Some(root) => {
                     let genesis = lean_engine::trust_root(root).map_err(|e| e.to_string())?;
@@ -394,12 +410,24 @@ fn jobs_root(dirs: &Dirs) -> PathBuf {
     dirs.cache.join("jobs")
 }
 
+fn tier_capacities(limit: u64, cold_mib: u32) -> (u64, u64) {
+    // Never let the optional tier crowd out a maximum-size raw pack.
+    let cold = (u64::from(cold_mib) * MIB).min(limit.saturating_sub(MAX_PACK_RAW_LEN));
+    (limit - cold, cold)
+}
+
 /// 上限取配置值与“磁盘剩余空间减去预留”两者中较小的。
 fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
     config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
     let limit = u64::from(config.cache_max_gb) * GIB;
     let open = |capacity| {
-        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
+        let (hot, cold) = tier_capacities(capacity, config.cold_cache_mib);
+        if config.cold_cache_mib == 0 {
+            LocalStore::open(dirs.cache.join("cas"), hot)
+        } else {
+            LocalStore::open_two_tier(dirs.cache.join("cas"), hot, cold)
+        }
+        .map_err(|error| match error {
             StoreError::Locked => "another pmev-worker is using this cache".to_owned(),
             error => format!("cache: {error}"),
         })
@@ -409,6 +437,7 @@ fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
     let room = store
         .usage()
         .used
+        .saturating_add(store.cold_usage().map_or(0, |usage| usage.used))
         .saturating_add(free)
         .saturating_sub(u64::from(config.disk_reserve_gb) * GIB);
     if room >= limit {
@@ -679,16 +708,18 @@ fn upgrade(dirs: &Dirs, config: &Config) -> Outcome {
 fn cache_clean(dirs: &Dirs, config: &Config) -> Outcome {
     let capacity = u64::from(config.cache_max_gb) * GIB;
     let store =
-        LocalStore::open(dirs.cache.join("cas"), capacity).map_err(|error| match error {
-            StoreError::Locked => "stop the running worker first".to_owned(),
-            error => format!("cache: {error}"),
+        LocalStore::open_two_tier(dirs.cache.join("cas"), capacity, u64::MAX).map_err(|error| {
+            match error {
+                StoreError::Locked => "stop the running worker first".to_owned(),
+                error => format!("cache: {error}"),
+            }
         })?;
-    let before = store.usage().used;
+    let before = store.usage().used + store.cold_usage().map_or(0, |u| u.used);
     // The store lock excludes any live worker. Remove abandoned hard links first.
     #[cfg(target_os = "linux")]
     lean_engine::remove_stale_jobs(&jobs_root(dirs))
         .map_err(|error| format!("job directory: {error}"))?;
-    let after = store.shrink_to(0);
+    let after = store.shrink_to(0) + store.shrink_cold_to(0);
     println!("已释放 {} MiB", before.saturating_sub(after) / MIB);
     Ok(())
 }
@@ -823,6 +854,46 @@ mod tests {
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
         assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+    }
+
+    #[test]
+    fn cache_clean_reclaims_cold_frames_even_after_disabling_tiering() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|_| Some(root.path().to_owned())).unwrap();
+        let mut config = Config::parse(
+            br#"{
+            "server_url":"https://e.org","cache_max_gb":4,"disk_reserve_gb":0,
+            "cold_cache_mib":512,"constrained_unpack":true
+        }"#,
+        )
+        .unwrap();
+        assert!(config.constrained_unpack);
+        let store = open_store(&dirs, &config).unwrap();
+        assert_eq!(store.cold_usage().unwrap().capacity, 512 * MIB);
+        let hash = blake3::hash(b"raw");
+        let path = store.put_bytes(hash, b"raw").unwrap().path();
+        let cold = store
+            .root()
+            .join(".cold")
+            .join(format!("{}.pmoz", hash.to_hex()));
+        std::fs::copy(&path, &cold).unwrap();
+        assert!(cache_clean(&dirs, &config).is_err());
+        drop(store);
+        config.cold_cache_mib = 0;
+        cache_clean(&dirs, &config).unwrap();
+        assert!(!cold.exists() && !path.exists());
+        assert!(open_store(&dirs, &config).unwrap().cold_usage().is_none());
+    }
+
+    #[test]
+    fn cold_budget_is_inside_the_disk_ceiling_and_preserves_hot_space() {
+        assert_eq!(
+            tier_capacities(6 * GIB, 512),
+            (6 * GIB - 512 * MIB, 512 * MIB)
+        );
+        assert_eq!(tier_capacities(3 * GIB, u32::MAX), (2 * GIB, GIB));
+        assert_eq!(tier_capacities(GIB, 512), (GIB, 0));
+        assert_eq!(tier_capacities(6 * GIB, 0), (6 * GIB, 0));
     }
 
     #[test]

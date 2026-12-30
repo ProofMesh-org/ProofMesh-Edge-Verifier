@@ -12,10 +12,13 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use blake3::Hash;
 
+use crate::inflight_gate::{GateError, InflightRawGate};
+use crate::local_store::{LocalStore, Pinned, StoreError};
 use crate::oleanz::{
     compress_with_window, compressor, decode_zstd, decompress_group, encode_zstd, DecodeLimits,
     OleanzError, TransformMode, MAX_GROUP_RAW_LEN, MAX_GROUP_SEGS, MAX_ZSTD_WINDOW_LOG,
@@ -60,6 +63,10 @@ pub const DEFAULT_MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppendPackError {
+    #[error(transparent)]
+    Admission(#[from] GateError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
     #[error("appendpack i/o: {0}")]
     Io(#[from] io::Error),
     #[error("invalid frame or index magic")]
@@ -1480,8 +1487,12 @@ impl OleanzAppendPack {
         kind: GroupKind,
         expected: Option<Hash>,
     ) -> Result<DecodedGroup> {
-        let loc = self
-            .index
+        let loc = self.group_location(module, kind)?;
+        self.decode_group_at(module, &loc, expected)
+    }
+
+    fn group_location(&self, module: &str, kind: GroupKind) -> Result<GroupLoc> {
+        self.index
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .modules
@@ -1491,8 +1502,39 @@ impl OleanzAppendPack {
             .ok_or_else(|| AppendPackError::GroupNotFound {
                 module: module.to_owned(),
                 group_kind: kind,
-            })?;
-        self.decode_group_at(module, &loc, expected)
+            })
+    }
+
+    /// Materialize one authenticated group, holding admission through the
+    /// final publication. Distributed callers must first use open_verified
+    /// with the trusted index digest, then supply the independent group key.
+    pub fn hydrate_into_local_store(
+        &self,
+        module: &str,
+        kind: GroupKind,
+        expected: Hash,
+        store: &LocalStore,
+        gate: &InflightRawGate,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Pinned>> {
+        let loc = self.group_location(module, kind)?;
+        let _permit = gate.materialize(loc.raw_bytes, u64::from(loc.comp_len), true, cancel)?;
+        let decoded = self.decode_group_at(module, &loc, Some(expected))?;
+        decoded
+            .members
+            .into_iter()
+            .map(|member| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(GateError::Cancelled.into());
+                }
+                // A same-length hot hit can have changed since the previous
+                // read. Check the pinned generation before reusing it.
+                if let Some(pin) = store.get_verified(&member.hash)? {
+                    return Ok(pin);
+                }
+                Ok(store.put_bytes(member.hash, &member.bytes)?)
+            })
+            .collect()
     }
 
     /// Decode and check the embedded hashes of all groups belonging to `module`
@@ -1675,6 +1717,67 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::oleanz::tests::make_synthetic_olean;
+    #[test]
+    fn hydrate_verified_appendpack_holds_budget_and_publishes_only_trusted_bytes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("local.pmap");
+        let pack = OleanzAppendPack::create(&path, PackLimits::default()).unwrap();
+        let bytes = crate::packfile::testing::valid_olean_region(
+            crate::packfile::BASE_WINDOW.start,
+            1200,
+            None,
+        );
+        let stats = pack
+            .append_module_group_default(
+                "M",
+                GroupKind::Olean,
+                &[GroupMemberInput {
+                    file_kind: FileKind::Olean,
+                    bytes: &bytes,
+                }],
+            )
+            .unwrap();
+        pack.seal_index().unwrap();
+        let digest = pack.index_digest().unwrap();
+        drop(pack);
+        let pack = OleanzAppendPack::open_verified(&path, PackLimits::default(), digest).unwrap();
+        let store = LocalStore::open(dir.path().join("cas"), stats.raw_bytes).unwrap();
+        let gate = InflightRawGate::new(stats.raw_bytes - 1);
+        let hydrate = |key, cancel| {
+            pack.hydrate_into_local_store(
+                "M",
+                GroupKind::Olean,
+                key,
+                &store,
+                &gate,
+                &AtomicBool::new(cancel),
+            )
+        };
+        assert!(matches!(
+            hydrate(stats.key, true),
+            Err(AppendPackError::Admission(GateError::Cancelled))
+        ));
+        assert!(matches!(
+            hydrate(blake3::hash(b"wrong"), false),
+            Err(AppendPackError::HashMismatch)
+        ));
+        assert_eq!(gate.active_workers(), 0);
+        assert_eq!(store.usage().used, 0);
+        let pins = hydrate(stats.key, false).unwrap();
+        assert_eq!(gate.inflight_bytes(), 0);
+        assert_eq!(store.shrink_to(0), stats.raw_bytes);
+        let path = pins[0].path();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(pins);
+        crate::local_store::remove(&path).unwrap();
+        std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+        crate::local_store::set_read_only(&path).unwrap();
+        let repaired = hydrate(stats.key, false).unwrap();
+        assert_eq!(std::fs::read(repaired[0].path()).unwrap(), bytes);
+        drop(repaired);
+        assert_eq!(store.shrink_to(0), 0);
+    }
+
     #[test]
     fn oleanz_s4_and_s11_multi_module_roundtrip_and_sealed_open() {
         let dir = tempdir().unwrap();

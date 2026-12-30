@@ -30,6 +30,8 @@ pub const MAX_TRUST_ROOT_LEN: usize = 8192;
 pub const MAX_LCAS_LEN: u64 = 512 * 1024 * 1024;
 /// 单个文件解压后的上限。
 pub const MAX_FILE_LEN: u64 = 256 * 1024 * 1024;
+/// 单个模块同族存储组（`.olean*` 或 `.ir*`）解压后的总上限。
+pub const MAX_GROUP_RAW_LEN: u64 = crate::oleanz::MAX_GROUP_RAW_LEN;
 /// 一个包全部文件解压后的总上限。
 pub const MAX_PACK_RAW_LEN: u64 = 2 * 1024 * 1024 * 1024;
 /// x86_64 与 39-bit ARM64 共有的虚存窗。
@@ -38,8 +40,10 @@ pub const BASE_WINDOW: Range<u64> = 0x10_0000_0000..0x70_0000_0000;
 pub const BASE_ALIGN: u64 = 64 * 1024;
 
 const TOC_MAGIC: [u8; 8] = *b"PMLTOC\0\x01";
+const TOC_MAGIC_V2: [u8; 8] = *b"PMLTOC\0\x02";
 const ROOT_MAGIC: [u8; 8] = *b"PMROOT\0\x01";
 const TOC_DOMAIN: &[u8] = b"pmev-ltoc-v1\n";
+const TOC_DOMAIN_V2: &[u8] = b"pmev-ltoc-v2\n";
 const ROOT_DOMAIN: &[u8] = b"pmev-trust-root-v1\n";
 const MAX_KEYS: usize = 16;
 /// 无论信任根怎么写，扩展密钥都不得签发的命名空间。
@@ -75,6 +79,10 @@ pub enum PackError {
     Signing(&'static str),
     #[error("zstd: {0}")]
     Zstd(#[source] io::Error),
+    #[error("oleanz: {0}")]
+    Oleanz(#[from] crate::oleanz::OleanzError),
+    #[error("unpack limit exceeded: {0}")]
+    LimitExceeded(&'static str),
     #[error(transparent)]
     Bao(#[from] BaoError),
 }
@@ -470,8 +478,8 @@ impl TrustStore {
     pub(crate) fn open_manifest(&self, signed: &[u8]) -> Result<VerifiedManifest, PackError> {
         #[cfg(test)]
         testing::MANIFEST_CHECKS.with(|calls| calls.set(calls.get() + 1));
-        let (signatures, body) = open_envelope(TOC_MAGIC, signed, MAX_TOC_LEN)?;
-        let message = [TOC_DOMAIN, body].concat();
+        let (signatures, body, domain, is_v2) = open_toc_envelope(signed)?;
+        let message = [domain, body].concat();
         let root = &self.root;
         let base = count_valid(&root.base, &message, &signatures);
         let is_base = base >= usize::from(root.spec.base_threshold);
@@ -479,7 +487,7 @@ impl TrustStore {
             let extension = count_valid(&root.extension, &message, &signatures);
             require(base + extension, root.spec.extension_threshold)?;
         }
-        let manifest = Manifest::decode(body)?;
+        let manifest = Manifest::decode_for_version(body, is_v2)?;
         if !is_base {
             if let Some(module) = manifest.modules.iter().find(|m| root.is_reserved(&m.name)) {
                 return Err(PackError::OutOfScope(module.name.clone()));
@@ -489,12 +497,25 @@ impl TrustStore {
     }
 }
 
+type TocEnvelope<'a> = (Vec<SignatureRecord>, &'a [u8], &'static [u8], bool);
+
+pub(crate) fn open_toc_envelope(bytes: &[u8]) -> Result<TocEnvelope<'_>, PackError> {
+    if bytes.starts_with(&TOC_MAGIC_V2) {
+        let (signatures, body) = open_envelope(TOC_MAGIC_V2, bytes, MAX_TOC_LEN)?;
+        Ok((signatures, body, TOC_DOMAIN_V2, true))
+    } else {
+        let (signatures, body) = open_envelope(TOC_MAGIC, bytes, MAX_TOC_LEN)?;
+        Ok((signatures, body, TOC_DOMAIN, false))
+    }
+}
+
 #[cfg(any(test, feature = "publisher"))]
 pub fn sign_manifest(
     manifest: &Manifest,
     keys: &[ed25519_dalek::SigningKey],
 ) -> Result<Vec<u8>, PackError> {
-    seal_envelope(TOC_MAGIC, TOC_DOMAIN, &manifest.encode(), MAX_TOC_LEN, keys)
+    let (magic, domain) = manifest.toc_envelope_spec();
+    seal_envelope(magic, domain, &manifest.encode(), MAX_TOC_LEN, keys)
 }
 
 #[cfg(any(test, feature = "publisher"))]
@@ -541,6 +562,14 @@ impl FileKind {
             Self::IrSig => ".ir.sig",
         }
     }
+
+    /// 压缩区域家族：`0` = `.olean*` 三件套，`1` = `.ir`/`.ir.sig` 对。
+    pub(crate) fn family(self) -> u8 {
+        match self {
+            Self::Olean | Self::OleanServer | Self::OleanPrivate => 0,
+            Self::Ir | Self::IrSig => 1,
+        }
+    }
 }
 
 /// 模块是否带 `.olean.server` 与 `.olean.private`。
@@ -557,6 +586,26 @@ pub enum Codec {
     Raw,
     Zstd,
     ZstdDictionary,
+    /// 模块同族 `PMOZ\x01` 结构化压缩领队帧（S11 模式），覆盖本文件及紧随其后的同族成员。
+    OleanzS11,
+    /// 模块同族 `PMOZ\x01` 结构化压缩领队帧（S4 模式，解压更快）。
+    OleanzS4,
+    /// 打包在前驱 `OleanzS11`/`OleanzS4` 领队帧内的同族成员文件（`stored_len == 0`）。
+    OleanzGroupMember,
+}
+
+impl Codec {
+    pub fn is_oleanz_leader(self) -> bool {
+        matches!(self, Self::OleanzS11 | Self::OleanzS4)
+    }
+
+    pub fn oleanz_mode(self) -> Option<crate::oleanz::TransformMode> {
+        match self {
+            Self::OleanzS11 => Some(crate::oleanz::TransformMode::S11),
+            Self::OleanzS4 => Some(crate::oleanz::TransformMode::S4),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,6 +639,24 @@ impl ModuleEntry {
     /// 文件在 `LEAN_PATH` 下的相对路径，用 `/` 分隔。
     pub fn relative_path(&self, kind: FileKind) -> String {
         format!("{}{}", self.name.replace('.', "/"), kind.extension())
+    }
+
+    /// 按 `.lcas` 物理存储帧分组：单文件编码各自成组，`OleanzS11`/`OleanzS4` 领队与其紧随的
+    /// 同族 `OleanzGroupMember` 共享同一帧。
+    pub fn storage_groups(&self) -> Vec<&[FileEntry]> {
+        let mut groups = Vec::with_capacity(self.files.len());
+        let mut i = 0;
+        while i < self.files.len() {
+            let start = i;
+            i += 1;
+            if self.files[start].codec.is_oleanz_leader() {
+                while i < self.files.len() && self.files[i].codec == Codec::OleanzGroupMember {
+                    i += 1;
+                }
+            }
+            groups.push(&self.files[start..i]);
+        }
+        groups
     }
 }
 
@@ -658,8 +725,8 @@ impl Manifest {
 
     /// 打包端与解析端共用的完整不变量检查。
     fn validate(&self) -> Result<(), PackError> {
-        if !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
-            return Err(Malformed("bad pack id or toolchain"));
+        if self.epoch == 0 || !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
+            return Err(Malformed("bad epoch, pack id or toolchain"));
         }
         if self.lcas_len == 0 || self.lcas_len > MAX_LCAS_LEN {
             return Err(Malformed("bad pack length"));
@@ -695,42 +762,78 @@ impl Manifest {
             if !has(FileKind::Olean) || sidecars != expected {
                 return Err(Malformed("module files do not match its layout"));
             }
-            for file in &module.files {
-                // 偏移必须恰好是上一个文件之后的下一页，因此不会重叠，也藏不进多余内容。
-                if file.offset != next_offset {
-                    return Err(Malformed("file offset is not the next page"));
+            // Validate each physical frame once. A structured frame must
+            // cover its entire contiguous family in signed order.
+            let mut idx = 0;
+            while idx < module.files.len() {
+                let leader = &module.files[idx];
+                if leader.offset != next_offset || leader.stored_len == 0 {
+                    return Err(Malformed("invalid frame offset or length"));
                 }
-                if file.stored_len == 0 || file.raw_len == 0 || file.raw_len > MAX_FILE_LEN {
-                    return Err(Malformed("bad file length"));
+                let count = if leader.codec.is_oleanz_leader() {
+                    let family = leader.kind.family();
+                    if idx > 0 && module.files[idx - 1].kind.family() == family {
+                        return Err(Malformed("partial oleanz family group"));
+                    }
+                    module.files[idx..]
+                        .iter()
+                        .take_while(|f| f.kind.family() == family)
+                        .count()
+                } else {
+                    1
+                };
+                if count > crate::oleanz::MAX_GROUP_SEGS {
+                    return Err(Malformed("oleanz group has too many members"));
                 }
-                let length_ok = match file.codec {
-                    Codec::Raw => file.stored_len == file.raw_len,
-                    Codec::Zstd | Codec::ZstdDictionary => file.stored_len < file.raw_len,
+                let mut group_raw = 0u64;
+                for (pos, file) in module.files[idx..idx + count].iter().enumerate() {
+                    if pos > 0
+                        && (file.codec != Codec::OleanzGroupMember
+                            || file.offset != leader.offset
+                            || file.stored_len != 0)
+                    {
+                        return Err(Malformed("bad oleanz group member layout"));
+                    }
+                    if file.raw_len == 0 || file.raw_len > MAX_FILE_LEN {
+                        return Err(Malformed("bad file length"));
+                    }
+                    group_raw = group_raw
+                        .checked_add(file.raw_len)
+                        .filter(|&n| n <= MAX_GROUP_RAW_LEN)
+                        .ok_or(Malformed("group expands beyond the limit"))?;
+                    let base = file.target_base_addr;
+                    if !BASE_WINDOW.contains(&base)
+                        || file.raw_len > BASE_WINDOW.end - base
+                        || base % BASE_ALIGN != 0
+                    {
+                        return Err(Malformed("base address outside the shared window"));
+                    }
+                    slots.push((base, base + file.raw_len));
+                }
+                let length_ok = match leader.codec {
+                    Codec::Raw => leader.stored_len == group_raw,
+                    Codec::OleanzGroupMember => {
+                        return Err(Malformed("orphan oleanz group member"))
+                    }
+                    Codec::ZstdDictionary if self.dictionary.is_none() => {
+                        return Err(Malformed("file needs a dictionary the pack lacks"))
+                    }
+                    _ => leader.stored_len < group_raw,
                 };
                 if !length_ok {
                     return Err(Malformed("stored length does not fit the codec"));
                 }
-                if file.codec == Codec::ZstdDictionary && self.dictionary.is_none() {
-                    return Err(Malformed("file needs a dictionary the pack lacks"));
-                }
-                // 两项均不超过 MAX_LCAS_LEN 与 MAX_FILE_LEN，加法不会溢出。
-                let end = file.offset + file.stored_len;
-                if end > self.lcas_len {
-                    return Err(Malformed("file extends past the pack"));
-                }
+                raw_total = raw_total
+                    .checked_add(group_raw)
+                    .filter(|&n| n <= MAX_PACK_RAW_LEN)
+                    .ok_or(Malformed("pack expands beyond the limit"))?;
+                let end = leader
+                    .offset
+                    .checked_add(leader.stored_len)
+                    .filter(|&n| n <= self.lcas_len)
+                    .ok_or(Malformed("file extends past the pack"))?;
                 next_offset = end.next_multiple_of(PAGE);
-                raw_total += file.raw_len;
-                if raw_total > MAX_PACK_RAW_LEN {
-                    return Err(Malformed("pack expands beyond the limit"));
-                }
-                let base = file.target_base_addr;
-                let in_window = BASE_WINDOW.contains(&base)
-                    && file.raw_len <= BASE_WINDOW.end - base
-                    && base % BASE_ALIGN == 0;
-                if !in_window {
-                    return Err(Malformed("base address outside the shared window"));
-                }
-                slots.push((base, base + file.raw_len));
+                idx += count;
             }
         }
         if next_offset != self.lcas_len {
@@ -783,6 +886,9 @@ impl Manifest {
                     Codec::Raw => 0,
                     Codec::Zstd => 1,
                     Codec::ZstdDictionary => 2,
+                    Codec::OleanzS11 => 3,
+                    Codec::OleanzS4 => 4,
+                    Codec::OleanzGroupMember => 5,
                 });
                 out.extend_from_slice(&file.offset.to_le_bytes());
                 out.extend_from_slice(&file.stored_len.to_le_bytes());
@@ -794,10 +900,39 @@ impl Manifest {
         out
     }
 
+    /// 清单是否使用了 `Oleanz*` 模块组帧编解码（决定信封使用 `.ltoc` v2 还是 v1）。
+    pub fn uses_oleanz(&self) -> bool {
+        self.modules
+            .iter()
+            .flat_map(|m| &m.files)
+            .any(|f| f.codec.is_oleanz_leader())
+    }
+
+    #[cfg(any(test, feature = "publisher"))]
+    pub(crate) fn toc_envelope_spec(&self) -> ([u8; 8], &'static [u8]) {
+        if self.uses_oleanz() {
+            (TOC_MAGIC_V2, TOC_DOMAIN_V2)
+        } else {
+            (TOC_MAGIC, TOC_DOMAIN)
+        }
+    }
+
     /// 不验签直接解析已签名的清单，只能用于统计，不得据此信任内容。
     pub(crate) fn decode_unverified(signed: &[u8]) -> Result<Self, PackError> {
-        let (_, body) = open_envelope(TOC_MAGIC, signed, MAX_TOC_LEN)?;
-        Self::decode(body)
+        let (_, body, _, is_v2) = open_toc_envelope(signed)?;
+        Self::decode_for_version(body, is_v2)
+    }
+
+    pub(crate) fn decode_for_version(body: &[u8], is_v2: bool) -> Result<Self, PackError> {
+        let manifest = Self::decode(body)?;
+        if manifest.uses_oleanz() != is_v2 {
+            return Err(Malformed(if is_v2 {
+                "ltoc v2 requires at least one oleanz frame"
+            } else {
+                "oleanz codec requires ltoc v2"
+            }));
+        }
+        Ok(manifest)
     }
 
     fn decode(body: &[u8]) -> Result<Self, PackError> {
@@ -845,6 +980,9 @@ impl Manifest {
                         0 => Codec::Raw,
                         1 => Codec::Zstd,
                         2 => Codec::ZstdDictionary,
+                        3 => Codec::OleanzS11,
+                        4 => Codec::OleanzS4,
+                        5 => Codec::OleanzGroupMember,
                         _ => return Err(Malformed("bad codec")),
                     },
                     offset: reader.u64()?,
@@ -949,13 +1087,50 @@ fn header_base_addr(data: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
-/// 按给定的拓扑序打包。相同输入与 zstd 版本得到相同字节。
+/// 打包时选择的压缩后端。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackCompression {
+    /// 逐文件 zstd（或带共享字典的 zstd），不可压缩时回退 raw；产物使用 `.ltoc` v1。
+    Zstd,
+    /// 同族模块组帧 `PMOZ\x01`（`OleanzS11`）+ O(1) 结构预筛与自动回退；含 oleanz 帧时自动升级 `.ltoc` v2。
+    OleanzS11,
+    /// 同族模块组帧 `PMOZ\x01`（`OleanzS4`，更快解压）+ O(1) 结构预筛与自动回退；含 oleanz 帧时自动升级 `.ltoc` v2。
+    OleanzS4,
+}
+
+/// 将存储组内的文件索引重排为 Lean 指针依赖序：
+/// - `[Olean, OleanServer, OleanPrivate]` 原本即满足依赖序 `[0, 1, 2]`；
+/// - `[Ir, IrSig]` 在清单中 `.ir` 在前而指针指向 `.ir.sig`，帧内按 `[IrSig, Ir]`（`[1, 0]`）编码。
+pub(crate) fn oleanz_dep_order(kinds: &[FileKind]) -> Vec<usize> {
+    if kinds == [FileKind::Ir, FileKind::IrSig] {
+        vec![1, 0]
+    } else {
+        (0..kinds.len()).collect()
+    }
+}
+
+/// 按给定的拓扑序打包（默认逐文件 zstd，产出 `.ltoc` v1）。相同输入与 zstd 版本得到相同字节。
 pub fn build_pack(
     spec: &PackSpec<'_>,
     modules: &[ModuleInput<'_>],
     dictionary: Option<&Dictionary>,
 ) -> Result<BuiltPack, PackError> {
-    let (mut compressor, codec) = match dictionary {
+    build_pack_with_compression(spec, modules, dictionary, PackCompression::Zstd)
+}
+
+/// 按给定的拓扑序与压缩后端打包。
+///
+/// 当 `compression` 为 [`PackCompression::OleanzS11`] 或 [`PackCompression::OleanzS4`] 时，
+/// 对每个模块的 `.olean*` 与 `.ir*` 家族分别尝试结构化组帧；若触发 O(1) 预筛
+/// (`(MPZ + ScalarArray) > 50%` 或 `< 1 KiB`)、遇到未来版本格式漂移、或压缩后未明显优于
+/// 逐文件 zstd（仅压缩比低于 2x 时比较），则确定性降级为逐文件 zstd/raw。
+pub fn build_pack_with_compression(
+    spec: &PackSpec<'_>,
+    modules: &[ModuleInput<'_>],
+    dictionary: Option<&Dictionary>,
+    compression: PackCompression,
+) -> Result<BuiltPack, PackError> {
+    let (mut compressor, fallback_codec) = match dictionary {
         Some(dictionary) => (
             zstd::bulk::Compressor::with_dictionary(spec.zstd_level, &dictionary.bytes),
             Codec::ZstdDictionary,
@@ -967,33 +1142,108 @@ pub fn build_pack(
         .map_err(|error| PackError::Zstd(io::Error::new(error.kind(), error.to_string())))?;
     let mut lcas: Vec<u8> = Vec::new();
     let mut entries = Vec::with_capacity(modules.len());
+    let oleanz_cfg = match compression {
+        PackCompression::Zstd => None,
+        PackCompression::OleanzS11 => Some((Codec::OleanzS11, crate::oleanz::TransformMode::S11)),
+        PackCompression::OleanzS4 => Some((Codec::OleanzS4, crate::oleanz::TransformMode::S4)),
+    };
+
     for module in modules {
         let mut files = Vec::with_capacity(module.files.len());
-        for file in &module.files {
-            if file.data.len() as u64 > MAX_FILE_LEN {
-                return Err(Malformed("bad file length"));
+        if !module
+            .files
+            .windows(2)
+            .all(|pair| pair[0].kind < pair[1].kind)
+        {
+            return Err(Malformed("module files out of order"));
+        }
+        for group in module
+            .files
+            .chunk_by(|a, b| a.kind.family() == b.kind.family())
+        {
+            let mut bases = Vec::with_capacity(group.len());
+            let mut group_raw = 0u64;
+            for file in group {
+                if file.data.len() as u64 > MAX_FILE_LEN {
+                    return Err(Malformed("bad file length"));
+                }
+                let base = header_base_addr(file.data)
+                    .ok_or(Malformed("file has no Lean object header"))?;
+                bases.push(base);
+                group_raw = group_raw
+                    .checked_add(file.data.len() as u64)
+                    .ok_or(Malformed("group expands beyond the limit"))?;
             }
-            let target_base_addr =
-                header_base_addr(file.data).ok_or(Malformed("file has no Lean object header"))?;
-            let compressed = compressor.compress(file.data).map_err(PackError::Zstd)?;
-            let (codec, stored) = if compressed.len() < file.data.len() {
-                (codec, compressed.as_slice())
-            } else {
-                (Codec::Raw, file.data)
-            };
-            files.push(FileEntry {
-                kind: file.kind,
-                codec,
-                offset: lcas.len() as u64,
-                stored_len: stored.len() as u64,
-                raw_len: file.data.len() as u64,
-                hash: blake3::hash(file.data),
-                target_base_addr,
-            });
-            lcas.extend_from_slice(stored);
-            lcas.resize(lcas.len().next_multiple_of(PAGE as usize), 0);
-            if lcas.len() as u64 > MAX_LCAS_LEN {
-                return Err(Malformed("bad pack length"));
+            if let Some((leader_codec, mode)) =
+                oleanz_cfg.filter(|_| group_raw <= MAX_GROUP_RAW_LEN)
+            {
+                let kinds: Vec<FileKind> = group.iter().map(|f| f.kind).collect();
+                let order = oleanz_dep_order(&kinds);
+                let ordered_segs: Vec<&[u8]> = order.iter().map(|&i| group[i].data).collect();
+                if let Some(frame) =
+                    crate::oleanz::compress_group(&ordered_segs, &[], mode, spec.zstd_level, true)?
+                {
+                    let frame_len = frame.len() as u64;
+                    let mut use_oleanz = frame_len < group_raw;
+                    // 若 oleanz 压缩比低于 2x，额外核对逐文件 zstd，保证单调不劣化。
+                    if use_oleanz && frame_len.saturating_mul(2) > group_raw {
+                        let mut zstd_total = 0u64;
+                        for file in group {
+                            let c = compressor.compress(file.data).map_err(PackError::Zstd)?;
+                            zstd_total =
+                                zstd_total.saturating_add(c.len().min(file.data.len()) as u64);
+                        }
+                        use_oleanz = frame_len < zstd_total;
+                    }
+                    if use_oleanz {
+                        let offset = lcas.len() as u64;
+                        for (pos, (file, &target_base_addr)) in group.iter().zip(&bases).enumerate()
+                        {
+                            files.push(FileEntry {
+                                kind: file.kind,
+                                codec: if pos == 0 {
+                                    leader_codec
+                                } else {
+                                    Codec::OleanzGroupMember
+                                },
+                                offset,
+                                stored_len: if pos == 0 { frame_len } else { 0 },
+                                raw_len: file.data.len() as u64,
+                                hash: blake3::hash(file.data),
+                                target_base_addr,
+                            });
+                        }
+                        lcas.extend_from_slice(&frame);
+                        lcas.resize(lcas.len().next_multiple_of(PAGE as usize), 0);
+                        if lcas.len() as u64 > MAX_LCAS_LEN {
+                            return Err(Malformed("bad pack length"));
+                        }
+                        continue;
+                    }
+                }
+            }
+            // 回退：本族各文件走逐文件 zstd/raw。
+            for (file, &target_base_addr) in group.iter().zip(&bases) {
+                let compressed = compressor.compress(file.data).map_err(PackError::Zstd)?;
+                let (codec, stored) = if compressed.len() < file.data.len() {
+                    (fallback_codec, compressed.as_slice())
+                } else {
+                    (Codec::Raw, file.data)
+                };
+                files.push(FileEntry {
+                    kind: file.kind,
+                    codec,
+                    offset: lcas.len() as u64,
+                    stored_len: stored.len() as u64,
+                    raw_len: file.data.len() as u64,
+                    hash: blake3::hash(file.data),
+                    target_base_addr,
+                });
+                lcas.extend_from_slice(stored);
+                lcas.resize(lcas.len().next_multiple_of(PAGE as usize), 0);
+                if lcas.len() as u64 > MAX_LCAS_LEN {
+                    return Err(Malformed("bad pack length"));
+                }
             }
         }
         entries.push(ModuleEntry {
@@ -1051,9 +1301,47 @@ pub fn plan_packs(module_lens: &[u64], max_len: u64) -> Vec<Range<usize>> {
 
 // ---------------------------------------------------------------- 解包
 
+/// 解包器内存与防炸弹配额（解包前基于签名清单的 `raw_len` 严格准入）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnpackerLimits {
+    /// 允许解压的单个文件原始上限（默认 [`MAX_FILE_LEN`] = 256 MiB）。
+    pub max_file_len: u64,
+    /// 允许解压的单个存储组总原始上限（默认 [`MAX_GROUP_RAW_LEN`] = 256 MiB）。
+    pub max_group_raw_len: u64,
+    /// 允许的 zstd 最大解码窗口对数（默认 24 = 16 MiB）。
+    pub max_zstd_window_log: u32,
+    /// 创建共享准入门时的建议并发原始字节上限。
+    pub max_inflight_raw_bytes: u64,
+}
+
+impl Default for UnpackerLimits {
+    fn default() -> Self {
+        Self {
+            max_file_len: MAX_FILE_LEN,
+            max_group_raw_len: MAX_GROUP_RAW_LEN,
+            max_zstd_window_log: crate::oleanz::MAX_ZSTD_WINDOW_LOG,
+            max_inflight_raw_bytes: crate::inflight_gate::DEFAULT_MAX_INFLIGHT_RAW_BYTES,
+        }
+    }
+}
+
+impl UnpackerLimits {
+    /// 4–6 GiB 低内存边缘节点推荐配额：限制单文件 256 MiB / 单组 256 MiB / 并发在途 128 MiB，
+    /// 防止 2x–3.4x 解压尖峰 OOM。
+    pub const fn constrained_edge() -> Self {
+        Self {
+            max_file_len: 256 * 1024 * 1024,
+            max_group_raw_len: MAX_GROUP_RAW_LEN,
+            max_zstd_window_log: crate::oleanz::MAX_ZSTD_WINDOW_LOG,
+            max_inflight_raw_bytes: crate::inflight_gate::CONSTRAINED_EDGE_MAX_INFLIGHT_RAW_BYTES,
+        }
+    }
+}
+
 /// 从已通过 bao 校验的 `.lcas` 片段中还原文件。
 pub struct Unpacker {
     lcas_root: Hash,
+    limits: UnpackerLimits,
     plain: zstd::bulk::Decompressor<'static>,
     with_dictionary: Option<zstd::bulk::Decompressor<'static>>,
 }
@@ -1063,11 +1351,28 @@ impl Unpacker {
         manifest: &VerifiedManifest,
         dictionary: Option<&Dictionary>,
     ) -> Result<Self, PackError> {
+        Self::with_limits(manifest, dictionary, UnpackerLimits::default())
+    }
+
+    pub fn with_limits(
+        manifest: &VerifiedManifest,
+        dictionary: Option<&Dictionary>,
+        limits: UnpackerLimits,
+    ) -> Result<Self, PackError> {
         if manifest.dictionary.map(|d| d.hash) != dictionary.map(|d| d.hash) {
             return Err(PackError::WrongDictionary);
         }
+        Self::from_root_with_limits(manifest.lcas_root, dictionary, limits)
+    }
+
+    pub(crate) fn from_root_with_limits(
+        lcas_root: Hash,
+        dictionary: Option<&Dictionary>,
+        limits: UnpackerLimits,
+    ) -> Result<Self, PackError> {
         Ok(Self {
-            lcas_root: manifest.lcas_root,
+            lcas_root,
+            limits,
             plain: zstd::bulk::Decompressor::new().map_err(PackError::Zstd)?,
             with_dictionary: dictionary
                 .map(|d| zstd::bulk::Decompressor::with_dictionary(&d.bytes))
@@ -1076,12 +1381,110 @@ impl Unpacker {
         })
     }
 
+    /// 解包 [`ModuleEntry::storage_groups`] 返回的整个存储组（1..=3 个文件）。
+    ///
+    /// - 对单文件编码（`Raw`/`Zstd`/`ZstdDictionary`）直接还原单个文件；
+    /// - 对 `OleanzS11`/`OleanzS4` 领队组帧，先依据签名清单校验每个成员的 `raw_len` 配额，
+    ///   按依赖序解码 `PMOZ\x01`，再对**每一个输出成员**分别核对精确长度与 BLAKE3 哈希。
+    pub fn extract_group(
+        &mut self,
+        group: &[FileEntry],
+        range: &VerifiedRange,
+    ) -> Result<Vec<Vec<u8>>, PackError> {
+        let Some(leader) = group.first() else {
+            return Err(Malformed("empty storage group"));
+        };
+        if !leader.codec.is_oleanz_leader() {
+            if group.len() != 1 {
+                return Err(Malformed("non-oleanz group must contain one file"));
+            }
+            return Ok(vec![self.extract(leader, range)?]);
+        }
+        if range.root() != self.lcas_root {
+            return Err(PackError::Mismatch("bao_root"));
+        }
+        if group.len() > crate::oleanz::MAX_GROUP_SEGS
+            || !group.windows(2).all(|w| w[0].kind < w[1].kind)
+        {
+            return Err(Malformed("bad oleanz group size or order"));
+        }
+        let family = leader.kind.family();
+        let mut group_raw = 0u64;
+        for (pos, entry) in group.iter().enumerate() {
+            if pos > 0
+                && (entry.codec != Codec::OleanzGroupMember
+                    || entry.kind.family() != family
+                    || entry.offset != leader.offset
+                    || entry.stored_len != 0)
+            {
+                return Err(Malformed("bad oleanz group member layout"));
+            }
+            if entry.raw_len == 0 || entry.raw_len > MAX_FILE_LEN {
+                return Err(Malformed("bad file length"));
+            }
+            if entry.raw_len > self.limits.max_file_len {
+                return Err(PackError::LimitExceeded("file exceeds unpacker limit"));
+            }
+            group_raw = group_raw
+                .checked_add(entry.raw_len)
+                .ok_or(PackError::LimitExceeded("group exceeds unpacker limit"))?;
+            if group_raw > self.limits.max_group_raw_len.min(MAX_GROUP_RAW_LEN) {
+                return Err(PackError::LimitExceeded("group exceeds unpacker limit"));
+            }
+        }
+        let stored = range
+            .slice(leader.stored_range())
+            .ok_or(PackError::NotCovered)?;
+        let kinds: Vec<FileKind> = group.iter().map(|f| f.kind).collect();
+        let order = oleanz_dep_order(&kinds);
+        let expected_lens: Vec<u64> = order.iter().map(|&i| group[i].raw_len).collect();
+        let mode = leader.codec.oleanz_mode();
+        let decoded_dep = crate::oleanz::decompress_group(
+            stored,
+            mode,
+            Some(&expected_lens),
+            &[],
+            crate::oleanz::DecodeLimits {
+                max_segment_bytes: self.limits.max_file_len,
+                max_group_bytes: self.limits.max_group_raw_len,
+                max_window_log: self.limits.max_zstd_window_log,
+            },
+        )?;
+        let mut outputs: Vec<Option<Vec<u8>>> = (0..group.len()).map(|_| None).collect();
+        for (dep_pos, bytes) in decoded_dep.into_iter().enumerate() {
+            outputs[order[dep_pos]] = Some(bytes);
+        }
+        let mut result = Vec::with_capacity(group.len());
+        for (entry, maybe_bytes) in group.iter().zip(outputs) {
+            let data = maybe_bytes.ok_or(PackError::ContentMismatch)?;
+            if data.len() as u64 != entry.raw_len
+                || header_base_addr(&data) != Some(entry.target_base_addr)
+                || blake3::hash(&data) != entry.hash
+            {
+                return Err(PackError::ContentMismatch);
+            }
+            result.push(data);
+        }
+        Ok(result)
+    }
+
     /// 输出缓冲区以清单中的 `raw_len` 为上限，返回前再核对内容哈希。
     pub fn extract(
         &mut self,
         file: &FileEntry,
         range: &VerifiedRange,
     ) -> Result<Vec<u8>, PackError> {
+        if file.codec == Codec::OleanzGroupMember {
+            return Err(Malformed(
+                "oleanz group member must be extracted via extract_group",
+            ));
+        }
+        if file.codec.is_oleanz_leader() {
+            return self
+                .extract_group(std::slice::from_ref(file), range)?
+                .pop()
+                .ok_or(Malformed("single-file oleanz group yielded empty output"));
+        }
         if range.root() != self.lcas_root {
             return Err(PackError::Mismatch("bao_root"));
         }
@@ -1090,6 +1493,9 @@ impl Unpacker {
             .ok_or(PackError::NotCovered)?;
         if file.raw_len > MAX_FILE_LEN {
             return Err(Malformed("bad file length"));
+        }
+        if file.raw_len > self.limits.max_file_len {
+            return Err(PackError::LimitExceeded("file exceeds unpacker limit"));
         }
         let capacity = file.raw_len as usize;
         let data = match file.codec {
@@ -1104,8 +1510,12 @@ impl Unpacker {
                 .ok_or(PackError::WrongDictionary)?
                 .decompress(stored, capacity)
                 .map_err(PackError::Zstd)?,
+            Codec::OleanzS11 | Codec::OleanzS4 | Codec::OleanzGroupMember => unreachable!(),
         };
-        if data.len() != capacity || blake3::hash(&data) != file.hash {
+        if data.len() != capacity
+            || header_base_addr(&data) != Some(file.target_base_addr)
+            || blake3::hash(&data) != file.hash
+        {
             return Err(PackError::ContentMismatch);
         }
         Ok(data)
@@ -1155,6 +1565,29 @@ pub(crate) mod testing {
         }
         data.truncate(len);
         data
+    }
+
+    /// 构造合法的 Lean 4 v2 compacted region（含链表式构造子与指向 `ext_ptr` 的跨段引用）。
+    pub fn valid_olean_region(base: u64, n_ctors: usize, ext_ptr: Option<u64>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"olean\x02\x01");
+        out.resize(80, 0);
+        out.extend_from_slice(&base.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut prev = ext_ptr.unwrap_or(1);
+        for i in 0..n_ctors {
+            let at = out.len();
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.push(2);
+            out.push(5);
+            out.extend_from_slice(&prev.to_le_bytes());
+            out.extend_from_slice(&(((i as u64 & 7) << 1) | 1).to_le_bytes());
+            out.extend_from_slice(&((i as u64).wrapping_mul(0x9e37_79b9)).to_le_bytes());
+            prev = base + at as u64;
+        }
+        out[88..96].copy_from_slice(&prev.to_le_bytes());
+        out
     }
 
     pub struct Module {
@@ -1791,6 +2224,322 @@ mod tests {
         );
         assert_eq!(plan_packs(&[u64::MAX, u64::MAX], u64::MAX), [0..1, 1..2]);
         assert!(plan_packs(&[], 6).is_empty());
+    }
+
+    #[test]
+    fn dual_stack_golden_signatures_domains_and_bounds() {
+        use signing::{Content, Document};
+        let root = trust_root(1, 1, &[key(1)]);
+        let trust = TrustStore::new(root.clone());
+        // Independently signed fixtures are also consumed by xtask's indexer.
+        const V1: &str = concat!(
+            "2d524ef9dc40933fece6398b7a9d4e131d4c3c50a0967bf740c56c4889aa29cc",
+            "966857d4f554f645ad3b7b1edcb914da72cba162f99e027102d87e4b0e871d03",
+        );
+        const V2: &str = concat!(
+            "9c22e44bb246a17f09d3ac3e744d821a07b3f4412384522e5b7fafe0f4e0c531",
+            "175793ebd6f224bbee5426da7bc6758e0d4407b205e6323a8398df5d7f65d002",
+        );
+        for (v2, signature) in [(false, V1), (true, V2)] {
+            let mut manifest = Manifest {
+                pack_id: "p".into(),
+                toolchain: "t".into(),
+                epoch: 1,
+                lcas_len: PAGE,
+                lcas_root: Hash::from_bytes([90; 32]),
+                dictionary: None,
+                modules: vec![ModuleEntry {
+                    name: "A".into(),
+                    layout: if v2 {
+                        ModuleLayout::WithSidecars
+                    } else {
+                        ModuleLayout::Plain
+                    },
+                    files: FileKind::ALL[..if v2 { 3 } else { 1 }]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &kind)| FileEntry {
+                            kind,
+                            codec: if !v2 {
+                                Codec::Zstd
+                            } else if i == 0 {
+                                Codec::OleanzS4
+                            } else {
+                                Codec::OleanzGroupMember
+                            },
+                            offset: 0,
+                            stored_len: if i == 0 { 1024 } else { 0 },
+                            raw_len: PAGE,
+                            hash: Hash::from_bytes([126 + i as u8; 32]),
+                            target_base_addr: BASE_WINDOW.start + i as u64 * BASE_ALIGN,
+                        })
+                        .collect(),
+                }],
+            };
+            let signed = sign_manifest(&manifest, &[key(1)]).unwrap();
+            let actual = signed[46..110].iter().fold(String::new(), |mut result, b| {
+                use std::fmt::Write;
+                write!(result, "{b:02x}").unwrap();
+                result
+            });
+            assert_eq!(actual, signature);
+            assert_eq!(*trust.open_manifest(&signed).unwrap(), manifest);
+            let doc = Document::decode(&signed).unwrap();
+            assert_eq!(doc.encode().unwrap(), signed);
+            assert_eq!(*doc.approve_manifest(&root).unwrap(), manifest);
+            let mut merged = Document::draft(Content::Manifest(manifest.clone())).unwrap();
+            merged.merge(&doc).unwrap();
+            assert_eq!(merged, doc);
+            let (wrong_magic, wrong_domain) = if v2 {
+                (TOC_MAGIC, TOC_DOMAIN)
+            } else {
+                (TOC_MAGIC_V2, TOC_DOMAIN_V2)
+            };
+            let wrong = seal_envelope(
+                wrong_magic,
+                wrong_domain,
+                &manifest.encode(),
+                MAX_TOC_LEN,
+                &[key(1)],
+            )
+            .unwrap();
+            assert!(matches!(trust.open_manifest(&wrong), Err(Malformed(_))));
+            assert!(Document::decode(&wrong).is_err());
+            for version in [0, if v2 { 1 } else { 2 }, 3] {
+                let mut mixed = signed.clone();
+                mixed[7] = version;
+                assert!(trust.open_manifest(&mixed).is_err());
+                assert!(Document::decode(&mixed).is_err());
+            }
+            for len in [
+                MAX_GROUP_RAW_LEN - 1,
+                MAX_GROUP_RAW_LEN,
+                MAX_GROUP_RAW_LEN + 1,
+            ] {
+                let files = &mut manifest.modules[0].files;
+                let last = files.len() - 1;
+                files[last].raw_len = len - last as u64 * PAGE;
+                assert_eq!(manifest.validate().is_ok(), len <= MAX_GROUP_RAW_LEN);
+            }
+        }
+    }
+
+    #[test]
+    fn all_fallback_publication_keeps_the_v1_bytes() {
+        let spec = PackSpec {
+            pack_id: "fallback",
+            toolchain: "lean",
+            epoch: 1,
+            zstd_level: 3,
+        };
+        let raw = valid_olean_region(BASE_WINDOW.start, 1, None);
+        let inputs = [ModuleInput {
+            name: "A",
+            layout: ModuleLayout::Plain,
+            files: vec![FileInput {
+                kind: FileKind::Olean,
+                data: &raw,
+            }],
+        }];
+        let old = build_pack(&spec, &inputs, None).unwrap();
+        let signed = sign_manifest(&old.manifest, &[key(1)]).unwrap();
+        assert!(signed.starts_with(&TOC_MAGIC));
+        for mode in [PackCompression::OleanzS4, PackCompression::OleanzS11] {
+            let fallback = build_pack_with_compression(&spec, &inputs, None, mode).unwrap();
+            assert_eq!(old.lcas, fallback.lcas);
+            assert_eq!(
+                signed,
+                sign_manifest(&fallback.manifest, &[key(1)]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn oleanz_module_groups_roundtrip_with_ltoc_v2_and_ir_dep_order() {
+        let mut base = BASE_WINDOW.start;
+        let mut alloc = |n_ctors, ext_ptr| {
+            let data = valid_olean_region(base, n_ctors, ext_ptr);
+            let b = base;
+            base += (data.len() as u64).next_multiple_of(BASE_ALIGN);
+            (b, data)
+        };
+        let (b_ol, d_ol) = alloc(800, None);
+        let (b_sv, d_sv) = alloc(600, Some(b_ol + 96));
+        let (_, d_pr) = alloc(700, Some(b_sv + 96));
+        // `.ir` 指针指向 `.ir.sig`（即使清单中 `Ir` 排在 `IrSig` 前面），帧内应自动按 `[IrSig, Ir]` 编码。
+        let (b_irsig, d_irsig) = alloc(400, None);
+        let (_, d_ir) = alloc(500, Some(b_irsig + 96));
+        let files = vec![
+            FileInput {
+                kind: FileKind::Olean,
+                data: &d_ol,
+            },
+            FileInput {
+                kind: FileKind::OleanServer,
+                data: &d_sv,
+            },
+            FileInput {
+                kind: FileKind::OleanPrivate,
+                data: &d_pr,
+            },
+            FileInput {
+                kind: FileKind::Ir,
+                data: &d_ir,
+            },
+            FileInput {
+                kind: FileKind::IrSig,
+                data: &d_irsig,
+            },
+        ];
+        let modules = [ModuleInput {
+            name: "Mathlib.GroupTest",
+            layout: ModuleLayout::WithSidecars,
+            files,
+        }];
+        let spec = PackSpec {
+            pack_id: "pack-oz-0001",
+            toolchain: "leanprover/lean4:v4.36.0",
+            epoch: 4,
+            zstd_level: 3,
+        };
+        for (compression, expected_leader) in [
+            (PackCompression::OleanzS11, Codec::OleanzS11),
+            (PackCompression::OleanzS4, Codec::OleanzS4),
+        ] {
+            let pack = build_pack_with_compression(&spec, &modules, None, compression).unwrap();
+            assert!(pack.manifest.uses_oleanz());
+            let signed = sign_manifest(&pack.manifest, &[key(1)]).unwrap();
+            assert!(signed.starts_with(&TOC_MAGIC_V2));
+            let trust = TrustStore::new(trust_root(1, 1, &[key(1)]));
+            let verified = trust.open_manifest(&signed).unwrap();
+            let m = verified.module("Mathlib.GroupTest").unwrap();
+            let groups = m.storage_groups();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].len(), 3);
+            assert_eq!(groups[1].len(), 2);
+            assert_eq!(groups[0][0].codec, expected_leader);
+            assert_eq!(groups[0][1].codec, Codec::OleanzGroupMember);
+            assert_eq!(groups[0][2].codec, Codec::OleanzGroupMember);
+            assert_eq!(groups[0][1].stored_len, 0);
+            assert_eq!(groups[1][0].codec, expected_leader);
+            assert_eq!(groups[1][1].codec, Codec::OleanzGroupMember);
+            assert_eq!(groups[1][1].stored_len, 0);
+
+            // 单文件 extract 拒绝 OleanzGroupMember。
+            let range = whole(&pack);
+            let mut unpacker = Unpacker::new(&verified, None).unwrap();
+            assert!(unpacker.extract(&groups[0][1], &range).is_err());
+
+            // 整组解包必须逐成员字节精确且核对 BLAKE3。
+            let got_ol = unpacker.extract_group(groups[0], &range).unwrap();
+            assert_eq!(got_ol, vec![d_ol.clone(), d_sv.clone(), d_pr.clone()]);
+            let got_ir = unpacker.extract_group(groups[1], &range).unwrap();
+            assert_eq!(got_ir, vec![d_ir.clone(), d_irsig.clone()]);
+
+            // 篡改任一成员期望 BLAKE3 必须失败。
+            let mut tampered_group = groups[0].to_vec();
+            tampered_group[2].hash = blake3::hash(b"wrong");
+            assert!(matches!(
+                unpacker.extract_group(&tampered_group, &range),
+                Err(PackError::ContentMismatch)
+            ));
+
+            // 收紧 UnpackerLimits 必须在解包前直接拦截超限文件。
+            let mut tight = Unpacker::with_limits(
+                &verified,
+                None,
+                UnpackerLimits {
+                    max_file_len: 1024,
+                    max_group_raw_len: 4096,
+                    max_zstd_window_log: crate::oleanz::MAX_ZSTD_WINDOW_LOG,
+                    max_inflight_raw_bytes: crate::inflight_gate::DEFAULT_MAX_INFLIGHT_RAW_BYTES,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                tight.extract_group(groups[0], &range),
+                Err(PackError::LimitExceeded(_))
+            ));
+
+            // 降级攻击：将 v2 魔数改为 v1 必须被拒绝。
+            let mut downgraded = signed.clone();
+            downgraded[..8].copy_from_slice(&TOC_MAGIC);
+            assert!(trust.open_manifest(&downgraded).is_err());
+        }
+    }
+
+    #[test]
+    fn oleanz_manifest_rejects_malformed_group_invariants() {
+        let mut base = BASE_WINDOW.start;
+        let d_ol = valid_olean_region(base, 400, None);
+        base += (d_ol.len() as u64).next_multiple_of(BASE_ALIGN);
+        let d_sv = valid_olean_region(base, 400, None);
+        base += (d_sv.len() as u64).next_multiple_of(BASE_ALIGN);
+        let d_pr = valid_olean_region(base, 400, None);
+        let modules = [ModuleInput {
+            name: "Mathlib.BadGroup",
+            layout: ModuleLayout::WithSidecars,
+            files: vec![
+                FileInput {
+                    kind: FileKind::Olean,
+                    data: &d_ol,
+                },
+                FileInput {
+                    kind: FileKind::OleanServer,
+                    data: &d_sv,
+                },
+                FileInput {
+                    kind: FileKind::OleanPrivate,
+                    data: &d_pr,
+                },
+            ],
+        }];
+        let spec = PackSpec {
+            pack_id: "pack-oz-bad",
+            toolchain: "leanprover/lean4:v4.36.0",
+            epoch: 1,
+            zstd_level: 3,
+        };
+        let good = build_pack_with_compression(&spec, &modules, None, PackCompression::OleanzS11)
+            .unwrap()
+            .manifest;
+        type Mutation = fn(&mut Manifest);
+        let cases: &[(&str, Mutation)] = &[
+            ("zero epoch", |m| m.epoch = 0),
+            ("traversal", |m| m.modules[0].name = "A/../B".into()),
+            ("duplicate member", |m| {
+                m.modules[0].files[2].kind = FileKind::OleanServer
+            }),
+            ("oversized group", |m| {
+                m.modules[0].files[2].raw_len = MAX_FILE_LEN
+            }),
+            ("orphan group member", |m| {
+                m.modules[0].files[0].codec = Codec::OleanzGroupMember;
+            }),
+            ("member non-zero stored_len", |m| {
+                m.modules[0].files[1].stored_len = 16;
+            }),
+            ("member wrong offset", |m| {
+                m.modules[0].files[1].offset = PAGE;
+            }),
+            ("partial oleanz family", |m| {
+                m.modules[0].files[2].codec = Codec::Raw;
+                m.modules[0].files[2].stored_len = m.modules[0].files[2].raw_len;
+            }),
+            ("leader stored >= group_raw", |m| {
+                let raw: u64 = m.modules[0].files.iter().map(|f| f.raw_len).sum();
+                m.modules[0].files[0].stored_len = raw;
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert!(bad.validate().is_err(), "{name}");
+            let signed = sign_manifest(&bad, &[key(1)]).unwrap();
+            assert!(TrustStore::new(trust_root(1, 1, &[key(1)]))
+                .open_manifest(&signed)
+                .is_err());
+        }
     }
 
     /// 用真实 Lean 工具链的产物测压缩率与清单大小。

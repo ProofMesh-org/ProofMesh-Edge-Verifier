@@ -341,6 +341,11 @@ pub struct Config {
     pub max_memory_mb: Option<u32>,
     #[serde(default = "default_cache_gb")]
     pub cache_max_gb: u32,
+    /// Optional share of the existing cache ceiling, in MiB.
+    #[serde(default)]
+    pub cold_cache_mib: u32,
+    #[serde(default)]
+    pub constrained_unpack: bool,
     /// 缓存再大也给磁盘留出的空间。
     #[serde(default = "default_reserve_gb")]
     pub disk_reserve_gb: u32,
@@ -511,6 +516,8 @@ mod tests {
     fn defaults_favour_the_owner_of_the_machine() {
         let config = parse("").unwrap();
         assert_eq!(config.slots, 1);
+        assert_eq!(config.cold_cache_mib, 0);
+        assert!(!config.constrained_unpack);
         assert!(config.yield_policy.when_active && config.yield_policy.pause_on_battery);
         assert!(config.max_memory_mb.is_none() && config.update_feed_url.is_none());
         assert_eq!(config.mmap_lock, MmapLockMode::Auto);

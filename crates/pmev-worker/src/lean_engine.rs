@@ -2479,6 +2479,9 @@ impl FetchFailure {
     fn reason(&self) -> DeclineReason {
         match self {
             Self::NoTrustRoot => DeclineReason::UnsupportedEnvironment,
+            Self::Fetch(FetchError::Pack(PackError::LimitExceeded(_))) => {
+                DeclineReason::InsufficientMemory
+            }
             Self::Fetch(error) if error.kind() == FetchErrorKind::StorageFull => {
                 DeclineReason::InsufficientDisk
             }

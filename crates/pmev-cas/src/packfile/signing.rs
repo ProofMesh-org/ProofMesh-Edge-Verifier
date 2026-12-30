@@ -7,8 +7,8 @@ use blake3::Hash;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use super::{
-    open_envelope, Manifest, PackError, SignatureRecord, TrustRoot, TrustStore, VerifiedManifest,
-    MAX_KEYS, MAX_TOC_LEN, MAX_TRUST_ROOT_LEN, ROOT_DOMAIN, ROOT_MAGIC, TOC_DOMAIN, TOC_MAGIC,
+    open_envelope, open_toc_envelope, Manifest, PackError, SignatureRecord, TrustRoot, TrustStore,
+    VerifiedManifest, MAX_KEYS, MAX_TOC_LEN, MAX_TRUST_ROOT_LEN, ROOT_DOMAIN, ROOT_MAGIC,
 };
 use PackError::Signing;
 
@@ -55,8 +55,12 @@ impl Document {
                 Content::TrustRoot(TrustRoot::decode(body)?),
             )
         } else {
-            let (signatures, body) = open_envelope(TOC_MAGIC, bytes, MAX_TOC_LEN)?;
-            (signatures, body, Content::Manifest(Manifest::decode(body)?))
+            let (signatures, body, _, is_v2) = open_toc_envelope(bytes)?;
+            (
+                signatures,
+                body,
+                Content::Manifest(Manifest::decode_for_version(body, is_v2)?),
+            )
         };
         let mut document = Self::draft(content)?;
         // 签名人看到的是解析结果，签的是原始字节，两者必须一一对应。
@@ -70,8 +74,8 @@ impl Document {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, PackError> {
-        let (magic, max_len) = match self.content {
-            Content::Manifest(_) => (TOC_MAGIC, MAX_TOC_LEN),
+        let (magic, max_len) = match &self.content {
+            Content::Manifest(manifest) => (manifest.toc_envelope_spec().0, MAX_TOC_LEN),
             Content::TrustRoot(_) => (ROOT_MAGIC, MAX_TRUST_ROOT_LEN),
         };
         super::write_envelope(magic, &self.body, max_len, &self.signatures)
@@ -83,8 +87,8 @@ impl Document {
 
     /// 交给签名设备的原始消息（Ed25519，不预先哈希）。
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let domain = match self.content {
-            Content::Manifest(_) => TOC_DOMAIN,
+        let domain = match &self.content {
+            Content::Manifest(manifest) => manifest.toc_envelope_spec().1,
             Content::TrustRoot(_) => ROOT_DOMAIN,
         };
         [domain, &self.body].concat()
@@ -182,7 +186,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::super::testing::{key, trust_root, Fixture};
-    use super::super::{sign_manifest, sign_trust_root, TrustRootSpec};
+    use super::super::{sign_manifest, sign_trust_root, TrustRootSpec, TOC_DOMAIN};
     use super::*;
 
     fn manifest_draft() -> Document {

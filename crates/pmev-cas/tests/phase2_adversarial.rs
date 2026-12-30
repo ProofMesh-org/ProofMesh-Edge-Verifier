@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use pmev_cas::{
+    inflight_gate::InflightRawGate,
+    local_store::LocalStore,
     oleanz::{
         compress_group, decompress_group_checked, DecodeLimits, OleanzError as Oz,
         TransformMode as Mode,
@@ -286,7 +288,13 @@ impl Fixture {
         b
     }
 
-    fn read(&self, path: &Path, b: &[u8]) -> Result<(), Pack> {
+    fn read(
+        &self,
+        path: &Path,
+        b: &[u8],
+        store: &LocalStore,
+        gate: &InflightRawGate,
+    ) -> Result<(), Pack> {
         fs::write(path, b).unwrap();
         let limits = PackLimits {
             max_window_log: 31,
@@ -296,7 +304,14 @@ impl Fixture {
             max_group_bytes: u64::MAX,
         };
         let reader = OleanzAppendPack::open_readonly(path, limits)?;
-        reader.read_module_group_verified("A", GroupKind::Olean, self.key)?;
+        reader.hydrate_into_local_store(
+            "A",
+            GroupKind::Olean,
+            self.key,
+            store,
+            gate,
+            &false.into(),
+        )?;
         Ok(())
     }
 }
@@ -648,6 +663,8 @@ fn phase2_matrix() {
     assert_eq!(crc(b"123456789"), 0xcbf43926);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("attack");
+    let gate = InflightRawGate::constrained_edge();
+    let store = LocalStore::open(dir.path().join("cas"), 1 << 20).unwrap();
     let bomb = zstd::bulk::compress(&vec![0; 64 << 20], 4).unwrap();
     eprintln!(
         "seed={SEED:#x} 64 MiB zeros compressed to {} bytes",
@@ -670,7 +687,9 @@ fn phase2_matrix() {
                     offset(&oz, &f.frame)
                 );
                 assert!(ids.insert((0, mode as u8, class, i)));
-                let err = f.read(&path, &pack).err();
+                let err = f.read(&path, &pack, &store, &gate).err();
+                assert_eq!(gate.inflight_bytes(), 0);
+                assert_eq!(store.usage().objects, 0);
                 assert!(
                     err.as_ref().is_some_and(|e| pack_error(class, i, e)),
                     "{ctx} PMPL offset={} {err:?}",

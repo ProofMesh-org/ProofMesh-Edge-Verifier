@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod bao_verify;
+mod cold_tier;
 pub mod fetch_policy;
+pub mod inflight_gate;
 pub mod local_store;
 pub mod oleanz;
 pub mod oleanz_appendpack;

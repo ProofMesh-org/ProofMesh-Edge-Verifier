@@ -37,7 +37,9 @@ use url::Url;
 pub const STRATEGY_B_INDEX_SCHEMA: &str = "pmev-module-index-v1";
 
 const TOC_MAGIC: [u8; 8] = *b"PMLTOC\0\x01";
+const TOC_MAGIC_V2: [u8; 8] = *b"PMLTOC\0\x02";
 const TOC_DOMAIN: &[u8] = b"pmev-ltoc-v1\n";
+const TOC_DOMAIN_V2: &[u8] = b"pmev-ltoc-v2\n";
 const MAX_KEYS: usize = 16;
 const MAX_NAMESPACES: usize = 32;
 const BASE_NAMESPACES: [&str; 5] = ["Init", "Std", "Lean", "Lake", "Mathlib"];
@@ -48,7 +50,9 @@ const MAX_TRUST_FILE_BYTES: u64 = 256 * 1024;
 const MAX_DICTIONARY_LEN: usize = 1024 * 1024;
 const MAX_LCAS_LEN: u64 = 512 * 1024 * 1024;
 const MAX_FILE_LEN: u64 = 256 * 1024 * 1024;
+const MAX_GROUP_RAW_LEN: u64 = MAX_FILE_LEN;
 const MAX_PACK_RAW_LEN: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_OLEANZ_GROUP_SEGS: usize = 3;
 const BASE_WINDOW: Range<u64> = 0x10_0000_0000..0x70_0000_0000;
 const BASE_ALIGN: u64 = 64 * 1024;
 const FILE_RECORD: usize = 1 + 1 + 8 + 8 + 8 + 32 + 8;
@@ -584,8 +588,8 @@ impl VerifiedTrustRoot {
 
     /// Verify Ed25519 signatures, threshold, key scope (D13), and full `.ltoc` invariants (D7).
     fn open_manifest(&self, signed: &[u8]) -> Result<ParsedManifest> {
-        let (signatures, body) = open_toc_envelope(signed)?;
-        let message = [TOC_DOMAIN, body].concat();
+        let (signatures, body, domain, is_v2) = open_toc_envelope(signed)?;
+        let message = [domain, body].concat();
         let base_valid = count_valid(&self.base, &message, &signatures);
         let is_base = base_valid >= usize::from(self.base_threshold);
         if !is_base {
@@ -598,7 +602,7 @@ impl VerifiedTrustRoot {
                 ));
             }
         }
-        let manifest = ParsedManifest::decode(body)?;
+        let manifest = ParsedManifest::decode(body, is_v2)?;
         if !is_base {
             if let Some(m) = manifest.modules.iter().find(|m| self.is_reserved(&m.name)) {
                 return Err(format!(
@@ -660,14 +664,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn open_toc_envelope(bytes: &[u8]) -> Result<(Vec<SignatureRecord>, &[u8])> {
+type TocEnvelope<'a> = (Vec<SignatureRecord>, &'a [u8], &'static [u8], bool);
+
+fn open_toc_envelope(bytes: &[u8]) -> Result<TocEnvelope<'_>> {
     if bytes.len() > MAX_TOC_LEN {
         return Err("malformed .ltoc: document too large".into());
     }
     let mut reader = Reader(bytes);
-    if reader.array::<8>()? != TOC_MAGIC {
+    let magic = reader.array::<8>()?;
+    let (domain, is_v2) = if magic == TOC_MAGIC {
+        (TOC_DOMAIN, false)
+    } else if magic == TOC_MAGIC_V2 {
+        (TOC_DOMAIN_V2, true)
+    } else {
         return Err("malformed .ltoc: unknown magic or version".into());
-    }
+    };
     let count = usize::from(reader.u16()?);
     if count > MAX_KEYS {
         return Err("malformed .ltoc: too many signatures".into());
@@ -679,7 +690,7 @@ fn open_toc_envelope(bytes: &[u8]) -> Result<(Vec<SignatureRecord>, &[u8])> {
     }
     let body = reader.take(body_len)?;
     reader.end()?;
-    Ok((signatures, body))
+    Ok((signatures, body, domain, is_v2))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -709,6 +720,13 @@ impl FileKind {
             Self::IrSig => ".ir.sig",
         }
     }
+
+    fn family(self) -> u8 {
+        match self {
+            Self::Olean | Self::OleanServer | Self::OleanPrivate => 0,
+            Self::Ir | Self::IrSig => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +740,15 @@ enum Codec {
     Raw,
     Zstd,
     ZstdDictionary,
+    OleanzS11,
+    OleanzS4,
+    OleanzGroupMember,
+}
+
+impl Codec {
+    fn is_oleanz_leader(self) -> bool {
+        matches!(self, Self::OleanzS11 | Self::OleanzS4)
+    }
 }
 
 struct FileEntry {
@@ -782,7 +809,14 @@ fn is_ltoc_module_name(name: &str) -> bool {
 }
 
 impl ParsedManifest {
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn uses_oleanz(&self) -> bool {
+        self.modules
+            .iter()
+            .flat_map(|m| &m.files)
+            .any(|f| f.codec.is_oleanz_leader())
+    }
+
+    fn decode(body: &[u8], is_v2: bool) -> Result<Self> {
         let mut reader = Reader(body);
         let len = usize::from(reader.u8()?);
         let pack_id = reader.text(len)?;
@@ -826,6 +860,9 @@ impl ParsedManifest {
                         0 => Codec::Raw,
                         1 => Codec::Zstd,
                         2 => Codec::ZstdDictionary,
+                        3 => Codec::OleanzS11,
+                        4 => Codec::OleanzS4,
+                        5 => Codec::OleanzGroupMember,
                         _ => return Err("malformed .ltoc: bad codec".into()),
                     },
                     offset: reader.u64()?,
@@ -852,12 +889,19 @@ impl ParsedManifest {
             modules,
         };
         manifest.validate()?;
+        if manifest.uses_oleanz() != is_v2 {
+            return Err(if is_v2 {
+                "malformed .ltoc: v2 manifest requires at least one oleanz frame".into()
+            } else {
+                "malformed .ltoc: oleanz codec requires .ltoc v2".into()
+            });
+        }
         Ok(manifest)
     }
 
     fn validate(&self) -> Result<()> {
-        if !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
-            return Err("malformed .ltoc: bad pack id or toolchain".into());
+        if self.epoch == 0 || !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
+            return Err("malformed .ltoc: bad epoch, pack id or toolchain".into());
         }
         if self.lcas_len == 0 || self.lcas_len > MAX_LCAS_LEN {
             return Err("malformed .ltoc: bad pack length".into());
@@ -893,40 +937,84 @@ impl ParsedManifest {
             if !has(FileKind::Olean) || sidecars != expected {
                 return Err("malformed .ltoc: module files do not match its D7 layout".into());
             }
-            for file in &module.files {
-                if file.offset != next_offset {
-                    return Err("malformed .ltoc: file offset is not the next page".into());
+            // Validate each physical frame once. A structured frame must
+            // cover its entire contiguous family in signed order.
+            let mut idx = 0;
+            while idx < module.files.len() {
+                let leader = &module.files[idx];
+                if leader.offset != next_offset || leader.stored_len == 0 {
+                    return Err("malformed .ltoc: invalid frame offset or length".to_owned());
                 }
-                if file.stored_len == 0 || file.raw_len == 0 || file.raw_len > MAX_FILE_LEN {
-                    return Err("malformed .ltoc: bad file length".into());
+                let count = if leader.codec.is_oleanz_leader() {
+                    let family = leader.kind.family();
+                    if idx > 0 && module.files[idx - 1].kind.family() == family {
+                        return Err("malformed .ltoc: partial oleanz family group".to_owned());
+                    }
+                    module.files[idx..]
+                        .iter()
+                        .take_while(|f| f.kind.family() == family)
+                        .count()
+                } else {
+                    1
+                };
+                if count > MAX_OLEANZ_GROUP_SEGS {
+                    return Err("malformed .ltoc: oleanz group has too many members".to_owned());
                 }
-                let length_ok = match file.codec {
-                    Codec::Raw => file.stored_len == file.raw_len,
-                    Codec::Zstd | Codec::ZstdDictionary => file.stored_len < file.raw_len,
+                let mut group_raw = 0u64;
+                for (pos, file) in module.files[idx..idx + count].iter().enumerate() {
+                    if pos > 0
+                        && (file.codec != Codec::OleanzGroupMember
+                            || file.offset != leader.offset
+                            || file.stored_len != 0)
+                    {
+                        return Err("malformed .ltoc: bad oleanz group member layout".to_owned());
+                    }
+                    if file.raw_len == 0 || file.raw_len > MAX_FILE_LEN {
+                        return Err("malformed .ltoc: bad file length".to_owned());
+                    }
+                    group_raw = group_raw
+                        .checked_add(file.raw_len)
+                        .filter(|&n| n <= MAX_GROUP_RAW_LEN)
+                        .ok_or_else(|| {
+                            "malformed .ltoc: group expands beyond the limit".to_owned()
+                        })?;
+                    let base = file.target_base_addr;
+                    if !BASE_WINDOW.contains(&base)
+                        || file.raw_len > BASE_WINDOW.end - base
+                        || base % BASE_ALIGN != 0
+                    {
+                        return Err(
+                            "malformed .ltoc: base address outside the shared window".to_owned()
+                        );
+                    }
+                    slots.push((base, base + file.raw_len));
+                }
+                let length_ok = match leader.codec {
+                    Codec::Raw => leader.stored_len == group_raw,
+                    Codec::OleanzGroupMember => {
+                        return Err("malformed .ltoc: orphan oleanz group member".to_owned())
+                    }
+                    Codec::ZstdDictionary if self.dictionary.is_none() => {
+                        return Err(
+                            "malformed .ltoc: file needs a dictionary the pack lacks".to_owned()
+                        )
+                    }
+                    _ => leader.stored_len < group_raw,
                 };
                 if !length_ok {
-                    return Err("malformed .ltoc: stored length does not fit the codec".into());
+                    return Err("malformed .ltoc: stored length does not fit the codec".to_owned());
                 }
-                if file.codec == Codec::ZstdDictionary && self.dictionary.is_none() {
-                    return Err("malformed .ltoc: file needs a dictionary the pack lacks".into());
-                }
-                let end = file.offset + file.stored_len;
-                if end > self.lcas_len {
-                    return Err("malformed .ltoc: file extends past the pack".into());
-                }
+                raw_total = raw_total
+                    .checked_add(group_raw)
+                    .filter(|&n| n <= MAX_PACK_RAW_LEN)
+                    .ok_or_else(|| "malformed .ltoc: pack expands beyond the limit".to_owned())?;
+                let end = leader
+                    .offset
+                    .checked_add(leader.stored_len)
+                    .filter(|&n| n <= self.lcas_len)
+                    .ok_or_else(|| "malformed .ltoc: file extends past the pack".to_owned())?;
                 next_offset = end.next_multiple_of(PAGE);
-                raw_total += file.raw_len;
-                if raw_total > MAX_PACK_RAW_LEN {
-                    return Err("malformed .ltoc: pack expands beyond the limit".into());
-                }
-                let base = file.target_base_addr;
-                let in_window = BASE_WINDOW.contains(&base)
-                    && file.raw_len <= BASE_WINDOW.end - base
-                    && base % BASE_ALIGN == 0;
-                if !in_window {
-                    return Err("malformed .ltoc: base address outside the shared window".into());
-                }
-                slots.push((base, base + file.raw_len));
+                idx += count;
             }
         }
         if next_offset != self.lcas_len {
@@ -1549,6 +1637,62 @@ mod tests {
         }
         out.extend_from_slice(&body);
         out
+    }
+
+    #[test]
+    fn dual_stack_golden_manifests_match_cas_and_publisher() {
+        let dir = TempDir::new().unwrap();
+        let trust =
+            read_trust_root(&write_trust_root(dir.path(), &[&signing_key(1)], &[])).unwrap();
+        // Fixed Ed25519 vectors generated independently of both Rust readers.
+        let v1 = concat!(
+"504d4c544f4300010100800000008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f",
+"6f5c2d524ef9dc40933fece6398b7a9d4e131d4c3c50a0967bf740c56c4889aa29cc966857d4f554f645ad3b",
+"7b1edcb914da72cba162f99e027102d87e4b0e871d0301700174010000000000000000100000000000005a5a",
+"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0001000000010041000100010000",
+"000000000000000400000000000000100000000000007e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+"7e7e7e7e7e7e7e7e7e7e0000000010000000",
+);
+        let v2 = concat!(
+"504d4c544f4300020100040100008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f",
+"6f5c9c22e44bb246a17f09d3ac3e744d821a07b3f4412384522e5b7fafe0f4e0c531175793ebd6f224bbee54",
+"26da7bc6758e0d4407b205e6323a8398df5d7f65d00201700174010000000000000000100000000000005a5a",
+"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0001000000010041010300040000",
+"000000000000000400000000000000100000000000007e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+"7e7e7e7e7e7e7e7e7e7e00000000100000000105000000000000000000000000000000000010000000000000",
+"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f000001001000000002050000",
+"0000000000000000000000000000001000000000000080808080808080808080808080808080808080808080",
+"808080808080808080800000020010000000",
+);
+        for (expected, encoded) in [(1, v1), (3, v2)] {
+            let mut signed = hex::decode(encoded).unwrap();
+            let manifest = trust.open_manifest(&signed).unwrap();
+            assert_eq!(manifest.modules[0].files.len(), expected);
+            assert_eq!(manifest.uses_oleanz(), expected == 3);
+            let (_, body, _, version) = open_toc_envelope(&signed).unwrap();
+            assert!(ParsedManifest::decode(body, !version).is_err());
+            if version {
+                let mut invalid = body.to_vec();
+                let offset = invalid.len() - FILE_RECORD + 2;
+                invalid[offset] = 1;
+                assert!(ParsedManifest::decode(&invalid, true).is_err());
+                for total in [
+                    MAX_GROUP_RAW_LEN - 1,
+                    MAX_GROUP_RAW_LEN,
+                    MAX_GROUP_RAW_LEN + 1,
+                ] {
+                    let mut sized = body.to_vec();
+                    sized[offset + 16..offset + 24]
+                        .copy_from_slice(&(total - 2 * PAGE).to_le_bytes());
+                    assert_eq!(
+                        ParsedManifest::decode(&sized, true).is_ok(),
+                        total <= MAX_GROUP_RAW_LEN
+                    );
+                }
+            }
+            signed[7] ^= 3;
+            assert!(trust.open_manifest(&signed).is_err());
+        }
     }
 
     #[test]

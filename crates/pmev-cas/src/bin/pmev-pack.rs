@@ -1,7 +1,7 @@
 //! Builds, signs and checks base packs. Driven by `deploy/scripts/cook_base_pack.py`.
 //!
 //! ```text
-//! pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
+//! pmev-pack build [--codec s11|s4|off] OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
 //! pmev-pack root OUT.draft VERSION BASE_THRESHOLD EXTENSION_THRESHOLD base=KEY... [extension=KEY...] [reserve=NAME...]
 //! pmev-pack show PATH
 //! pmev-pack sign [--yes] KEY_FILE OUT_DIR PATH
@@ -44,9 +44,9 @@ use ed25519_dalek::SigningKey;
 use pmev_cas::bao_verify::Outboard;
 use pmev_cas::packfile::signing::{Content, Document};
 use pmev_cas::packfile::{
-    build_pack, plan_packs, ExpectedPack, FileInput, FileKind, ModuleInput, ModuleLayout, PackSpec,
-    TrustRoot, TrustRootSpec, TrustStore, Unpacker, BASE_NAMESPACES, MAX_FILE_LEN, MAX_LCAS_LEN,
-    MAX_TOC_LEN,
+    build_pack_with_compression, plan_packs, ExpectedPack, FileInput, FileKind, ModuleInput,
+    ModuleLayout, PackCompression, PackSpec, TrustRoot, TrustRootSpec, TrustStore, Unpacker,
+    BASE_NAMESPACES, MAX_FILE_LEN, MAX_LCAS_LEN, MAX_TOC_LEN,
 };
 use pmev_cas::relocator::{check_module_parts, module_imports, verify_group};
 
@@ -230,6 +230,26 @@ fn import_order(mut modules: Vec<Module>) -> Result<Vec<Module>> {
 }
 
 fn build(args: &[String]) -> Result<()> {
+    let (compression, args) = match args {
+        [flag, mode, rest @ ..] if flag == "--oleanz" || flag == "--codec" => {
+            let c = match mode.as_str() {
+                "s11" => PackCompression::OleanzS11,
+                "s4" => PackCompression::OleanzS4,
+                "off" => PackCompression::Zstd,
+                _ => {
+                    return Err(format!("unknown codec `{mode}` (use s11, s4, or off)").into());
+                }
+            };
+            (c, rest)
+        }
+        _ => (PackCompression::Zstd, args),
+    };
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--codec" | "--oleanz"))
+    {
+        return Err("specify --codec only once, before OUT".into());
+    }
     let [out, prefix, toolchain, epoch, level, raw_limit, jobs, keys @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -276,7 +296,8 @@ fn build(args: &[String]) -> Result<()> {
             epoch,
             zstd_level,
         };
-        let pack = build_pack(&spec, &inputs, None).map_err(|e| format!("{pack_id}: {e}"))?;
+        let pack = build_pack_with_compression(&spec, &inputs, None, compression)
+            .map_err(|e| format!("{pack_id}: {e}"))?;
         let mut toc = Document::draft(Content::Manifest(pack.manifest.clone()))?;
         for key in &keys {
             toc.sign(key)?;
@@ -348,14 +369,18 @@ fn unpack(args: &[String]) -> Result<()> {
             if !seen.insert(module.name.clone()) {
                 return Err(format!("{} is in two packs", module.name).into());
             }
-            for file in &module.files {
-                let bytes = unpacker.extract(file, &data).map_err(|e| context(&e))?;
-                let path = out.join(module.relative_path(file.kind));
-                if let Some(dir) = path.parent() {
-                    fs::create_dir_all(dir)?;
+            for group in module.storage_groups() {
+                let unpacked = unpacker
+                    .extract_group(group, &data)
+                    .map_err(|e| context(&e))?;
+                for (file, bytes) in group.iter().zip(unpacked) {
+                    let path = out.join(module.relative_path(file.kind));
+                    if let Some(dir) = path.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    write_new(&path, &bytes)?;
+                    count += 1;
                 }
-                write_new(&path, &bytes)?;
-                count += 1;
             }
         }
     }
@@ -617,7 +642,7 @@ fn merge(args: &[String]) -> Result<()> {
 }
 
 const USAGE: &str = "usage:
-  pmev-pack build OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
+  pmev-pack build [--codec s11|s4|off] OUT PREFIX TOOLCHAIN EPOCH LEVEL RAW_LIMIT JOBS [KEY_FILE...] < modules
   pmev-pack root OUT.draft VERSION BASE_THRESHOLD EXTENSION_THRESHOLD base=KEY...
             [extension=KEY...] [reserve=NAME...]
   pmev-pack show PATH
@@ -660,6 +685,7 @@ fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pmev_cas::packfile::build_pack;
     use std::hash::{BuildHasher, RandomState};
 
     struct Dir(tempfile::TempDir);
@@ -715,6 +741,13 @@ mod tests {
     fn refused(args: &[&str], reason: &str) {
         let error = call(args).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsupported_publication_modes() {
+        refused(&["build", "--codec", "s11", "--oleanz", "off"], "only once");
+        refused(&["build", "--oleanz", "s4", "--codec", "s4"], "only once");
+        refused(&["build", "--codec", "future"], "unknown codec");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use blake3::Hash;
 
 use crate::bao_verify::{Outboard, VerifiedGroup, GROUP_LEN};
+pub use crate::cold_tier::ColdUsage;
 use crate::packfile::{open_no_follow, FileKind, Manifest, ModuleEntry, MAX_TOC_LEN};
 
 const TMP_DIR: &str = ".tmp";
@@ -146,6 +147,7 @@ struct State {
 }
 
 struct Inner {
+    cold: Option<crate::cold_tier::ColdTier>,
     root: PathBuf,
     /// 持有期间独占整个目录，防止另一个进程淘汰本进程正在用的对象。
     _lock: File,
@@ -165,7 +167,7 @@ pub struct Usage {
 
 // ---------------------------------------------------------------- 文件系统辅助
 
-fn hex_name(name: &str) -> Option<Hash> {
+pub(crate) fn hex_name(name: &str) -> Option<Hash> {
     let hash = Hash::from_hex(name).ok()?;
     // from_hex 也接受大写，正式名称只用小写。
     (hash.to_hex().as_str() == name).then_some(hash)
@@ -176,7 +178,7 @@ fn relative_path(hash: &Hash) -> String {
     format!("{}/{}", &hex[..2], hex)
 }
 
-fn ensure_dir(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
     match fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -191,42 +193,42 @@ fn ensure_dir(path: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
-fn set_read_only(path: &Path) -> io::Result<()> {
+pub(crate) fn set_read_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o444))
 }
 
 #[cfg(not(unix))]
-fn set_read_only(path: &Path) -> io::Result<()> {
+pub(crate) fn set_read_only(path: &Path) -> io::Result<()> {
     let mut permissions = fs::metadata(path)?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(path, permissions)
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 /// Windows 不能对目录句柄 fsync，改名由 NTFS 日志保证。
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn has_other_links(metadata: &fs::Metadata) -> bool {
+pub(crate) fn has_other_links(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.nlink() > 1
 }
 
 #[cfg(not(unix))]
-fn has_other_links(_metadata: &fs::Metadata) -> bool {
+pub(crate) fn has_other_links(_metadata: &fs::Metadata) -> bool {
     false
 }
 
 /// 删除文件，文件本来就不存在也算成功。
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         #[cfg(windows)]
@@ -524,6 +526,24 @@ impl LocalStore {
     /// 已有对象按名称和修改时间重建索引，不重算哈希；只读位丢失的文件说明被改动过，
     /// 会重新校验，不符即删除。
     pub fn open(root: impl AsRef<Path>, capacity: u64) -> Result<Self, StoreError> {
+        Self::open_inner(root.as_ref(), capacity, None)
+    }
+
+    /// Open both tiers under the same exclusive store lock. Each capacity
+    /// is independent, so reclaiming hot objects preserves their cold copy.
+    pub fn open_two_tier(
+        root: impl AsRef<Path>,
+        hot_capacity: u64,
+        cold_capacity: u64,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(root.as_ref(), hot_capacity, Some(cold_capacity))
+    }
+
+    fn open_inner(
+        root: &Path,
+        capacity: u64,
+        cold_capacity: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let root = std::path::absolute(root)?;
         if let Some(parent) = root.parent() {
             fs::create_dir_all(parent)?;
@@ -590,6 +610,9 @@ impl LocalStore {
             }
         }
         let inner = Inner {
+            cold: cold_capacity
+                .map(|cap| crate::cold_tier::ColdTier::open(&root, cap))
+                .transpose()?,
             root,
             _lock: lock,
             state: Mutex::new(state),
@@ -597,6 +620,18 @@ impl LocalStore {
         // 容量调小后重新打开时立即收缩；此时没有固定对象。
         inner.evict(&mut inner.lock(), capacity);
         Ok(Self(Arc::new(inner)))
+    }
+
+    pub(crate) fn cold(&self) -> Option<&crate::cold_tier::ColdTier> {
+        self.0.cold.as_ref()
+    }
+
+    pub fn cold_usage(&self) -> Option<ColdUsage> {
+        self.cold().map(|cold| cold.usage())
+    }
+
+    pub fn shrink_cold_to(&self, target: u64) -> u64 {
+        self.cold().map_or(0, |cold| cold.shrink_to(target))
     }
 
     pub fn root(&self) -> &Path {
