@@ -2,7 +2,26 @@
 //! Reconstruct a dispatch from immutable sources and the current D39 order.
 //! The reverse index locates a parent without scanning all open DAGs.
 
-use super::*;
+use super::compiler::encode_source_module;
+use super::files::{
+    ensure_dir_no_symlink, read_regular, read_verified_kproof, safe_segment, sha256_hex,
+    write_atomic,
+};
+use super::{
+    generate_seal_source, module_relative_base, transitive_upstream_modules, DagDriver,
+    DagDriverError, DispatchBundle, ModuleArtifactMeta, MAX_META_BYTES,
+};
+
+use pmev_contract::kproof_meta::MAX_KPROOF_BYTES;
+use pmev_contract::pm_v1::{InternalJobState, LeanPayload};
+use pmev_scheduler::dag_l2::{
+    module_payload, Plan, Progress, Role, DAG_CAPABILITY, MODULE_CAPABILITY,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,34 +257,4 @@ impl DagDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_swapped_private_sidecar_invalidates_the_artifact() {
-        let root = tempfile::tempdir().unwrap();
-        let files = BTreeMap::from([
-            ("Big/Defs.olean".into(), b"public".to_vec()),
-            ("Big/Defs.olean.server".into(), b"server".to_vec()),
-            ("Big/Defs.olean.private".into(), b"private".to_vec()),
-        ]);
-        fs::create_dir(root.path().join("Big")).unwrap();
-        for (name, content) in &files {
-            fs::write(root.path().join(name), content).unwrap();
-        }
-        let olean_digests = digests(&files);
-        let meta = ModuleArtifactMeta {
-            module_name: "Big.Defs".into(),
-            role: Role::Definitions,
-            artifact_sha256: String::new(),
-            public_olean_blake3: Some(olean_digests["Big/Defs.olean"].clone()),
-            raw_kproof_sha256: String::new(),
-            seal_kproof_sha256: None,
-            olean_rel_paths: files.keys().cloned().collect(),
-            olean_digests,
-        };
-        verify_tree(root.path(), &meta).unwrap();
-        fs::write(root.path().join("Big/Defs.olean.private"), b"changed").unwrap();
-        assert!(verify_tree(root.path(), &meta).is_err());
-    }
-}
+mod tests;
