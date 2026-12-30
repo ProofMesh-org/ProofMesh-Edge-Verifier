@@ -91,9 +91,9 @@ fn dags_are_bounded() {
     plain.job = job("d", FORMAL);
     for bad in [
         with(Vec::new(), String::new()),
-        with(many(1_025), String::new()),
-        with(vec![long(2 * mib + 1)], String::new()),
-        with(vec![long(2 * mib); 17], String::new()),
+        with(many(65), String::new()),
+        with(vec![long(4 * mib + 1)], String::new()),
+        with(vec![long(4 * mib); 5], String::new()),
         with(many(1), long(2 * mib + 1)),
         plain,
     ] {
@@ -107,7 +107,7 @@ fn dags_are_bounded() {
         Err(StoreError::Invalid(_))
     ));
     f.store
-        .enqueue_dag(with(many(1_024), long(2 * mib)), T0)
+        .enqueue_dag(with(many(64), long(2 * mib)), T0)
         .unwrap();
     assert!(matches!(
         f.store.save_dag(LANE, "d", 1, long(2 * mib + 1), T0),

@@ -70,8 +70,8 @@ async fn bad_submissions_are_refused_and_not_stored() {
             "module Big.A is listed twice",
         ),
         (
-            |m, _| m["modules"] = json!(vec![m["modules"][0].clone(); 1_025]),
-            "a manifest holds 1 to 1024 modules",
+            |m, _| m["modules"] = json!(vec![m["modules"][0].clone(); 65]),
+            "a manifest holds 1 to 64 modules",
         ),
         (|m, _| m["extra"] = json!(1), "the manifest is malformed"),
         (
@@ -190,4 +190,102 @@ async fn mode_m_rejects_untrusted_commands_before_any_job_is_written() {
     assert_eq!(answer.1["detail"], "module Big.A is outside Mode-M");
     assert_eq!(rig.host.status("mode-m").await.0, 404);
     assert!(rig.store.open_dags(LANE, 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn grayscale_dag_enforces_64_modules_16_mib_definitions_2_mib_and_module_4_mib_limits() {
+    use pmev_scheduler::dag_l2::{
+        MAX_DAG_MODULE_SOURCE_BYTES, MAX_DEFINITIONS_SOURCE_BYTES, MAX_MODULES,
+        MAX_TOTAL_SOURCE_BYTES,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path()).await;
+
+    // 1) Definitions > 2 MiB is immediately rejected with error == "definitions_budget_exceeded".
+    let defs_head = "def Big.two : Nat := 2\n";
+    let over_defs = format!(
+        "{defs_head}{}",
+        " ".repeat(MAX_DEFINITIONS_SOURCE_BYTES + 1 - defs_head.len())
+    );
+    let (mut bad_defs_manifest, mut bad_defs_sources) = manifest();
+    bad_defs_sources[0] = over_defs;
+    bad_defs_manifest["modules"][0]["source_sha256"] = json!(sha(&bad_defs_sources[0]));
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-defs-over", &bad_defs_manifest, &bad_defs_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "definitions_budget_exceeded");
+
+    // 2) Single proof module > 4 MiB is rejected before persistence.
+    let proof_head = "theorem Big.A.main : Big.two = 2 := rfl\n";
+    let over_mod = format!(
+        "{proof_head}{}",
+        " ".repeat(MAX_DAG_MODULE_SOURCE_BYTES + 1 - proof_head.len())
+    );
+    let (mut bad_mod_manifest, mut bad_mod_sources) = manifest();
+    bad_mod_sources[1] = over_mod;
+    bad_mod_manifest["modules"][1]["source_sha256"] = json!(sha(&bad_mod_sources[1]));
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-mod-over", &bad_mod_manifest, &bad_mod_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "manifest_rejected");
+
+    // 3) 64 modules with exact 16 MiB total source and <= 2 MiB definitions is accepted!
+    let mut modules = Vec::with_capacity(MAX_MODULES);
+    let mut sources = Vec::with_capacity(MAX_MODULES);
+    modules.push(json!({
+        "module_name": "Big.Defs",
+        "role": "definitions",
+        "source_sha256": sha(DEFS),
+        "imports": ["Init"],
+    }));
+    sources.push(DEFS.to_owned());
+    let remaining = MAX_TOTAL_SOURCE_BYTES - DEFS.len();
+    let proof_count = MAX_MODULES - 1;
+    for idx in 0..proof_count {
+        let target_len = remaining / proof_count + usize::from(idx < remaining % proof_count);
+        let name = format!("Big.P{idx}");
+        let sig = format!("theorem {name}.main : Big.two = 2");
+        let head = format!("{sig} := rfl\n");
+        let code = format!("{head}{}", " ".repeat(target_len - head.len()));
+        let deps = if idx == 0 {
+            json!(["Big.Defs"])
+        } else {
+            json!(["Big.Defs", format!("Big.P{}", idx - 1)])
+        };
+        modules.push(json!({
+            "module_name": name,
+            "role": "proof",
+            "source_sha256": sha(&code),
+            "deps": deps,
+            "imports": ["Init"],
+            "signatures": [sig],
+        }));
+        sources.push(code);
+    }
+    assert_eq!(sources.iter().map(String::len).sum::<usize>(), MAX_TOTAL_SOURCE_BYTES);
+    let ok_manifest = json!({
+        "schema_version": 1,
+        "root": format!("Big.P{}", proof_count - 1),
+        "modules": modules,
+    });
+    let (code, ack) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-64-16m", &ok_manifest, &sources),
+        )
+        .await;
+    assert_eq!((code, &ack["status"]), (200, &json!("enqueued")), "{ack}");
+    assert_eq!(rig.store.open_dags(LANE, 10).unwrap(), ["dag-64-16m"]);
 }

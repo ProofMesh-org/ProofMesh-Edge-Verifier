@@ -183,25 +183,24 @@ fn chain(length: usize, fan: usize) -> Manifest {
 
 #[test]
 fn limits_are_exact() {
-    let plan = parse(&chain(MAX_MODULES, 1)).unwrap();
+    assert_eq!(MAX_MANIFEST_BYTES, 2 * 1024 * 1024);
+    assert_eq!(MAX_MODULES, 64);
+    assert_eq!(MAX_DAG_MODULE_SOURCE_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_DEFINITIONS_SOURCE_BYTES, 2 * 1024 * 1024);
+    assert_eq!(MAX_TOTAL_SOURCE_BYTES, 16 * 1024 * 1024);
+
+    let plan = parse(&chain(MAX_MODULES, MAX_MODULES)).unwrap();
     assert_eq!(plan.modules().next().unwrap().module_name, "Big.M0");
     assert_eq!(
         parse(&chain(MAX_MODULES + 1, 1)).unwrap_err(),
         ManifestError::ModuleCount
     );
 
-    // 8 + ... 使边数恰为上限：去掉前几个模块缺的，再补齐。
-    let mut dense = chain(1_000, 9);
-    let edges = |m: &Manifest| m.modules.iter().map(|m| m.deps.len()).sum::<usize>();
-    let mut i = 0;
-    while edges(&dense) > MAX_EDGES {
-        dense.modules[i].deps.remove(0);
-        i += 1;
+    let mut over_edges = chain(MAX_MODULES, 1);
+    while over_edges.modules.iter().map(|m| m.deps.len()).sum::<usize>() <= MAX_EDGES {
+        over_edges.modules[0].deps.push("Big.M0".into());
     }
-    assert_eq!(edges(&dense), MAX_EDGES);
-    assert!(parse(&dense).is_ok());
-    dense.modules[0].deps.insert(0, "Big.M0".into());
-    assert_eq!(parse(&dense).unwrap_err(), ManifestError::TooManyEdges);
+    assert_eq!(parse(&over_edges).unwrap_err(), ManifestError::TooManyEdges);
 }
 
 /// 定理数到上限、名字到最长时，进度仍不超过存储层的 2 MiB。
@@ -252,7 +251,11 @@ fn sources_match_the_manifest() {
         plan.check_sources(&swapped),
         Err(ManifestError::SourceMismatch)
     );
-    for bad in ["".to_owned(), "a\0".into(), "a".repeat(2 * 1_024 * 1_024)] {
+    for bad in [
+        "".to_owned(),
+        "a\0".into(),
+        "a".repeat(MAX_DAG_MODULE_SOURCE_BYTES + 1),
+    ] {
         let mut large = good.clone();
         large.insert(digest.clone(), bad);
         assert_eq!(
@@ -260,6 +263,216 @@ fn sources_match_the_manifest() {
             Err(ManifestError::SourceTooLarge)
         );
     }
+}
+
+#[test]
+fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
+    let exact_4m = format!(
+        "theorem Big.B.main : Big.two = 2 := rfl\n{}",
+        " ".repeat(MAX_DAG_MODULE_SOURCE_BYTES - "theorem Big.B.main : Big.two = 2 := rfl\n".len())
+    );
+    let mut m = manifest();
+    m.modules[1].source_sha256 = sha(&exact_4m);
+    let mut s = sources(&m);
+    s.remove(&sha("theorem Big.B.main : Big.two = 2 := rfl\n"));
+    s.insert(sha(&exact_4m), exact_4m);
+    assert_eq!(parse(&m).unwrap().check_sources(&s), Ok(()));
+
+    // 64 modules (1 definitions + 63 proofs) totalling exactly 16 MiB.
+    let mut modules = Vec::with_capacity(MAX_MODULES);
+    let mut map = BTreeMap::new();
+    let defs_src = DEFS.to_owned();
+    map.insert(sha(&defs_src), defs_src.clone());
+    modules.push(Module {
+        module_name: "Gray.Defs".into(),
+        role: Role::Definitions,
+        source_sha256: sha(&defs_src),
+        deps: Vec::new(),
+        imports: BTreeSet::from(["Init".into()]),
+        signatures: Vec::new(),
+    });
+    let remaining = MAX_TOTAL_SOURCE_BYTES - defs_src.len();
+    let proof_count = MAX_MODULES - 1;
+    for idx in 0..proof_count {
+        let target_len = remaining / proof_count + usize::from(idx < remaining % proof_count);
+        let name = format!("Gray.P{idx}");
+        let sig = format!("theorem {name}.ok : Big.two = 2");
+        let head = format!("{sig} := rfl\n");
+        let code = format!("{head}{}", " ".repeat(target_len - head.len()));
+        let digest = sha(&code);
+        map.insert(digest.clone(), code);
+        let deps = if idx == 0 {
+            vec!["Gray.Defs".to_owned()]
+        } else {
+            vec!["Gray.Defs".to_owned(), format!("Gray.P{}", idx - 1)]
+        };
+        modules.push(Module {
+            module_name: name,
+            role: Role::Proof,
+            source_sha256: digest,
+            deps,
+            imports: BTreeSet::new(),
+            signatures: vec![sig],
+        });
+    }
+    let full_64 = Manifest {
+        schema_version: 1,
+        root: format!("Gray.P{}", proof_count - 1),
+        modules,
+    };
+    let full_plan = parse(&full_64).unwrap();
+    assert_eq!(full_plan.check_sources(&map), Ok(()));
+
+    // +1 byte pushes total source past 16 MiB.
+    let mut over_16m = full_64.clone();
+    let last = over_16m.modules.last_mut().unwrap();
+    let old_code = map.remove(&last.source_sha256).unwrap();
+    let bigger = format!("{old_code} ");
+    last.source_sha256 = sha(&bigger);
+    map.insert(last.source_sha256.clone(), bigger);
+    assert_eq!(
+        parse(&over_16m).unwrap().check_sources(&map),
+        Err(ManifestError::SourceTooLarge)
+    );
+
+    // Pre-deduplication total > 16 MiB via shared source_sha256 is also refused.
+    let shared_code = format!("-- shared\n{}", " ".repeat(3_500_000));
+    let shared_sha = sha(&shared_code);
+    let mut shared_map = BTreeMap::from([(sha(DEFS), DEFS.to_owned()), (shared_sha.clone(), shared_code)]);
+    let mut shared_mods = vec![definitions("Gray.Defs", &[])];
+    for idx in 0..5 {
+        let name = format!("Gray.S{idx}");
+        let deps = if idx == 0 {
+            vec!["Gray.Defs".into()]
+        } else {
+            vec![format!("Gray.S{}", idx - 1)]
+        };
+        shared_mods.push(Module {
+            module_name: name.clone(),
+            role: Role::Proof,
+            source_sha256: shared_sha.clone(),
+            deps,
+            imports: BTreeSet::new(),
+            signatures: vec![format!("theorem {name}.ok : True")],
+        });
+    }
+    let shared_manifest = Manifest {
+        schema_version: 1,
+        root: "Gray.S4".into(),
+        modules: shared_mods,
+    };
+    assert_eq!(
+        parse(&shared_manifest).unwrap().check_sources(&shared_map),
+        Err(ManifestError::SourceTooLarge)
+    );
+    shared_map.clear();
+}
+
+#[test]
+fn grayscale_definitions_budget_rejects_over_2_mib() {
+    let make_defs = |prefix: &str, len: usize| {
+        let head = format!("def {prefix} : Nat := 2\n");
+        format!("{head}{}", " ".repeat(len - head.len()))
+    };
+    let root_src = "theorem Gray.Root.ok : True := trivial\n";
+    let root_mod = |deps: &[&str]| Module {
+        module_name: "Gray.Root".into(),
+        role: Role::Proof,
+        source_sha256: sha(root_src),
+        deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+        imports: BTreeSet::from(["Init".into()]),
+        signatures: vec!["theorem Gray.Root.ok : True".into()],
+    };
+
+    // Exact 2 MiB definitions module is accepted.
+    let exact_2m = make_defs("Gray.d0", MAX_DEFINITIONS_SOURCE_BYTES);
+    let ok_manifest = Manifest {
+        schema_version: 1,
+        root: "Gray.Root".into(),
+        modules: vec![
+            Module {
+                module_name: "Gray.Defs".into(),
+                role: Role::Definitions,
+                source_sha256: sha(&exact_2m),
+                deps: Vec::new(),
+                imports: BTreeSet::from(["Init".into()]),
+                signatures: Vec::new(),
+            },
+            root_mod(&["Gray.Defs"]),
+        ],
+    };
+    let ok_sources = BTreeMap::from([
+        (sha(&exact_2m), exact_2m),
+        (sha(root_src), root_src.to_owned()),
+    ]);
+    assert_eq!(
+        parse(&ok_manifest).unwrap().check_sources(&ok_sources),
+        Ok(())
+    );
+
+    // Single definitions module of 2 MiB + 1 (still <= 4 MiB per-module cap) is rejected.
+    let over_single = make_defs("Gray.d1", MAX_DEFINITIONS_SOURCE_BYTES + 1);
+    let bad_single = Manifest {
+        schema_version: 1,
+        root: "Gray.Root".into(),
+        modules: vec![
+            Module {
+                module_name: "Gray.Defs".into(),
+                role: Role::Definitions,
+                source_sha256: sha(&over_single),
+                deps: Vec::new(),
+                imports: BTreeSet::from(["Init".into()]),
+                signatures: Vec::new(),
+            },
+            root_mod(&["Gray.Defs"]),
+        ],
+    };
+    let bad_single_sources = BTreeMap::from([
+        (sha(&over_single), over_single),
+        (sha(root_src), root_src.to_owned()),
+    ]);
+    let err = parse(&bad_single)
+        .unwrap()
+        .check_sources(&bad_single_sources)
+        .unwrap_err();
+    assert_eq!(err, ManifestError::DefinitionsBudgetExceeded);
+    assert_eq!(err.error_code(), "definitions_budget_exceeded");
+
+    // Two definitions modules summing to 2 MiB + 1 are also rejected.
+    let d_a = make_defs("Gray.da", 1024 * 1024);
+    let d_b = make_defs("Gray.db", 1024 * 1024 + 1);
+    let bad_multi = Manifest {
+        schema_version: 1,
+        root: "Gray.Root".into(),
+        modules: vec![
+            Module {
+                module_name: "Gray.DefsA".into(),
+                role: Role::Definitions,
+                source_sha256: sha(&d_a),
+                deps: Vec::new(),
+                imports: BTreeSet::from(["Init".into()]),
+                signatures: Vec::new(),
+            },
+            Module {
+                module_name: "Gray.DefsB".into(),
+                role: Role::Definitions,
+                source_sha256: sha(&d_b),
+                deps: vec!["Gray.DefsA".into()],
+                imports: BTreeSet::new(),
+                signatures: Vec::new(),
+            },
+            root_mod(&["Gray.DefsB"]),
+        ],
+    };
+    let bad_multi_sources = BTreeMap::from([
+        (sha(&d_a), d_a),
+        (sha(&d_b), d_b),
+        (sha(root_src), root_src.to_owned()),
+    ]);
+    assert_eq!(
+        parse(&bad_multi).unwrap().check_sources(&bad_multi_sources),
+        Err(ManifestError::DefinitionsBudgetExceeded)
+    );
 }
 
 #[test]

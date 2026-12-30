@@ -19,7 +19,7 @@ async fn strangers_reach_neither_verifier() {
         404
     );
     assert_eq!(shadow.host.get("/v1/status").await.0, 405);
-    let huge = vec![b' '; 2_621_441];
+    let huge = vec![b' '; pmev_contract::pm_v1::MAX_LEAN_PAYLOAD_BYTES + 1];
     assert_eq!(
         shadow.host.post_bytes("/v1/enqueue-lean", huge).await.0,
         413

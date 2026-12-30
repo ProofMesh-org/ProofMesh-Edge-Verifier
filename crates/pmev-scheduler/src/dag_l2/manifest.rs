@@ -1,4 +1,4 @@
-use super::{MAX_EDGES, MAX_MODULES, MAX_THEOREMS};
+use super::{MAX_DEFINITIONS_SOURCE_BYTES, MAX_EDGES, MAX_MODULES, MAX_THEOREMS};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
 
@@ -36,8 +36,20 @@ pub enum ManifestError {
     UnusedSource,
     SourceMismatch,
     SourceTooLarge,
+    /// `Role::Definitions` 模块源码总和超过 `MAX_DEFINITIONS_SOURCE_BYTES` (`2 MiB`)。
+    DefinitionsBudgetExceeded,
     /// 源码自带 import；头部只能由清单生成。
     ImportInSource(String),
+}
+
+impl ManifestError {
+    /// 稳定协议错误码。`DefinitionsBudgetExceeded` 返回契约规定的 `"definitions_budget_exceeded"`。
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::DefinitionsBudgetExceeded => "definitions_budget_exceeded",
+            _ => "manifest_rejected",
+        }
+    }
 }
 
 impl fmt::Display for ManifestError {
@@ -73,6 +85,10 @@ impl fmt::Display for ManifestError {
             Self::UnusedSource => f.write_str("a source belongs to no module"),
             Self::SourceMismatch => f.write_str("a source does not match its digest"),
             Self::SourceTooLarge => f.write_str("a source is empty or the sources are too large"),
+            Self::DefinitionsBudgetExceeded => write!(
+                f,
+                "definitions_budget_exceeded: definitions modules exceed {MAX_DEFINITIONS_SOURCE_BYTES} bytes"
+            ),
             Self::ImportInSource(m) => {
                 write!(f, "the source of module {m} contains the word import")
             }

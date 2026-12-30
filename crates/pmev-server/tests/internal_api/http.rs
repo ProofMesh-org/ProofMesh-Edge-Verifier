@@ -44,12 +44,14 @@ async fn authentication_comes_before_the_body() {
 
 #[tokio::test]
 async fn oversized_bodies_are_refused() {
+    use pmev_contract::pm_v1::MAX_LEAN_PAYLOAD_BYTES;
+
     let dir = tempfile::tempdir().unwrap();
     let running = Running::start(config(&vars(dir.path()))).await;
     let host = running.host("L1");
     let too_large = (413, b"{\"error\":\"payload_too_large\"}".to_vec());
     assert_eq!(
-        host.post_bytes("/v1/enqueue-lean", vec![b' '; 2_621_441])
+        host.post_bytes("/v1/enqueue-lean", vec![b' '; MAX_LEAN_PAYLOAD_BYTES + 1])
             .await,
         too_large
     );
@@ -59,7 +61,7 @@ async fn oversized_bodies_are_refused() {
     );
     // At the limit the content decides: only blanks are not JSON.
     assert_eq!(
-        host.post_bytes("/v1/enqueue-lean", vec![b' '; 2_621_440])
+        host.post_bytes("/v1/enqueue-lean", vec![b' '; MAX_LEAN_PAYLOAD_BYTES])
             .await
             .0,
         400

@@ -512,13 +512,15 @@ fn payloads_written_by_the_host_are_accepted() {
         );
     }
 
-    let mut host = host_payload(2 * 1024 * 1024 - 1_024, None);
-    host.signatures
-        .extend((0..20).map(|i| format!("theorem s{i} : {}", "x".repeat(16_000))));
-    let body = serde_json::to_vec(&host).unwrap();
-    assert!(body.len() > 2 * 1024 * 1024 && body.len() <= MAX_LEAN_PAYLOAD_BYTES);
-    let ours: LeanPayload = serde_json::from_slice(&body).unwrap();
-    ours.validate().unwrap();
+    for extra in [2 * 1024 * 1024 - 1_024, 8 * 1024 * 1024 - 1_024] {
+        let mut host = host_payload(extra, None);
+        host.signatures
+            .extend((0..20).map(|i| format!("theorem s{i} : {}", "x".repeat(16_000))));
+        let body = serde_json::to_vec(&host).unwrap();
+        assert!(body.len() > extra && body.len() <= MAX_LEAN_PAYLOAD_BYTES);
+        let ours: LeanPayload = serde_json::from_slice(&body).unwrap();
+        ours.validate().unwrap();
+    }
 }
 
 /// xorshift64*; fixed seeds keep failures reproducible.

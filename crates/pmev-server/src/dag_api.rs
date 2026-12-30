@@ -97,8 +97,8 @@ impl DagLane {
         }))
     }
 
-    /// Blocking. The inner error is about the manifest or its sources.
-    fn enqueue(&self, bytes: &[u8]) -> Result<Result<EnqueueAck, String>, ApiError> {
+    /// Blocking. The inner refusal is about the manifest or its sources.
+    fn enqueue(&self, bytes: &[u8]) -> Result<Result<EnqueueAck, Refusal>, ApiError> {
         let submission: Submission = parse_json(bytes)?;
         let request = submission.request;
         request.validate().map_err(|_| ApiError::INVALID)?;
@@ -109,10 +109,18 @@ impl DagLane {
             .and_then(|plan| plan.check_sources(&submission.sources).map(|()| plan))
         {
             Ok(plan) => plan,
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => {
+                return Ok(Err(Refusal {
+                    error: error.error_code(),
+                    detail: error.to_string(),
+                }))
+            }
         };
         if let Err(detail) = mode_m::check(&plan, &submission.sources) {
-            return Ok(Err(detail));
+            return Ok(Err(Refusal {
+                error: "manifest_rejected",
+                detail,
+            }));
         }
         let envelope = serde_json::to_string(&request).map_err(|_| ApiError::INTERNAL)?;
         let root = plan.root();
@@ -195,13 +203,7 @@ async fn enqueue_dag(State(lane): State<Lane>, body: Body) -> Result<Response, A
         .await?;
     Ok(match answer {
         Ok(ack) => json(StatusCode::OK, &ack),
-        Err(error) => json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &Refusal {
-                error: "manifest_rejected",
-                detail: error,
-            },
-        ),
+        Err(refusal) => json(StatusCode::UNPROCESSABLE_ENTITY, &refusal),
     })
 }
 

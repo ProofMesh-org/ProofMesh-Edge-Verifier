@@ -13,8 +13,10 @@ use crate::error::{Result, StoreError};
 use crate::payload::{relative_path, sha256_hex, MAX_PAYLOAD_BYTES};
 use pmev_contract::pm_v1::{
     is_valid_identifier, EnqueueAck, EnqueueStatus, FailureClass, LeanPayload, Outcome, Request,
-    DRAFT_CAPABILITY, MAX_ATTEMPTS_LIMIT,
+    DRAFT_CAPABILITY, LARGE_SINGLE_FILE_MIN_MEMORY_MB, LARGE_SINGLE_FILE_SOURCE_BYTES,
+    MAX_ATTEMPTS_LIMIT,
 };
+use pmev_contract::tier::MemoryTier;
 use rusqlite::{params, Connection, OptionalExtension};
 
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
@@ -190,8 +192,16 @@ pub(crate) fn prepare_job(new: NewJob) -> Result<(PreparedJob, Vec<u8>)> {
         lane_id,
         payload,
         request_envelope,
-        schedule,
+        mut schedule,
     } = new;
+    if matches!(
+        payload.request.capability.as_str(),
+        "lean4:l1" | DRAFT_CAPABILITY
+    ) && payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES
+    {
+        schedule.min_memory_tier = schedule.min_memory_tier.max(MemoryTier::T2_32G);
+        schedule.est_peak_ram_mb = schedule.est_peak_ram_mb.max(LARGE_SINGLE_FILE_MIN_MEMORY_MB);
+    }
     check(is_valid_identifier(&lane_id), "invalid lane_id")?;
     check(payload.validate().is_ok(), "invalid payload")?;
     check(

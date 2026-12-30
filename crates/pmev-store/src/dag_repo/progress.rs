@@ -12,9 +12,9 @@ use pmev_contract::pm_v1::{is_valid_sha256_hex, EnqueueAck};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 
-const MAX_SOURCES: usize = 1_024;
-const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SOURCES_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SOURCES: usize = 64;
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOURCES_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROGRESS_BYTES: usize = 2 * 1024 * 1024;
 
 fn check_progress(progress: &str) -> Result<()> {

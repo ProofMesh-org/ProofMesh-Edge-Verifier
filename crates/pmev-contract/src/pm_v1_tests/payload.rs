@@ -37,6 +37,14 @@ fn missing_imports_differ_from_empty_imports() {
 
 #[test]
 fn payload_text_limits() {
+    assert_eq!(MAX_SOURCE_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_LEAN_PAYLOAD_BYTES, 12 * 1024 * 1024);
+    assert_eq!(MAX_PLAN_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_QUEUE_FILE_BYTES, 64 * 1024 * 1024);
+    assert_eq!(LARGE_SINGLE_FILE_SOURCE_BYTES, 2 * 1024 * 1024);
+    assert_eq!(LARGE_SINGLE_FILE_MIN_MEMORY_MB, 16 * 1024);
+
+    assert!(accepts(|p| set_source(p, "x".repeat(6 * 1024 * 1024))));
     assert!(accepts(|p| set_source(p, "x".repeat(MAX_SOURCE_BYTES))));
     assert!(!accepts(|p| set_source(
         p,
