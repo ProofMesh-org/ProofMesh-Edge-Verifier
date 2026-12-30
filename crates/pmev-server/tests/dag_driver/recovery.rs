@@ -118,7 +118,7 @@ fn recovery_preflight_checks_pending_scope_without_reissuing_a_completed_receipt
 #[test]
 fn crash_and_restart_recovery_mid_dag_and_before_settlement() {
     let dir = tempfile::tempdir().unwrap();
-    let now = 1_700_000_000_000u64;
+    let now = pmev_server::now_ms();
     let (manifest, sources) = chain_manifest();
     let plan = Plan::parse(&manifest).unwrap();
 

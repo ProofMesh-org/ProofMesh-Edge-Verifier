@@ -141,6 +141,14 @@ impl DagDriver {
                 "refusing to sign non-DAG capability",
             ));
         }
+        for child in self
+            .store
+            .bound_dag_modules(self.lane_id(), &request.request_id)?
+        {
+            self.store
+                .conclude_dag_child(self.lane_id(), &request.request_id, &child, now)?;
+            self.clear_module_confirmations(&child);
+        }
         let lease = self.store.settle_dag(
             &self.config.lane_id,
             &request.request_id,
@@ -183,15 +191,13 @@ impl DagDriver {
                 continue;
             };
             let mod_req_id = module_task_id(parent, &order);
-            // A crash can leave Building durable before the enqueue. Already
-            // retired jobs may also have aged out while the DAG was open.
-            match self
-                .store
-                .conclude_dag_module(&self.config.lane_id, &mod_req_id, now)
-            {
-                Ok(_) | Err(StoreError::UnknownJob) => self.clear_module_confirmations(&mod_req_id),
-                Err(err) => return Err(err.into()),
-            }
+            self.store.conclude_dag_child(
+                self.lane_id(),
+                &parent.request.request_id,
+                &mod_req_id,
+                now,
+            )?;
+            self.clear_module_confirmations(&mod_req_id);
         }
         Ok(())
     }

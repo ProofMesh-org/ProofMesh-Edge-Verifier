@@ -186,6 +186,10 @@ impl DagDriver {
             }
         };
         let parent = &binding.parent;
+        // Check the unredacted row before comparing the worker payload.
+        if !self.store.owns_dag_module(lane, parent, id)? {
+            return Err(mismatch());
+        }
         let bundle = self
             .load_dispatch_bundle(parent, id)?
             .ok_or_else(mismatch)?;

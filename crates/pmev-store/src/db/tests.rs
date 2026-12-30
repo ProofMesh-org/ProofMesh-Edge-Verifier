@@ -156,6 +156,53 @@ fn schema_eight_rejects_partial_or_modified_uptime_schema() {
 }
 
 #[test]
+fn rollback_to_008_and_back_preserves_dag_storage_with_or_without_points() {
+    for uptime_from_ms in [None, Some(0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            uptime_from_ms,
+            ..StoreOptions::default()
+        };
+        Store::open(dir.path(), options)
+            .unwrap()
+            .prepare_dag_storage()
+            .unwrap();
+        let db = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
+        db.execute_batch(
+            "INSERT INTO dag_artifacts(generation, lane_id, request_id) VALUES (123, 'lane', 'old')",
+        ).unwrap();
+        db.execute_batch(include_str!("../008_resource_backoff.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 8).unwrap();
+
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        assert_eq!(pragma_i64(&db, "user_version").unwrap(), 7);
+        assert_eq!(
+            store.retired_dags("lane", 0, 1).unwrap(),
+            [(123, "old".into(), false)]
+        );
+    }
+}
+
+#[test]
+fn schema_eight_rejects_partial_or_modified_dag_schema() {
+    for change in [
+        "DROP TABLE dag_dispatch",
+        "DROP INDEX dag_reverse",
+        "DROP INDEX dag_retired; CREATE INDEX dag_retired ON dag_artifacts(lane_id, generation)",
+        "ALTER TABLE dag_artifacts ADD COLUMN future BLOB",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = schema_eight(dir.path(), true);
+        crate::dag_repo::ensure_dag_storage(&db).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
+    }
+}
+
+#[test]
 fn schema_eight_conflicting_profiles_are_preserved() {
     let dir = tempfile::tempdir().unwrap();
     let db = schema_eight(dir.path(), true);

@@ -2,7 +2,7 @@
 fn proof_rejection_on_intermediate_module_stops_downstream_and_settles_failed() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
-    let now = 1_700_000_000_000u64;
+    let now = pmev_server::now_ms();
     register_worker(&store, "draft-0123456789ab", "member-worker-1", now);
     register_worker(&store, "draft-fedcba987654", "member-worker-2", now);
 

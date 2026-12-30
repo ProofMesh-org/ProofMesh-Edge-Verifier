@@ -26,8 +26,8 @@ impl DagDriver {
             .collect()
     }
 
-    // Progress::start_clock is first-write-wins. Topological order need not
-    // match actual execution order, so take the minimum before recording it.
+    // Legacy drivers could record the first child in plan order, even if a
+    // sibling started earlier. Include already sealed children still retained.
     pub(super) fn recover_start(
         &self,
         parent: &LeanPayload,
@@ -35,18 +35,35 @@ impl DagDriver {
         progress: &mut Progress,
         revision: &mut u64,
     ) -> Result<(), DagDriverError> {
-        if progress.started_at_ms().is_some() {
+        let request_id = &parent.request.request_id;
+        let lane = self.lane_id();
+        let ids = if self.store.dag_generation(lane, request_id)?.is_some() {
+            self.store.bound_dag_modules(lane, request_id)?
+        } else {
+            // Pre-upgrade dispatch bindings were only stored on disk.
+            plan.modules()
+                .filter(|m| m.role == Role::Proof)
+                .filter_map(|m| progress.order(plan, &m.module_name))
+                .map(|order| module_task_id(parent, &order))
+                .collect()
+        };
+        let Some(start) = self.store.first_dag_start(lane, request_id, &ids)? else {
             return Ok(());
+        };
+        match progress.started_at_ms() {
+            Some(previous) if previous <= start => return Ok(()),
+            None => progress.start_clock(start),
+            Some(_) => {
+                // start_clock is first-write-wins. Repair only this field of
+                // the old snapshot and revalidate all progress invariants.
+                let mut snapshot = serde_json::to_value(&*progress)
+                    .map_err(|e| DagDriverError::CorruptArtifact(e.to_string()))?;
+                snapshot["started_at_ms"] = start.into();
+                *progress = Progress::from_json(plan, &snapshot.to_string())
+                    .map_err(|_| DagDriverError::Config("invalid corrected DAG clock"))?;
+            }
         }
-        let ids = Self::running_proof_ids(parent, plan, progress);
-        if !ids.is_empty() {
-            let Some(start) = self.store.first_dag_start(self.lane_id(), &ids)? else {
-                return Ok(());
-            };
-            progress.start_clock(start);
-            *revision =
-                self.save_progress(&parent.request.request_id, *revision, progress, self.now())?;
-        }
+        *revision = self.save_progress(request_id, *revision, progress, self.now())?;
         Ok(())
     }
 
@@ -86,8 +103,27 @@ impl DagDriver {
                 continue;
             };
 
+            // A pre-upgrade Building snapshot may refer to a stale row or a
+            // completely unrelated parent. Never inspect its leases as proof.
+            if !self
+                .store
+                .owns_dag_module(self.lane_id(), request_id, &mod_req_id)?
+            {
+                let _ = progress.fail(
+                    plan,
+                    &module_name,
+                    FailureClass::Environment,
+                    "DAG module request ID conflicts with another job",
+                );
+                *revision = self.save_progress(request_id, *revision, progress, now)?;
+                continue;
+            }
             // The job may have started since the initial snapshot.
-            if mod_job.first_started_at_ms.is_some() && progress.started_at_ms().is_none() {
+            if mod_job.first_started_at_ms.is_some_and(|start| {
+                progress
+                    .started_at_ms()
+                    .is_none_or(|previous| start < previous)
+            }) {
                 self.recover_start(parent, plan, progress, revision)?;
             }
             let now = self.now();
@@ -257,9 +293,19 @@ impl DagDriver {
             // Persist `DispatchBundle` and mark `Building` in `Progress` BEFORE `store.enqueue`
             // so a crash at any point either resumes cleanly or replays idempotently.
             let mod_req_id = module_task_id(parent, &order);
+            // fail() requires Building. Persist it only after binding succeeds,
+            // or persist the terminal fault directly on an ID collision.
+            if progress.start(plan, &module_name).is_err() {
+                continue;
+            }
             if let Err(err) =
                 self.persist_dispatch_bundle(request_id, plan, &module_name, &mod_req_id)
             {
+                if let DagDriverError::Store(ref cause) = err {
+                    if !matches!(cause, StoreError::RequestConflict) {
+                        return Err(err);
+                    }
+                }
                 let _ = progress.fail(
                     plan,
                     &module_name,
@@ -267,9 +313,6 @@ impl DagDriver {
                     &format!("cannot prepare edge dependencies: {err}"),
                 );
                 *revision = self.save_progress(request_id, *revision, progress, now)?;
-                continue;
-            }
-            if progress.start(plan, &module_name).is_err() {
                 continue;
             }
             *revision = self.save_progress(request_id, *revision, progress, now)?;

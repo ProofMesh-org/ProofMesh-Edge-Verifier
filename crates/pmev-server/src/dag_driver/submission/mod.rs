@@ -161,6 +161,16 @@ impl DagDriver {
                 let member_lower = lease.member_id.to_ascii_lowercase();
                 let is_central = self.config.central_members.contains(&member_lower);
 
+                // Loading upstream artifacts can consume the remaining budget.
+                if self.check_and_expire_deadline(
+                    request_id,
+                    plan,
+                    progress,
+                    revision,
+                    self.now(),
+                )? {
+                    return Ok(());
+                }
                 let verdict = self.reviewer.review_closure(review_req);
                 let now = self.now();
                 if self.check_and_expire_deadline(request_id, plan, progress, revision, now)? {

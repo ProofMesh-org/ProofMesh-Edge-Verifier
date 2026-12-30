@@ -63,3 +63,4 @@ include!("lifecycle.rs");
 include!("recovery.rs");
 include!("generation.rs");
 include!("closure_review.rs");
+include!("upgrade.rs");

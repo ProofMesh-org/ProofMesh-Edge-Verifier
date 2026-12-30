@@ -128,6 +128,24 @@ pub(super) fn enqueue_dag_direct(
     sources: &BTreeMap<String, String>,
     now: u64,
 ) {
+    enqueue_dag_for(
+        store,
+        request_id,
+        manifest,
+        sources,
+        "member-submitter",
+        now,
+    );
+}
+
+pub(super) fn enqueue_dag_for(
+    store: &Store,
+    request_id: &str,
+    manifest: &str,
+    sources: &BTreeMap<String, String>,
+    submitter: &str,
+    now: u64,
+) {
     let plan = Plan::parse(manifest).unwrap();
     plan.check_sources(sources).unwrap();
     let raw_payload = payload_for(request_id, DAG_CAPABILITY, ENV, manifest);
@@ -142,7 +160,7 @@ pub(super) fn enqueue_dag_direct(
         required_modules: BTreeSet::new(),
         target_module: Some(root.module_name.clone()),
         allow_sorry: false,
-        submitter_member_id: Some("member-submitter".into()),
+        submitter_member_id: Some(submitter.into()),
     };
     store
         .enqueue_dag(

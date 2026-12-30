@@ -189,6 +189,16 @@ pub async fn start(
             u64::try_from(edge.max_unstarted.as_millis()).unwrap_or(options.max_unstarted_ms);
     }
     let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
+    {
+        let store = store.clone();
+        let active = config.dag.as_ref().map(|lane| lane.id.clone());
+        tokio::task::spawn_blocking(move || {
+            DagDriver::recover_disabled_lanes(&store, active.as_deref())
+        })
+        .await
+        .map_err(|_| StartError::Dag("DAG lease recovery aborted".into()))?
+        .map_err(|err| StartError::Dag(err.to_string()))?;
+    }
     let metrics = Arc::new(Metrics::default());
     let wake = Arc::new(Notify::new());
     let settle =

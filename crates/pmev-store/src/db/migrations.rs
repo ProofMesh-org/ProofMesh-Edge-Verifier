@@ -77,14 +77,17 @@ fn validate_schema_eight(conn: &Connection, mixed: bool) -> Result<()> {
         expected.execute_batch(CLAIM_HISTORY_INDEX)?;
     }
     expected.execute_batch(include_str!("../008_resource_backoff.sql"))?;
-    let actual = schema(conn)?;
-    if actual != schema(&expected)? {
-        // A legacy 008 rollback leaves the optional v7 Points tables intact.
-        // Compare their full DDL even when Points is disabled on re-upgrade.
+    // A rollback preserves each optional v7 extension independently. Use
+    // presence only to choose the expected schema. Still compare every DDL
+    // statement, including indexes, constraints and predicates.
+    if conn.table_exists(None, "dag_artifacts")? {
+        crate::dag_repo::ensure_dag_storage(&expected)?;
+    }
+    if conn.table_exists(None, "uptime_cursor")? {
         crate::uptime::initialize(&mut expected, 0)?;
-        if actual != schema(&expected)? {
-            return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
-        }
+    }
+    if schema(conn)? != schema(&expected)? {
+        return Err(StoreError::DatabaseCorrupt("unrecognized schema 8".into()));
     }
     if mixed
         && conn.query_row(

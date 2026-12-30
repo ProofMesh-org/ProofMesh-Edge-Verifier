@@ -328,28 +328,7 @@ fn recovery_releases_old_completed_parent_submissions_and_preserves_live_orders(
         for id in ["stranded", "live"] {
             edge_complete_module_with_kproof(&store, state, WORKER, None, id.as_bytes(), START);
         }
-        // Simulate the old completion order and crash before any retirement.
-        let parent = store.dag(LANE, "stranded").unwrap().unwrap();
-        let lease = store
-            .settle_dag(LANE, "stranded", "dag-center", START + LIMIT)
-            .unwrap();
-        let receipt = Receipt::from_request_and_lease(
-            &parent.payload.request,
-            &lease.execution_lease(),
-            Outcome::InfraFault,
-            Some(FailureClass::Timeout),
-            false,
-            None,
-        );
-        let signed = make_signer(state).issue(&receipt).unwrap();
-        store
-            .complete(
-                &lease.lease_ref(),
-                &lease.worker_id,
-                pmev_store::Verdict::Signed(signed),
-                START + LIMIT,
-            )
-            .unwrap();
+        complete_before_retirement(&store, state, "stranded");
         assert_eq!(store.pending_certificates(MEMBER).unwrap(), 2);
     }
     let store = open();
@@ -367,4 +346,29 @@ fn recovery_releases_old_completed_parent_submissions_and_preserves_live_orders(
         parse_receipt_from_status(&store, &signer, "stranded").failure_class,
         Some(FailureClass::Timeout)
     );
+}
+
+fn complete_before_retirement(store: &Store, state: &Path, id: &str) {
+    // Simulate the old completion order and crash before any retirement.
+    let parent = store.dag(LANE, id).unwrap().unwrap();
+    let lease = store
+        .settle_dag(LANE, id, "dag-center", START + LIMIT)
+        .unwrap();
+    let receipt = Receipt::from_request_and_lease(
+        &parent.payload.request,
+        &lease.execution_lease(),
+        Outcome::InfraFault,
+        Some(FailureClass::Timeout),
+        false,
+        None,
+    );
+    let signed = make_signer(state).issue(&receipt).unwrap();
+    store
+        .complete(
+            &lease.lease_ref(),
+            &lease.worker_id,
+            pmev_store::Verdict::Signed(signed),
+            START + LIMIT,
+        )
+        .unwrap();
 }
