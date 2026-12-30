@@ -46,7 +46,7 @@ impl Store {
                 .prepare_cached(
                     "SELECT job_id, lane_id, request_id, payload_sha256 FROM jobs
                      WHERE state IN ('completed', 'exhausted') AND updated_at_ms < ?1
-                     ORDER BY updated_at_ms LIMIT ?2",
+                     ORDER BY updated_at_ms, job_id LIMIT ?2",
                 )?
                 .query_map(params![before, limit], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -60,10 +60,19 @@ impl Store {
             let has_dags: bool = conn
                 .prepare_cached("SELECT EXISTS (SELECT 1 FROM dag_sources)")?
                 .query_row([], |r| r.get(0))?;
+            if has_dags {
+                crate::dag_repo::ensure_dag_storage(conn)?;
+            }
             let mut files = Vec::with_capacity(rows.len());
             for row in &rows {
                 files.push(row.3.clone());
                 if has_dags {
+                    // Pruning may run before the first upgraded driver starts.
+                    // The FK detaches this row on delete, preserving the GC intent.
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO dag_artifacts(generation, job_id, lane_id, request_id, legacy)
+                         SELECT job_id, job_id, ?2, ?3, 1 FROM dags WHERE job_id = ?1",
+                    )?.execute(params![row.0, row.1, row.2])?;
                     files.extend(texts(
                         conn,
                         "SELECT source_sha256 FROM dag_sources WHERE job_id = ?1",
@@ -97,7 +106,7 @@ impl Store {
         self.remove_unused_payloads(self.inner.payloads.list()?)
     }
 
-    fn remove_unused_payloads(&self, mut digests: Vec<String>) -> Result<usize> {
+    pub(crate) fn remove_unused_payloads(&self, mut digests: Vec<String>) -> Result<usize> {
         if digests.is_empty() {
             return Ok(0);
         }

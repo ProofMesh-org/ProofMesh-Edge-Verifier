@@ -21,13 +21,30 @@ use std::path::PathBuf;
 const MAX_EDGE_SOURCE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 impl DagDriver {
-    /// Artifact root directory for a specific DAG request:
-    /// `<state_dir>/dag/<lane>/<request_sha256>/`.
-    pub fn dag_dir(&self, request_id: &str) -> PathBuf {
+    pub(super) fn lane_dir(&self) -> PathBuf {
         self.state_dir
             .join("dag")
-            .join(safe_segment(&self.config.lane_id))
-            .join(sha256_hex(request_id.as_bytes()))
+            .join(safe_segment(self.lane_id()))
+    }
+
+    pub(super) fn generation_dir(&self, request_id: &str, generation: Option<u64>) -> PathBuf {
+        let hash = sha256_hex(request_id.as_bytes());
+        self.lane_dir().join(match generation {
+            Some(id) => format!("{hash}-{id}"),
+            None => hash,
+        })
+    }
+
+    /// Inspect the current directory. Production I/O always uses the fallible
+    /// lookup below and never falls back to legacy files on a database error.
+    pub fn dag_dir(&self, request_id: &str) -> PathBuf {
+        self.artifact_dir(request_id)
+            .unwrap_or_else(|_| self.generation_dir(request_id, None))
+    }
+
+    pub(super) fn artifact_dir(&self, request_id: &str) -> Result<PathBuf, DagDriverError> {
+        let generation = self.store.dag_generation(self.lane_id(), request_id)?;
+        Ok(self.generation_dir(request_id, generation))
     }
 
     /// Loads the persisted edge dispatch bundle (`SourceModule` list) for a `lean4:dag-module`
@@ -38,7 +55,7 @@ impl DagDriver {
         module_request_id: &str,
     ) -> Result<Option<DispatchBundle>, DagDriverError> {
         let path = self
-            .dag_dir(parent_request_id)
+            .artifact_dir(parent_request_id)?
             .join("dispatch")
             .join(format!("{}.json", sha256_hex(module_request_id.as_bytes())));
         if fs::symlink_metadata(&path).is_err() {
@@ -51,10 +68,29 @@ impl DagDriver {
         Ok(Some(bundle))
     }
 
-    pub(super) fn module_dir(&self, request_id: &str, module_name: &str) -> PathBuf {
-        self.dag_dir(request_id)
+    pub(super) fn module_dir(
+        &self,
+        request_id: &str,
+        module_name: &str,
+    ) -> Result<PathBuf, DagDriverError> {
+        Ok(self
+            .artifact_dir(request_id)?
             .join("modules")
-            .join(sha256_hex(module_name.as_bytes()))
+            .join(sha256_hex(module_name.as_bytes())))
+    }
+
+    fn create_module_dir(
+        &self,
+        request_id: &str,
+        module_name: &str,
+    ) -> Result<PathBuf, DagDriverError> {
+        let root = self.artifact_dir(request_id)?;
+        let modules = root.join("modules");
+        let dir = modules.join(sha256_hex(module_name.as_bytes()));
+        ensure_dir_no_symlink(&root)?;
+        ensure_dir_no_symlink(&modules)?;
+        ensure_dir_no_symlink(&dir)?;
+        Ok(dir)
     }
 
     pub(super) fn persist_definition_artifact(
@@ -64,11 +100,8 @@ impl DagDriver {
         artifact_sha256: &str,
         compiled: &CompiledModule,
     ) -> Result<(), DagDriverError> {
-        let dir = self.module_dir(request_id, module_name);
+        let dir = self.create_module_dir(request_id, module_name)?;
         let olean_dir = dir.join("olean");
-        ensure_dir_no_symlink(&self.dag_dir(request_id))?;
-        ensure_dir_no_symlink(&self.dag_dir(request_id).join("modules"))?;
-        ensure_dir_no_symlink(&dir)?;
         ensure_dir_no_symlink(&olean_dir)?;
 
         let mut olean_rel_paths = Vec::with_capacity(compiled.olean_files.len());
@@ -113,11 +146,8 @@ impl DagDriver {
         raw_kproof_bytes: &[u8],
         seal: &CompiledSeal,
     ) -> Result<(), DagDriverError> {
-        let dir = self.module_dir(request_id, module_name);
+        let dir = self.create_module_dir(request_id, module_name)?;
         let olean_dir = dir.join("olean");
-        ensure_dir_no_symlink(&self.dag_dir(request_id))?;
-        ensure_dir_no_symlink(&self.dag_dir(request_id).join("modules"))?;
-        ensure_dir_no_symlink(&dir)?;
         ensure_dir_no_symlink(&olean_dir)?;
 
         let mut olean_rel_paths = Vec::with_capacity(seal.olean_files.len());
@@ -160,10 +190,7 @@ impl DagDriver {
         raw_kproof_sha256: &str,
         raw_kproof_bytes: &[u8],
     ) -> Result<(), DagDriverError> {
-        let dir = self.module_dir(request_id, module_name);
-        ensure_dir_no_symlink(&self.dag_dir(request_id))?;
-        ensure_dir_no_symlink(&self.dag_dir(request_id).join("modules"))?;
-        ensure_dir_no_symlink(&dir)?;
+        let dir = self.create_module_dir(request_id, module_name)?;
 
         write_atomic(&dir.join("raw.kproof"), raw_kproof_bytes)
             .map_err(|err| DagDriverError::Io("write root raw.kproof".into(), err))?;
@@ -189,7 +216,7 @@ impl DagDriver {
         request_id: &str,
         module_name: &str,
     ) -> Result<ModuleArtifactMeta, DagDriverError> {
-        let path = self.module_dir(request_id, module_name).join("meta.json");
+        let path = self.module_dir(request_id, module_name)?.join("meta.json");
         let bytes = read_regular(&path, MAX_META_BYTES)
             .map_err(|err| DagDriverError::Io(format!("read meta.json of {module_name}"), err))?;
         let meta: ModuleArtifactMeta = serde_json::from_slice(&bytes).map_err(|err| {
@@ -212,7 +239,7 @@ impl DagDriver {
         let mut dirs = Vec::new();
         for upstream in transitive_upstream_modules(plan, module_name) {
             let olean_dir = self
-                .module_dir(request_id, &upstream.module_name)
+                .module_dir(request_id, &upstream.module_name)?
                 .join("olean");
             let meta = fs::symlink_metadata(&olean_dir).map_err(|err| {
                 DagDriverError::Io(
@@ -250,7 +277,7 @@ impl DagDriver {
                 )));
             };
             let source_path = self
-                .module_dir(request_id, &upstream.module_name)
+                .module_dir(request_id, &upstream.module_name)?
                 .join("edge_source.lean");
             let source_bytes =
                 read_regular(&source_path, MAX_EDGE_SOURCE_FILE_BYTES).map_err(|err| {
@@ -274,8 +301,9 @@ impl DagDriver {
             module_name: module_name.to_owned(),
             source_modules,
         };
-        let dispatch_dir = self.dag_dir(request_id).join("dispatch");
-        ensure_dir_no_symlink(&self.dag_dir(request_id))?;
+        let root = self.artifact_dir(request_id)?;
+        let dispatch_dir = root.join("dispatch");
+        ensure_dir_no_symlink(&root)?;
         ensure_dir_no_symlink(&dispatch_dir)?;
         let bytes = serde_json::to_vec(&bundle)
             .map_err(|err| DagDriverError::CorruptArtifact(err.to_string()))?;
@@ -322,7 +350,7 @@ impl DagDriver {
         let mut upstream_proofs = Vec::new();
         let mut upstream_olean_dirs = Vec::new();
         for upstream in transitive_upstream_modules(plan, &module.module_name) {
-            let dir = self.module_dir(request_id, &upstream.module_name);
+            let dir = self.module_dir(request_id, &upstream.module_name)?;
             let meta = self.load_module_meta(request_id, &upstream.module_name)?;
             // The driver may have restarted since dispatch. A local file and its
             // metadata can agree with each other but belong to a different order.

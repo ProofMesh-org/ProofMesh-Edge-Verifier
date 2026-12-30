@@ -1,6 +1,6 @@
 //! Sign and settle parent DAGs, retire internal jobs and commit progress.
 
-use super::{DagDriver, DagDriverError, LOG_TARGET};
+use super::{DagDriver, DagDriverError};
 
 use pmev_arbiter::receipt_signer::receipt_worker_id;
 use pmev_contract::pm_v1::{
@@ -27,6 +27,9 @@ impl DagDriver {
                 "refusing to sign non-DAG capability",
             ));
         }
+        // Terminal progress is durable. Keep the parent discoverable until every
+        // child has released its lease, including after a partial retirement.
+        self.retire_all_modules(parent, plan, progress, now)?;
         let lease = self.store.settle_dag(
             &self.config.lane_id,
             request_id,
@@ -124,8 +127,6 @@ impl DagDriver {
             }
         }
 
-        // Retire every proof module job ever dispatched for this DAG (idempotent).
-        self.retire_all_modules(parent, plan, progress, now);
         Ok(())
     }
 
@@ -167,7 +168,13 @@ impl DagDriver {
         Ok(())
     }
 
-    fn retire_all_modules(&self, parent: &LeanPayload, plan: &Plan, progress: &Progress, now: u64) {
+    fn retire_all_modules(
+        &self,
+        parent: &LeanPayload,
+        plan: &Plan,
+        progress: &Progress,
+        now: u64,
+    ) -> Result<(), DagDriverError> {
         for module in plan.modules() {
             if module.role != Role::Proof {
                 continue;
@@ -176,21 +183,17 @@ impl DagDriver {
                 continue;
             };
             let mod_req_id = module_task_id(parent, &order);
-            if let Err(err) = self
+            // A crash can leave Building durable before the enqueue. Already
+            // retired jobs may also have aged out while the DAG was open.
+            match self
                 .store
                 .conclude_dag_module(&self.config.lane_id, &mod_req_id, now)
             {
-                if !matches!(err, StoreError::UnknownJob) {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        lane = %self.config.lane_id,
-                        module = %module.module_name,
-                        %err,
-                        "could not retire DAG module job"
-                    );
-                }
+                Ok(_) | Err(StoreError::UnknownJob) => self.clear_module_confirmations(&mod_req_id),
+                Err(err) => return Err(err.into()),
             }
         }
+        Ok(())
     }
 
     pub(super) fn save_progress(

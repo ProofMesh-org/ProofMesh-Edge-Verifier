@@ -14,7 +14,7 @@
 //!   closure), and requires both `sieve` and official `kproof-replay` to accept the exact
 //!   locked bytes with an empty `assumed` set and only standard kernel axioms.
 //! - [`DagDriver`] drives open `lean4:dag-l2` jobs from persisted `Progress` and atomic
-//!   on-disk artifacts (`<state_dir>/dag/<lane>/<request_sha256>/`), preserving crash-safe
+//!   on-disk artifacts (`<state_dir>/dag/<lane>/<request_sha256>-<generation>/`), preserving crash-safe
 //!   write ordering (`artifacts -> seal -> save_dag -> conclude_dag_module`), enforcing D29
 //!   overall deadlines from the first started module, and signing receipts exclusively for
 //!   `lean4:dag-l2` (never for internal `lean4:dag-module` jobs).
@@ -26,6 +26,7 @@ mod drive;
 mod files;
 mod jobs;
 mod kproof;
+mod retention;
 mod review;
 mod settlement;
 mod submission;
@@ -283,6 +284,7 @@ impl DagDriver {
         wake: Arc<Notify>,
     ) -> Result<Self, DagDriverError> {
         config.validate()?;
+        store.prepare_dag_storage()?;
         let base = state_dir.join("dag").join(safe_segment(&config.lane_id));
         ensure_dir_no_symlink(&state_dir.join("dag"))?;
         ensure_dir_no_symlink(&base)?;
@@ -334,6 +336,12 @@ impl DagDriver {
     /// Check every unfinished order before serving claims. In particular an environment
     /// change on restart must not leave earlier orders silently skipped by `drive_one`.
     pub fn check_recovery(&self) -> Result<(), DagDriverError> {
+        // Previous versions could commit a parent while its submitted leases
+        // still counted against a member. Snapshot before enumerating orders,
+        // and retire only after *all* pages have passed recovery validation.
+        let mut stranded = self.store.submitted_dag_modules(self.lane_id())?;
+        self.clean_retired_dags()?;
+        self.clean_legacy_orphans()?;
         let mut cursor = None;
         loop {
             let page = self.store.open_dags_after(
@@ -356,8 +364,13 @@ impl DagDriver {
                 // Reapply current admission rules to orders persisted by earlier binaries.
                 let plan = Plan::parse(&dag.payload.source)
                     .map_err(|_| DagDriverError::Config("invalid pending DAG manifest"))?;
-                Progress::from_json(&plan, &dag.progress)
+                let progress = Progress::from_json(&plan, &dag.progress)
                     .map_err(|_| DagDriverError::Config("invalid pending DAG progress"))?;
+                if !stranded.is_empty() && progress.outcome(&plan).is_none() {
+                    for id in Self::running_proof_ids(&dag.payload, &plan, &progress) {
+                        stranded.remove(&id);
+                    }
+                }
                 let mut sources = BTreeMap::new();
                 for module in plan.modules() {
                     let digest = &module.source_sha256;
@@ -375,6 +388,10 @@ impl DagDriver {
                 })?;
             }
             if page.len() < self.config.max_open_dags_per_pass as usize {
+                for module in stranded {
+                    self.store
+                        .conclude_dag_module(self.lane_id(), &module, self.now())?;
+                }
                 return Ok(());
             }
             cursor = page.into_iter().last();

@@ -170,6 +170,11 @@ impl DagDriver {
         // 3. Record sealed proof in `Progress` (`assumed` strictly empty per D39)
         //    and commit `store.save_dag` BEFORE retiring the module job!
         let done_at = self.now();
+        // Persisting large artifacts can itself run past the deadline. seal()
+        // makes a root verdict terminal, so this check must precede it.
+        if self.check_and_expire_deadline(request_id, plan, progress, revision, done_at)? {
+            return Ok(());
+        }
         let cert = Certificate {
             module_name: module_name.clone(),
             artifact_sha256,

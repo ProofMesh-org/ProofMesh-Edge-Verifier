@@ -163,6 +163,9 @@ impl DagDriver {
 
                 let verdict = self.reviewer.review_closure(review_req);
                 let now = self.now();
+                if self.check_and_expire_deadline(request_id, plan, progress, revision, now)? {
+                    return Ok(());
+                }
                 match verdict {
                     ClosureVerdict::Shutdown => {
                         let _ = self.store.postpone_verification(

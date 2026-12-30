@@ -12,6 +12,44 @@ use pmev_store::{
 use std::sync::PoisonError;
 
 impl DagDriver {
+    pub(super) fn running_proof_ids(
+        parent: &LeanPayload,
+        plan: &Plan,
+        progress: &Progress,
+    ) -> Vec<String> {
+        progress
+            .running(plan)
+            .into_iter()
+            .filter(|name| plan.module(name).is_some_and(|m| m.role == Role::Proof))
+            .filter_map(|name| progress.order(plan, name))
+            .map(|order| module_task_id(parent, &order))
+            .collect()
+    }
+
+    // Progress::start_clock is first-write-wins. Topological order need not
+    // match actual execution order, so take the minimum before recording it.
+    pub(super) fn recover_start(
+        &self,
+        parent: &LeanPayload,
+        plan: &Plan,
+        progress: &mut Progress,
+        revision: &mut u64,
+    ) -> Result<(), DagDriverError> {
+        if progress.started_at_ms().is_some() {
+            return Ok(());
+        }
+        let ids = Self::running_proof_ids(parent, plan, progress);
+        if !ids.is_empty() {
+            let Some(start) = self.store.first_dag_start(self.lane_id(), &ids)? else {
+                return Ok(());
+            };
+            progress.start_clock(start);
+            *revision =
+                self.save_progress(&parent.request.request_id, *revision, progress, self.now())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn inspect_running_proofs(
         &self,
         request_id: &str,
@@ -48,12 +86,13 @@ impl DagDriver {
                 continue;
             };
 
-            // Start the D29 clock once any module job has actually been started by a worker.
-            if let Some(started) = mod_job.first_started_at_ms {
-                if progress.started_at_ms().is_none() {
-                    progress.start_clock(started);
-                    *revision = self.save_progress(request_id, *revision, progress, now)?;
-                }
+            // The job may have started since the initial snapshot.
+            if mod_job.first_started_at_ms.is_some() && progress.started_at_ms().is_none() {
+                self.recover_start(parent, plan, progress, revision)?;
+            }
+            let now = self.now();
+            if self.check_and_expire_deadline(request_id, plan, progress, revision, now)? {
+                break;
             }
 
             match mod_job.state {
@@ -65,9 +104,9 @@ impl DagDriver {
                     let (class, detail) = classify_exhausted_module(&leases);
                     let _ = progress.fail(plan, &module_name, class, &detail);
                     *revision = self.save_progress(request_id, *revision, progress, now)?;
-                    let _ = self
-                        .store
-                        .conclude_dag_module(&self.config.lane_id, &mod_req_id, now);
+                    let _ =
+                        self.store
+                            .conclude_dag_module(&self.config.lane_id, &mod_req_id, now)?;
                 }
                 InternalJobState::AwaitingQuorum => {
                     // Per D28/D30, a quorum never settles a DAG proof module.
@@ -78,9 +117,9 @@ impl DagDriver {
                         "quorum verification is not permitted for DAG modules",
                     );
                     *revision = self.save_progress(request_id, *revision, progress, now)?;
-                    let _ = self
-                        .store
-                        .conclude_dag_module(&self.config.lane_id, &mod_req_id, now);
+                    let _ =
+                        self.store
+                            .conclude_dag_module(&self.config.lane_id, &mod_req_id, now)?;
                 }
                 InternalJobState::Completed => {
                     tracing::error!(

@@ -214,7 +214,8 @@ fn crash_and_restart_recovery_mid_dag_and_before_settlement() {
         Arc::new(Metrics::default()),
         Arc::new(Notify::new()),
     )
-    .unwrap();
+    .unwrap()
+    .with_clock(Arc::new(|| pmev_server::now_ms() + 2 * 86_400_000));
 
     assert_eq!(driver3.pass().unwrap(), 1);
     assert!(store.open_dags(LANE, 10).unwrap().is_empty());
@@ -283,7 +284,7 @@ fn corrupt_progress_settles_cleanly_as_environment_fault_without_panicking() {
 #[test]
 fn crash_after_marking_proof_building_before_enqueue_recovers_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    let now = 1_700_000_000_000u64;
+    let now = pmev_server::now_ms();
     let (manifest, sources) = chain_manifest();
     let plan = Plan::parse(&manifest).unwrap();
 

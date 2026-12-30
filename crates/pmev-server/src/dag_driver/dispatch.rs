@@ -4,8 +4,7 @@
 
 use super::compiler::encode_source_module;
 use super::files::{
-    ensure_dir_no_symlink, read_regular, read_verified_kproof, safe_segment, sha256_hex,
-    write_atomic,
+    ensure_dir_no_symlink, read_regular, read_verified_kproof, sha256_hex, write_atomic,
 };
 use super::{
     generate_seal_source, module_relative_base, transitive_upstream_modules, DagDriver,
@@ -107,7 +106,7 @@ impl DagDriver {
             // Standalone compiler tests have no edge environment.
             return Ok(());
         };
-        let root = self.dag_dir(&payload.request.request_id);
+        let root = self.artifact_dir(&payload.request.request_id)?;
         ensure_dir_no_symlink(&root)?;
         let path = root.join("order-scope.json");
         let expected = serde_json::to_vec(&(
@@ -134,10 +133,8 @@ impl DagDriver {
         Ok(())
     }
 
-    fn binding_path(&self, module_id: &str) -> PathBuf {
-        self.state_dir
-            .join("dag")
-            .join(safe_segment(&self.config.lane_id))
+    fn legacy_binding_path(&self, module_id: &str) -> PathBuf {
+        self.lane_dir()
             .join("bindings")
             .join(sha256_hex(module_id.as_bytes()))
     }
@@ -151,15 +148,15 @@ impl DagDriver {
         if bytes.len() as u64 > MAX_META_BYTES {
             return Err(mismatch());
         }
-        let path = self.binding_path(module_id);
-        ensure_dir_no_symlink(path.parent().ok_or_else(mismatch)?)?;
         let binding = Binding {
             parent: parent.into(),
             scope: self.config.dispatch_scope.clone(),
             bundle_sha256: sha256_hex(bytes),
         };
         let encoded = serde_json::to_vec(&binding).map_err(|_| mismatch())?;
-        write_atomic(&path, &encoded).map_err(|e| DagDriverError::Io("write DAG binding".into(), e))
+        self.store
+            .bind_dag_module(self.lane_id(), parent, module_id, encoded)?;
+        Ok(())
     }
 
     /// Called after lease authentication. A stale binding alone never authorizes a job.
@@ -176,8 +173,18 @@ impl DagDriver {
         {
             return Err(mismatch());
         }
-        let bytes = read_regular(&self.binding_path(id), 4096).map_err(|_| mismatch())?;
-        let binding: Binding = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+        let binding: Binding = match self.store.dag_module_binding(lane, id)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| mismatch())?,
+            None => {
+                let bytes =
+                    read_regular(&self.legacy_binding_path(id), 4096).map_err(|_| mismatch())?;
+                let legacy: Binding = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+                if self.store.dag_generation(lane, &legacy.parent)?.is_some() {
+                    return Err(mismatch());
+                }
+                legacy
+            }
+        };
         let parent = &binding.parent;
         let bundle = self
             .load_dispatch_bundle(parent, id)?
@@ -227,7 +234,7 @@ impl DagDriver {
         for (module, sent) in upstream.into_iter().zip(&bundle.source_modules) {
             let key = &module.module_name;
             let meta = self.load_module_meta(parent, key)?;
-            let dir = self.module_dir(parent, key);
+            let dir = self.module_dir(parent, key)?;
             if meta.role != module.role
                 || order.dependencies.get(key) != Some(&meta.artifact_sha256)
             {

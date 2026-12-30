@@ -61,4 +61,5 @@ include!("end_to_end.rs");
 include!("failures.rs");
 include!("lifecycle.rs");
 include!("recovery.rs");
+include!("generation.rs");
 include!("closure_review.rs");

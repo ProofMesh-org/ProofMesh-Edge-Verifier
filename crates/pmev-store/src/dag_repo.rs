@@ -74,7 +74,146 @@ fn unsettled(state: InternalJobState) -> Result<()> {
     }
 }
 
+// Optional DAG storage, installed transactionally on first use. The parent
+// job ID is AUTOINCREMENT. Its deletion detaches the directory for GC, but
+// removes the reverse bindings immediately, in the very same transaction.
+pub(crate) fn ensure_dag_storage(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS dag_artifacts (
+            generation INTEGER PRIMARY KEY,
+            job_id INTEGER UNIQUE REFERENCES dags(job_id) ON DELETE SET NULL,
+            lane_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            legacy INTEGER NOT NULL DEFAULT 0
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS dag_retired ON dag_artifacts(lane_id, generation)
+            WHERE job_id IS NULL;
+         CREATE TABLE IF NOT EXISTS dag_dispatch (
+            job_id INTEGER NOT NULL REFERENCES dags(job_id) ON DELETE CASCADE,
+            module_id TEXT NOT NULL,
+            binding BLOB NOT NULL,
+            PRIMARY KEY(job_id, module_id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS dag_reverse ON dag_dispatch(module_id);",
+    )?;
+    Ok(())
+}
+
 impl Store {
+    /// Adopt pre-generation directories only for DAGs already present at upgrade.
+    pub fn prepare_dag_storage(&self) -> Result<()> {
+        self.write(Durability::Full, |conn, _| {
+            ensure_dag_storage(conn)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO dag_artifacts(generation, job_id, lane_id, request_id, legacy)
+                 SELECT job_id, job_id, lane_id, request_id, 1 FROM dags JOIN jobs USING(job_id)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Only these requests can own unsuffixed directories. Older versions
+    /// did not record cleanup intent when deleting a DAG.
+    pub fn legacy_dag_requests(&self, lane: &str) -> Result<Vec<String>> {
+        self.read_single(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT request_id FROM dag_artifacts WHERE lane_id = ?1 AND legacy = 1",
+                )?
+                .query_map([lane], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// None denotes the original unsuffixed layout, never a filesystem fallback.
+    pub fn dag_generation(&self, lane: &str, parent: &str) -> Result<Option<u64>> {
+        self.read_single(|conn| {
+            let found = conn
+                .prepare_cached(
+                    "SELECT generation, legacy FROM dag_artifacts JOIN jobs USING(job_id)
+                 WHERE jobs.lane_id = ?1 AND jobs.request_id = ?2",
+                )?
+                .query_row([lane, parent], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)))
+                .optional()?;
+            let (id, legacy) = found.ok_or(StoreError::UnknownJob)?;
+            Ok((!legacy).then(|| uint(id)))
+        })
+    }
+
+    pub fn bind_dag_module(
+        &self,
+        lane: &str,
+        parent: &str,
+        module: &str,
+        binding: Vec<u8>,
+    ) -> Result<()> {
+        let (lane, parent, module) = (lane.to_owned(), parent.to_owned(), module.to_owned());
+        let stale = self.write(Durability::Full, move |conn, _| {
+            let (id, state) = find_dag(conn, &lane, &parent)?;
+            unsettled(state)?;
+            // A child retired by upgrade recovery can outlive its pruned
+            // parent. Its deterministic ID repeats, but a row older than the
+            // new parent cannot possibly be a replay of this dispatch.
+            let stale: Option<String> = conn.prepare_cached(
+                "DELETE FROM jobs WHERE lane_id = ?1 AND request_id = ?2 AND job_id < ?3
+                 AND capability = 'lean4:dag-module' AND state = 'exhausted' AND canary_kind IS NULL
+                 RETURNING payload_sha256",
+            )?.query_row(params![lane, module, id], |r| r.get(0)).optional()?;
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO dag_dispatch(job_id, module_id, binding) VALUES (?1, ?2, ?3)",
+            )?.execute(params![id, module, binding])?;
+            Ok(stale)
+        })?;
+        if let Some(digest) = stale {
+            self.remove_unused_payloads(vec![digest])?;
+        }
+        Ok(())
+    }
+
+    pub fn dag_module_binding(&self, lane: &str, module: &str) -> Result<Option<Vec<u8>>> {
+        self.read_single(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT binding FROM dag_dispatch JOIN jobs USING(job_id)
+                 WHERE lane_id = ?1 AND module_id = ?2",
+                )?
+                .query_row([lane, module], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    /// Page through detached generations, including interrupted deletions.
+    pub fn retired_dags(
+        &self,
+        lane: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, String, bool)>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT generation, request_id, legacy FROM dag_artifacts
+                 WHERE job_id IS NULL AND lane_id = ?1 AND generation > ?2
+                 ORDER BY generation LIMIT ?3",
+                )?
+                .query_map(params![lane, int(after)?, limit], |r| {
+                    Ok((uint(r.get(0)?), r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn forget_retired_dag(&self, generation: u64) -> Result<()> {
+        self.write(Durability::Normal, move |conn, _| {
+            conn.prepare_cached(
+                "DELETE FROM dag_artifacts WHERE generation = ?1 AND job_id IS NULL",
+            )?
+            .execute([int(generation)?])?;
+            Ok(())
+        })
+    }
+
     /// Add a DAG with all its sources. As for `enqueue`, an equal one answers
     /// `Replayed` and keeps its progress; other sources or another payload are a
     /// `RequestConflict`.
@@ -110,6 +249,12 @@ impl Store {
                 "INSERT INTO dags (job_id, revision, progress) VALUES (?1, 1, ?2)",
             )?
             .execute(params![job_id, progress])?;
+            ensure_dag_storage(conn)?;
+            conn.prepare_cached(
+                "INSERT INTO dag_artifacts(generation, job_id, lane_id, request_id)
+                 SELECT job_id, job_id, lane_id, request_id FROM jobs WHERE job_id = ?1",
+            )?
+            .execute([job_id])?;
             for sha256 in &added {
                 conn.prepare_cached(
                     "INSERT INTO dag_sources (job_id, source_sha256) VALUES (?1, ?2)",
@@ -240,6 +385,43 @@ impl Store {
                 )?
                 .query_map(params![lane_id, after_job_id, limit], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Non-expiring submissions left by an earlier driver. At startup the
+    /// caller subtracts all orders still under review before retiring any.
+    pub fn submitted_dag_modules(&self, lane: &str) -> Result<std::collections::HashSet<String>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT j.request_id FROM job_leases l JOIN jobs j USING(job_id)
+                 WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
+                   AND l.reported_outcome IS NOT NULL AND j.capability = 'lean4:dag-module'
+                   AND j.lane_id = ?1 AND j.canary_kind IS NULL",
+                )?
+                .query_map([lane], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Read one consistent snapshot of child starts, independent of plan order.
+    pub fn first_dag_start(&self, lane: &str, modules: &[String]) -> Result<Option<u64>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT first_started_at_ms FROM jobs
+                 WHERE lane_id = ?1 AND request_id = ?2 AND capability = 'lean4:dag-module'",
+            )?;
+            let mut earliest = None;
+            for id in modules {
+                let start: Option<i64> = stmt
+                    .query_row([lane, id], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(start) = start {
+                    earliest = Some(earliest.unwrap_or(start).min(start));
+                }
+            }
+            Ok(earliest.map(uint))
         })
     }
 

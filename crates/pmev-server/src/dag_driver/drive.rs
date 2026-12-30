@@ -18,6 +18,7 @@ impl DagDriver {
     /// suffer head-of-line starvation (Audit MEDIUM #11).
     /// Returns the number of open DAGs inspected during this pass.
     pub fn pass(&self) -> Result<usize, DagDriverError> {
+        self.clean_retired_dags()?;
         let limit = self.config.max_open_dags_per_pass;
         let after = self
             .open_cursor
@@ -149,7 +150,10 @@ impl DagDriver {
             return self.finish_dag(request_id, &record.payload, &plan, &progress, now);
         }
 
-        // 2. Enforce overall D29 deadline from first started module.
+        // 2. A worker can start and submit between passes. Recover the clock
+        // before doing any more work, including starting a definition.
+        self.recover_start(&record.payload, &plan, &mut progress, &mut record.revision)?;
+        let now = self.now();
         if self.check_and_expire_deadline(
             request_id,
             &plan,
@@ -207,7 +211,7 @@ impl DagDriver {
         Ok(())
     }
 
-    fn check_and_expire_deadline(
+    pub(super) fn check_and_expire_deadline(
         &self,
         request_id: &str,
         plan: &Plan,
