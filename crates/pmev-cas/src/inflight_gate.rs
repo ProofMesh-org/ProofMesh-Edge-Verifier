@@ -271,6 +271,23 @@ mod tests {
     }
 
     #[test]
+    fn full_size_structured_group_fits_shared_workspace_on_multi_slot_hosts() {
+        let cancel = AtomicBool::new(false);
+        for (profile_mb, slots) in [(8_192, 8), (32_768, 64)] {
+            let gate = |cap| InflightRawGate::with_workspace_limit(256 * MIB, move || cap);
+            let shared = gate(profile_mb * MIB);
+            let _permit = shared
+                .materialize(256 * MIB, 64 * MIB, true, &cancel)
+                .unwrap();
+            assert_eq!(shared.inflight_bytes(), 256 * MIB);
+            assert!(matches!(
+                gate(profile_mb * MIB / slots).materialize(256 * MIB, 64 * MIB, true, &cancel),
+                Err(GateError::Limit)
+            ));
+        }
+    }
+
+    #[test]
     fn live_workspace_drop_is_checked_after_backpressure() {
         let limit = Arc::new(AtomicU64::new(64));
         let live = limit.clone();

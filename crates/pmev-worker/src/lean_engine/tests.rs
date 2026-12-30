@@ -4,8 +4,10 @@ use super::*;
 use crate::kproof_exporter::ExportTool;
 use crate::loop_runner::tests::{drive, job, quick, wait_until, Center, FakeHost, TOOLCHAIN};
 use ed25519_dalek::SigningKey;
+use pmev_cas::inflight_gate::InflightRawGate;
 use pmev_cas::packfile::{
     build_pack, sign_manifest, sign_trust_root, FileInput, ModuleInput, ModuleLayout, PackSpec,
+    UnpackerLimits,
 };
 use pmev_cas::r2_fetcher::FetchConfig;
 use pmev_cas::relocator::relocate_group;
@@ -527,6 +529,35 @@ fn importing(module: &str, pack: &PackRef) -> ClaimAssignment {
         pack: pack.clone(),
     }];
     job
+}
+
+#[test]
+fn prewarm_retries_when_unpack_workspace_recovers() {
+    let bench = Bench::new();
+    let mut engine = bench.engine(|_, _| proved(), None, Some(test_trust()));
+    let pack = publish(make_pack(&[("Dep.A", &olean(1))], 1));
+    let limit = Arc::new(AtomicU64::new(0));
+    let live = limit.clone();
+    let gate =
+        InflightRawGate::with_workspace_limit(256 * MIB, move || live.load(Ordering::Relaxed));
+    engine.fetcher = HttpFetcher::with_unpack_gate(
+        FetchConfig {
+            allow_loopback_http: true,
+            ..FetchConfig::default()
+        },
+        UnpackerLimits::default(),
+        Arc::new(gate),
+    );
+    let cancel = Arc::default();
+    assert_eq!(
+        engine.prewarm_pack(&pack, &cancel),
+        PrewarmOutcome::TransientError
+    );
+    limit.store(GIB, Ordering::Relaxed);
+    assert_eq!(
+        engine.prewarm_pack(&pack, &cancel),
+        PrewarmOutcome::Downloaded
+    );
 }
 
 #[test]

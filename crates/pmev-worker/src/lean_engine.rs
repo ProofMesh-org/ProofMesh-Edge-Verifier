@@ -2341,6 +2341,9 @@ impl JobEngine for LeanEngine {
                     return PrewarmOutcome::CapacityExceeded;
                 }
                 Err(FetchError::Pack(PackError::Mismatch("toolchain"))) => continue,
+                Err(FetchError::Pack(PackError::LimitExceeded("unpack workspace"))) => {
+                    return PrewarmOutcome::TransientError;
+                }
                 Err(error) if error.kind() == FetchErrorKind::Network => {
                     return PrewarmOutcome::TransientError;
                 }

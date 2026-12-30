@@ -27,7 +27,7 @@ use pmev_cas::packfile::{TrustRootLedger, UnpackerLimits, MAX_PACK_RAW_LEN};
 use pmev_cas::r2_fetcher::{FetchConfig, HttpFetcher};
 use pmev_contract::edge_v2::NodeProfile;
 use pmev_contract::tier::MemoryTier;
-use pmev_sandbox::limits::{GIB, MIB};
+use pmev_sandbox::limits::{HostMemory, GIB, MIB};
 
 use client::EdgeClient;
 use config::{Config, Dirs, KproofExport, Token, TOKEN_ENV};
@@ -211,16 +211,15 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     let (sandbox, toolchains) = ready_toolchains(dirs, config);
     let profile = profile(config)?;
     let threads = lean_threads(config, profile.cpu_logical_cores);
-    // All job, prewarm and peer-source clones share this gate. Account for
-    // other slots and sample live host/cgroup headroom (including tmpfs).
     let limits = if config.constrained_unpack {
         UnpackerLimits::constrained_edge()
     } else {
         UnpackerLimits::default()
     };
-    let slot_share = u64::from(profile.sandbox_cap_ram_mb) * MIB / u64::from(config.slots);
     let gate = InflightRawGate::with_workspace_limit(limits.max_inflight_raw_bytes, move || {
-        host::host_memory().map_or(0, |memory| memory.sandbox_cap().min(slot_share))
+        host::host_memory().map_or(0, |memory| {
+            unpack_workspace_limit(memory, profile.sandbox_cap_ram_mb)
+        })
     });
     let mut engine = LeanEngine::new(
         EngineConfig {
@@ -337,6 +336,14 @@ fn start_p2p(config: &config::P2pConfig, store: LocalStore) -> p2p::WorkerP2p {
             p2p::WorkerP2p::disabled()
         }
     }
+}
+
+// One gate sums workspace across jobs, prewarming and peers. Sample live
+// host/cgroup headroom for each admission and apply the profile cap once.
+fn unpack_workspace_limit(memory: HostMemory, sandbox_cap_ram_mb: u32) -> u64 {
+    memory
+        .sandbox_cap()
+        .min(u64::from(sandbox_cap_ram_mb) * MIB)
 }
 
 /// 中心本身是本机明文 HTTP 服务时，才允许从回环地址用 HTTP 取包（此时取包也不走代理）。
@@ -894,6 +901,31 @@ mod tests {
         assert_eq!(tier_capacities(3 * GIB, u32::MAX), (2 * GIB, GIB));
         assert_eq!(tier_capacities(GIB, 512), (GIB, 0));
         assert_eq!(tier_capacities(6 * GIB, 0), (6 * GIB, 0));
+    }
+
+    #[test]
+    fn unpack_workspace_uses_the_full_profile_even_when_thread_bound() {
+        let mut config = Config::parse(br#"{"server_url":"https://e.org"}"#).unwrap();
+        for (total, slots, cores) in [(16_384, 8, 16), (65_536, 64, 8)] {
+            config.slots = slots;
+            let profile = profile_for(&config, total, 0, cores).unwrap();
+            let total_bytes = u64::from(total) * MIB;
+            let idle = HostMemory {
+                total_bytes,
+                available_bytes: total_bytes,
+            };
+            let cap = unpack_workspace_limit(idle, profile.sandbox_cap_ram_mb);
+            assert_eq!(cap, total_bytes / 2);
+            assert_eq!(unpack_workspace_limit(idle, 3_072), 3 * GIB);
+            let busy = HostMemory {
+                available_bytes: 5 * GIB,
+                ..idle
+            };
+            assert_eq!(
+                unpack_workspace_limit(busy, profile.sandbox_cap_ram_mb),
+                3 * GIB
+            );
+        }
     }
 
     #[test]
