@@ -22,9 +22,12 @@ use crate::bao_verify::{BaoError, Outboard};
 
 mod build;
 mod delta;
+mod dictionary;
+mod entries;
 mod envelope;
 mod ledger;
 mod manifest;
+mod reader;
 mod trust;
 mod unpack;
 
@@ -33,6 +36,7 @@ pub mod signing;
 
 pub use build::{build_pack, build_pack_with_compression, plan_packs};
 pub(crate) use delta::{delta_group_id, delta_members};
+pub use entries::{Codec, FileEntry, FileKind, ModuleEntry, ModuleLayout};
 pub(crate) use envelope::open_toc_envelope;
 use envelope::{open_envelope, SignatureRecord};
 #[cfg(any(test, feature = "publisher"))]
@@ -41,6 +45,7 @@ use envelope::{seal_envelope, write_envelope};
 pub use envelope::{sign_manifest, sign_trust_root};
 pub(crate) use ledger::open_no_follow;
 pub use ledger::{TrustRootLedger, TrustRootLedgerError};
+use reader::Reader;
 
 pub const PAGE: u64 = 4096;
 /// 计划书给出的共享字典大小。
@@ -110,57 +115,6 @@ pub enum PackError {
 
 use PackError::Malformed;
 
-// ---------------------------------------------------------------- 有界读取
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], PackError> {
-        let (head, rest) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(Malformed("unexpected end"))?;
-        self.0 = rest;
-        Ok(head)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], PackError> {
-        let mut out = [0; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, PackError> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, PackError> {
-        Ok(u16::from_le_bytes(self.array()?))
-    }
-
-    fn u32(&mut self) -> Result<u32, PackError> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, PackError> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-
-    fn text(&mut self, len: usize) -> Result<String, PackError> {
-        std::str::from_utf8(self.take(len)?)
-            .map(str::to_owned)
-            .map_err(|_| Malformed("text is not UTF-8"))
-    }
-
-    fn end(&self) -> Result<(), PackError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(Malformed("trailing bytes"))
-        }
-    }
-}
-
 // ---------------------------------------------------------------- 信任根
 
 /// 信任根的内容。
@@ -228,132 +182,6 @@ pub(crate) struct DeltaOffer<'a> {
 
 // ---------------------------------------------------------------- 清单
 
-/// 模块产物的种类，顺序即清单内的规定顺序。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FileKind {
-    Olean,
-    OleanServer,
-    OleanPrivate,
-    Ir,
-    IrSig,
-}
-
-impl FileKind {
-    pub const ALL: [Self; 5] = [
-        Self::Olean,
-        Self::OleanServer,
-        Self::OleanPrivate,
-        Self::Ir,
-        Self::IrSig,
-    ];
-
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::Olean => ".olean",
-            Self::OleanServer => ".olean.server",
-            Self::OleanPrivate => ".olean.private",
-            Self::Ir => ".ir",
-            Self::IrSig => ".ir.sig",
-        }
-    }
-
-    /// 压缩区域家族：`0` = `.olean*` 三件套，`1` = `.ir`/`.ir.sig` 对。
-    pub(crate) fn family(self) -> u8 {
-        match self {
-            Self::Olean | Self::OleanServer | Self::OleanPrivate => 0,
-            Self::Ir | Self::IrSig => 1,
-        }
-    }
-}
-
-/// 模块是否带 `.olean.server` 与 `.olean.private`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModuleLayout {
-    /// 源文件没有 `module` 头，本来就没有侧车。
-    Plain,
-    /// module 化的模块，两个侧车缺一不可。
-    WithSidecars,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Codec {
-    Raw,
-    Zstd,
-    ZstdDictionary,
-    /// 模块同族 `PMOZ\x01` 结构化压缩领队帧（S11 模式），覆盖本文件及紧随其后的同族成员。
-    OleanzS11,
-    /// 模块同族 `PMOZ\x01` 结构化压缩领队帧（S4 模式，解压更快）。
-    OleanzS4,
-    /// 打包在前驱 `OleanzS11`/`OleanzS4` 领队帧内的同族成员文件（`stored_len == 0`）。
-    OleanzGroupMember,
-}
-
-impl Codec {
-    pub fn is_oleanz_leader(self) -> bool {
-        matches!(self, Self::OleanzS11 | Self::OleanzS4)
-    }
-
-    pub fn oleanz_mode(self) -> Option<crate::oleanz::TransformMode> {
-        match self {
-            Self::OleanzS11 => Some(crate::oleanz::TransformMode::S11),
-            Self::OleanzS4 => Some(crate::oleanz::TransformMode::S4),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileEntry {
-    pub kind: FileKind,
-    pub codec: Codec,
-    /// 在 `.lcas` 中的偏移，4 KiB 对齐。
-    pub offset: u64,
-    pub stored_len: u64,
-    pub raw_len: u64,
-    /// 解压后内容的 BLAKE3，也是本地 CAS 的键。
-    pub hash: Hash,
-    pub target_base_addr: u64,
-}
-
-impl FileEntry {
-    pub fn stored_range(&self) -> Range<u64> {
-        self.offset..self.offset.saturating_add(self.stored_len)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModuleEntry {
-    pub name: String,
-    pub layout: ModuleLayout,
-    /// 该模块应有的全部文件，按 [`FileKind`] 升序。
-    pub files: Vec<FileEntry>,
-}
-
-impl ModuleEntry {
-    /// 文件在 `LEAN_PATH` 下的相对路径，用 `/` 分隔。
-    pub fn relative_path(&self, kind: FileKind) -> String {
-        format!("{}{}", self.name.replace('.', "/"), kind.extension())
-    }
-
-    /// 按 `.lcas` 物理存储帧分组：单文件编码各自成组，`OleanzS11`/`OleanzS4` 领队与其紧随的
-    /// 同族 `OleanzGroupMember` 共享同一帧。
-    pub fn storage_groups(&self) -> Vec<&[FileEntry]> {
-        let mut groups = Vec::with_capacity(self.files.len());
-        let mut i = 0;
-        while i < self.files.len() {
-            let start = i;
-            i += 1;
-            if self.files[start].codec.is_oleanz_leader() {
-                while i < self.files.len() && self.files[i].codec == Codec::OleanzGroupMember {
-                    i += 1;
-                }
-            }
-            groups.push(&self.files[start..i]);
-        }
-        groups
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DictionaryRef {
     pub hash: Hash,
@@ -389,35 +217,6 @@ impl Deref for VerifiedManifest {
 pub struct Dictionary {
     bytes: Vec<u8>,
     hash: Hash,
-}
-
-impl Dictionary {
-    /// 发布端：用样本训练不超过 [`DICTIONARY_LEN`] 的字典。样本过少时 zstd 会报错。
-    pub fn train<S: AsRef<[u8]>>(samples: &[S]) -> Result<Self, PackError> {
-        let bytes = zstd::dict::from_samples(samples, DICTIONARY_LEN).map_err(PackError::Zstd)?;
-        Ok(Self {
-            hash: blake3::hash(&bytes),
-            bytes,
-        })
-    }
-
-    /// 接受下载到的字典，长度与哈希必须和签名清单一致。
-    pub fn open(manifest: &VerifiedManifest, bytes: Vec<u8>) -> Result<Self, PackError> {
-        let expected = manifest.dictionary.ok_or(PackError::WrongDictionary)?;
-        let hash = blake3::hash(&bytes);
-        if bytes.len() != expected.len as usize || hash != expected.hash {
-            return Err(PackError::WrongDictionary);
-        }
-        Ok(Self { bytes, hash })
-    }
-
-    pub fn hash(&self) -> Hash {
-        self.hash
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 // ---------------------------------------------------------------- 打包
