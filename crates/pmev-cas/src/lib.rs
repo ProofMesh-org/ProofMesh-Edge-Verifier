@@ -3,6 +3,8 @@
 pub mod bao_verify;
 pub mod fetch_policy;
 pub mod local_store;
+pub mod oleanz;
+pub mod oleanz_appendpack;
 #[cfg(feature = "p2p")]
 pub mod p2p_swarm;
 pub mod packfile;
