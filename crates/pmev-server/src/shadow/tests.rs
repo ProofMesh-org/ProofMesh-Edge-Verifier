@@ -1,4 +1,11 @@
-use super::*;
+use super::comparison::{
+    compare_replies, compare_verdicts, decode_mac, effective_category, EffectiveCategory, Reply,
+    PASSED, REJECTED,
+};
+use super::journal::Journal;
+use super::relay::Endpoint;
+use super::report::effective_report_category;
+use super::{Class, Report, StrictGateReason};
 
 fn reply(status: u16, code: &str) -> Reply {
     Reply {
