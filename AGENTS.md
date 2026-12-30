@@ -8,7 +8,7 @@
 
 1. 上游 `ProofMesh` / `pm-host` 零改动。只经 `POST /v1/enqueue-lean`、`/v1/enqueue`、`/v1/status` 接入，字段、错误码和状态不变量完全兼容，切换只改 `PM_VERIFY_URL`。
 2. 下游 `fast-lean-kernel` / `leck` 零改动，只用现成 CLI 与 JSONL 协议。
-3. 家用机体验优先。内存上限 <= min(空闲内存 60%, 总内存 50%)；P2P 上传 <= 物理上行 20%，默认封顶 1~2 MB/s，延迟抬升即退避；默认不用 Docker，禁用大磁盘 Swap。
+3. 家用机体验优先。内存上限 <= min(空闲内存 60%, 总内存 50%)；P2P 上传 <= 物理上行 20%，默认封顶 1~2 MB/s，延迟抬升即退避；禁用大磁盘 Swap。
 4. 数学健全性零妥协。假设所有边缘机都可能被篡改；Formal Passed 必须经中心内核独立复核，超大证明走异构 Quorum + 密码学承诺 + 随机调卷。下载的 `.olean` 映射前必须过签名的 bao 16 KiB 校验。
 
 ## 协议红线
