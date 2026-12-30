@@ -94,6 +94,8 @@ struct OverlayEntry {
     key: u64,
     seq: u64,
     present: bool,
+    /// The first change was an eviction, so this key consumed a baseline slot.
+    from_baseline: bool,
 }
 
 #[derive(Debug, Default)]
@@ -115,18 +117,50 @@ impl NodeDigest {
     }
 
     pub fn needs_baseline(&self) -> bool {
-        self.version.is_none() || self.needs_baseline
+        self.warmth().is_none()
     }
 
     /// Conservative indication of a populated, synchronized cache. A routing
     /// hint only. File contents still require independent custody checks.
     pub fn has_cached_keys(&self) -> bool {
-        !self.needs_baseline()
-            && self.pending.is_empty()
-            && (self.overlay.iter().any(|entry| entry.present)
-                || self.baseline.as_ref().is_some_and(|filter| {
-                    filter.key_count() as usize > self.overlay.len() + self.false_positives.len()
-                }))
+        self.warmth() == Some(true)
+    }
+
+    /// Only a synchronized, definitely empty report is cold. A disclaimer
+    /// alone may describe a filter false positive instead of a real eviction.
+    pub fn warmth(&self) -> Option<bool> {
+        let filter = self.baseline.as_ref()?;
+        if self.needs_baseline || !self.pending.is_empty() {
+            return None;
+        }
+        let mut remaining = filter.key_count() as usize;
+        // Common case: even if every exception removed a different key,
+        // the baseline cannot be exhausted.
+        if remaining > self.overlay.len() + self.false_positives.len() {
+            return Some(true);
+        }
+        for entry in &self.overlay {
+            if entry.present {
+                return Some(true);
+            }
+            if entry.from_baseline {
+                if !filter.contains(entry.key) {
+                    return None; // Eviction without a matching claim.
+                }
+                remaining = remaining.checked_sub(1)?;
+            }
+        }
+        if remaining == 0 {
+            return Some(false);
+        }
+        // Tombstones already account for disclaimed evictions. Disclaimers
+        // survive snapshot replacement, so check them against this filter.
+        let uncertain = self
+            .false_positives
+            .iter()
+            .filter(|&&key| self.overlay_at(key).is_err() && filter.contains(key))
+            .count();
+        (remaining > uncertain).then_some(true)
     }
 
     pub fn last_seq(&self) -> u64 {
@@ -171,7 +205,9 @@ impl NodeDigest {
         self.pending.retain(|&seq, _| seq > baseline.covers_seq);
         self.last_seq = self.last_seq.max(baseline.covers_seq);
         self.baseline = Some(baseline.filter);
-        self.needs_baseline = false;
+        // An intervening snapshot can split an add/evict pair. The overlay
+        // keeps only the last change, so its original membership is now unknown.
+        self.needs_baseline = baseline.covers_seq < self.last_seq;
         self.drain_pending();
         Ok(BaselineOutcome::Applied)
     }
@@ -233,6 +269,7 @@ impl NodeDigest {
                 key,
                 seq: delta.seq,
                 present,
+                from_baseline: !present,
             }
         };
         let mut fresh: Vec<OverlayEntry> = delta
@@ -251,6 +288,13 @@ impl NodeDigest {
         if kept + fresh.len() > MAX_OVERLAY_KEYS {
             self.needs_baseline = true;
             return false;
+        }
+        // Contiguous deltas are set differences. Preserve the first change
+        // across later replacements, even if the filter has a false positive.
+        for entry in &mut fresh {
+            if let Ok(at) = self.overlay_at(entry.key) {
+                entry.from_baseline = self.overlay[at].from_baseline;
+            }
         }
         let mut merged = Vec::with_capacity(kept + fresh.len());
         merged.extend(
@@ -448,6 +492,57 @@ mod tests {
             d.apply_delta(newer),
             Ok(DeltaOutcome::Applied { through_seq: 1 })
         );
+    }
+
+    #[test]
+    fn disclaimed_eviction_counts_once_even_after_a_later_snapshot() {
+        let mut d = NodeDigest::new();
+        d.apply_baseline(baseline(1, 1, 0, &[10, 11])).unwrap();
+        d.mark_absent(11);
+        d.apply_delta(delta(1, &[], &[11])).unwrap();
+        assert!(d.has_cached_keys() && d.contains(10) && !d.contains(11));
+        d.apply_baseline(baseline(1, 2, 1, &[10])).unwrap();
+        assert!(d.has_cached_keys());
+        d.apply_delta(delta(2, &[], &[10])).unwrap();
+        assert_eq!(d.warmth(), Some(false));
+    }
+
+    #[test]
+    fn reordered_evictions_only_remove_keys_from_their_original_set() {
+        let mut d = NodeDigest::new();
+        d.apply_baseline(baseline(1, 1, 0, &[10])).unwrap();
+        d.apply_delta(delta(2, &[], &[11])).unwrap();
+        assert_eq!(d.warmth(), None);
+        d.apply_delta(delta(1, &[11], &[])).unwrap();
+        assert!(d.has_cached_keys() && !d.contains(11));
+        d.apply_delta(delta(3, &[], &[10])).unwrap();
+        assert_eq!(d.warmth(), Some(false));
+        d.apply_delta(delta(4, &[10], &[])).unwrap();
+        d.apply_delta(delta(5, &[], &[10])).unwrap();
+        assert_eq!(d.warmth(), Some(false));
+    }
+
+    #[test]
+    fn a_snapshot_between_an_add_and_eviction_needs_a_current_count() {
+        let mut d = NodeDigest::new();
+        d.apply_baseline(baseline(1, 1, 0, &[])).unwrap();
+        d.apply_delta(delta(1, &[10], &[])).unwrap();
+        d.apply_delta(delta(2, &[], &[10])).unwrap();
+        d.apply_baseline(baseline(1, 2, 1, &[10])).unwrap();
+        assert!(!d.contains(10) && d.needs_baseline());
+        d.apply_baseline(baseline(1, 3, 2, &[])).unwrap();
+        assert_eq!(d.warmth(), Some(false));
+    }
+
+    #[test]
+    fn ambiguous_disclaimer_requests_a_snapshot_until_eviction_is_confirmed() {
+        let mut d = NodeDigest::new();
+        d.apply_baseline(baseline(1, 1, 0, &[10])).unwrap();
+        d.mark_absent(10);
+        assert!(d.needs_baseline());
+        assert_eq!(d.warmth(), None);
+        d.apply_delta(delta(1, &[], &[10])).unwrap();
+        assert_eq!(d.warmth(), Some(false));
     }
 
     #[test]

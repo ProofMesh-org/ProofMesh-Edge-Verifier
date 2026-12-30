@@ -15,7 +15,7 @@ fn points_distinguishes_missing_baselines_from_cold_and_failed_custody() {
     assert!(rig.heartbeat(&warm, pending()).need_baseline);
     assert!(rig.heartbeat(&unknown, pending()).need_baseline);
     assert!(!rig.holds(&cold, &[]).need_baseline);
-    rig.scheduler.note_custody(&failed.worker_id, false);
+    rig.scheduler.note_sweep_failure(&failed.worker_id, rig.now());
 
     rig.wait(15_000);
     // Recreate the scheduler with empty in-memory digests and the same store.

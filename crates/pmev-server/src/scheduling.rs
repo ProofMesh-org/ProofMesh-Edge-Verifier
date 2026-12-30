@@ -526,13 +526,16 @@ impl Scheduler {
         Some(words)
     }
 
-    /// A lost note about custody must not fail the message it came with.
-    fn note_custody(&self, worker_id: &str, passed: bool) {
-        if !passed && self.store.uptime_enabled() {
-            if let Err(error) = self.store.record_custody_failure(worker_id, (self.clock)()) {
-                tracing::warn!(%error, "failed to record custody failure for Points");
-            }
+    /// Sweep failures have no heartbeat slot of their own.
+    fn note_sweep_failure(&self, worker_id: &str, now_ms: u64) {
+        if let Err(error) = self.store.record_custody_failure(worker_id, now_ms) {
+            tracing::warn!(%error, "failed to record custody failure for Points");
         }
+        self.update_custody_trust(worker_id, false);
+    }
+
+    /// A lost note about custody must not fail the message it came with.
+    fn update_custody_trust(&self, worker_id: &str, passed: bool) {
         let noted = self.store.update_trust(worker_id, move |trust| {
             let mut record = trust_record(trust);
             record.record_custody(passed);
@@ -594,13 +597,15 @@ impl Scheduler {
                     .next_challenge
                     .get(worker_id)
                     .is_none_or(|at| *at <= now_ms);
-            // The router may defer requesting a baseline until it has room.
-            // In either case an unsynchronized digest says nothing about warmth.
-            let warm = state
-                .router
-                .digest(worker_id)
-                .filter(|d| self.store.uptime_enabled() && !d.needs_baseline())
-                .map(|d| d.has_cached_keys());
+            // Record failure with this heartbeat, even if it also resynced
+            // the digest. A separate write could cross a window boundary.
+            let warm = if !self.store.uptime_enabled() {
+                None
+            } else if passed == Some(false) {
+                Some(false)
+            } else {
+                state.router.digest(worker_id).and_then(|d| d.warmth())
+            };
             (
                 silent,
                 passed,
@@ -620,10 +625,10 @@ impl Scheduler {
             )?;
         }
         if let Some(passed) = passed {
-            self.note_custody(worker_id, passed);
+            self.update_custody_trust(worker_id, passed);
         }
         for worker in silent {
-            self.note_custody(&worker, false);
+            self.note_sweep_failure(&worker, now_ms);
         }
         Ok(Advice {
             need_baseline,
@@ -825,7 +830,7 @@ impl Scheduler {
             silent
         };
         for worker in silent {
-            self.note_custody(&worker, false);
+            self.note_sweep_failure(&worker, now_ms);
         }
 
         let offers: Vec<_> = seekers
