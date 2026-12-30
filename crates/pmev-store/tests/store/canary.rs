@@ -592,3 +592,19 @@ fn origin_inventory_separates_unsigned_drafts_empty_scopes_and_damaged_payloads(
     std::fs::write(file, b"damaged").unwrap();
     assert_eq!(origins(FORMAL, "lean436"), (Vec::new(), 1));
 }
+
+#[test]
+fn canary_substitution_shares_the_worker_slot_ceiling() {
+    let f = Fixture::new();
+    f.enqueue("real");
+    let lease = f.run("a", T0);
+    give(&f, "probe", "a");
+    let mut named = filter("a");
+    named.request_id = Some("req-probe".into());
+    assert_eq!(f.store.claim_with_slots(named.clone(), 1, T0), Ok(None));
+    // A submitted certificate can still be pending review without using a slot.
+    f.submit(&lease, kproof(), T0).unwrap();
+    assert!(f.store.claim_with_slots(named, 1, T0).unwrap().is_some());
+    f.enqueue("next");
+    assert_eq!(f.store.claim_with_slots(filter("a"), 1, T0), Ok(None));
+}

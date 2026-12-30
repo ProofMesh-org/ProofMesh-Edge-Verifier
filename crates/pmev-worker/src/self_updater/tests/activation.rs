@@ -261,3 +261,57 @@ fn corrupt_state_is_reported_not_ignored() {
     .unwrap();
     assert_err!(updater.on_startup(), UpdateError::TooLarge(_));
 }
+
+#[test]
+fn post_rename_sync_failure_keeps_claims_paused_and_rollback_intact() {
+    let mut lab = lab_with_export();
+    let old_export = installed_component(&lab.exe(), "kproof-export")
+        .unwrap()
+        .unwrap();
+    let new = fixture("1.1.0", "ok");
+    lab.publish_bundle(2, "1.1.0", new.clone(), b"new export");
+    let old = lab.updater();
+    let bundle = fetched(&old, &available(old.check())).unwrap();
+    let activated = old
+        .activate_with_sync(&bundle, |path| {
+            assert_eq!(path, lab.exe());
+            assert_eq!(fs::read(path).unwrap(), new);
+            Err(io_err("sync directory")(
+                io::ErrorKind::PermissionDenied.into(),
+            ))
+        })
+        .unwrap();
+    assert!(matches!(
+        activated.durability,
+        Err(UpdateError::Io {
+            context: "sync directory",
+            ..
+        })
+    ));
+    assert!(old.gate.begin_task().unwrap().is_none());
+    let pending = old.load_state().unwrap().pending.unwrap();
+    assert_eq!(pending.starts, 0);
+    assert_eq!(pending.to_sha256, hash_file(&lab.exe()).unwrap());
+    assert_eq!(
+        pending.from_sha256,
+        hash_file(&old.sibling("previous")).unwrap()
+    );
+    assert_eq!(fs::read(old.sibling("previous")).unwrap(), b"old");
+    assert_eq!(fs::read(old_export.program).unwrap(), b"old export");
+    assert_eq!(lab.export().unwrap(), b"new export");
+    assert_eq!(lab.component_sets(), 2);
+    drop(activated);
+
+    lab.running = "1.1.0";
+    let restarted = lab.updater();
+    assert_eq!(
+        restarted.on_startup().unwrap(),
+        Startup::Probation {
+            version: Version::new(1, 1, 0),
+            starts: 1,
+        }
+    );
+    restarted.rollback().unwrap();
+    assert_eq!(fs::read(lab.exe()).unwrap(), b"old");
+    assert_eq!(lab.export().unwrap(), b"old export");
+}

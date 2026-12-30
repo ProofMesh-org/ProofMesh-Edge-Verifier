@@ -212,3 +212,39 @@ async fn a_job_that_was_tried_before_works_like_a_new_one() {
     assert_eq!(answer.0, 200, "{:?}", code(&answer));
     assert_eq!(rig.state("r1"), InternalJobState::VerifyingCentral);
 }
+
+#[tokio::test]
+async fn overlapping_claims_respect_the_negotiated_last_slot() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let report = CapacityReport {
+        configured_slots: 2,
+        effective_slots: 1,
+        active_slots: 0,
+        available_slots: 1,
+        capabilities: [DRAFT_CAPABILITY.to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    let (answer, accepted) = node.heartbeat_report(false, Some(&report)).await;
+    assert_eq!(answer.0, 200);
+    assert_eq!(accepted.as_deref(), Some(ACCEPT_CAPACITY_REPORT_VALUE));
+    for id in ["first", "second"] {
+        rig.enqueue_as(
+            lean_payload(id, DRAFT_CAPABILITY, GOOD),
+            JobSchedule::default(),
+        );
+    }
+    let (a, b) = tokio::join!(
+        node.claim_for(2, DRAFT_CAPABILITY),
+        node.claim_for(2, DRAFT_CAPABILITY),
+    );
+    assert!(matches!((a.0, b.0), (200, 204) | (204, 200)));
+    assert_eq!(rig.store.active_leases(&node.worker_id, now_ms()), Ok(1));
+    assert_eq!(
+        rig.store.lane_stats("L1", now_ms()).unwrap().draft.queued,
+        1
+    );
+    rig.shutdown().await;
+}

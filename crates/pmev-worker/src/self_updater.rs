@@ -282,6 +282,8 @@ pub struct VerifiedBundle {
 #[must_use = "restart the process to run the new version"]
 pub struct Activated {
     pub version: Version,
+    /// 改名成功后目录同步的结果。即使同步失败，也必须持锁退出，交给下次启动核对。
+    durability: Result<()>,
     _activity: FileLock,
 }
 

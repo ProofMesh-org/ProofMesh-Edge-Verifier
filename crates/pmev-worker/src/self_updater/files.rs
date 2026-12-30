@@ -44,11 +44,11 @@ pub(super) fn copy_synced(from: &Path, to: &Path) -> Result<String> {
 
 /// 用 `source` 替换 `target`。Unix 上是一次原子改名。
 /// Windows 不能覆盖正在运行的 exe，但允许给它改名，所以退回到两步改名；第二步失败时恢复原状。
-pub(super) fn replace_file(source: &Path, target: &Path, displaced: &Path) -> Result<()> {
+/// 只改名。成功后调用方必须单独同步父目录，不能把同步失败当作未替换。
+pub(super) fn rename_executable(source: &Path, target: &Path, displaced: &Path) -> Result<()> {
     let direct = fs::rename(source, target);
     if !cfg!(windows) || direct.is_ok() {
-        direct.map_err(io_err("replace executable"))?;
-        return sync_parent(target);
+        return direct.map_err(io_err("replace executable"));
     }
     let _ = fs::remove_file(displaced);
     rename_retrying(target, displaced)?;

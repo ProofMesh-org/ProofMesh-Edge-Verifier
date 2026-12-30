@@ -115,7 +115,9 @@ pub(super) async fn sweep_files(
                 let Ok(wanted) = needed_certificates(&store) else {
                     return Ok(());
                 };
-                if let Err(error) = vault.sweep(&wanted, SystemTime::now()) {
+                if let Err(error) = vault.sweep(&wanted, SystemTime::now(), |sha| {
+                    store.certificate_is_needed(sha)
+                }) {
                     tracing::warn!(target: LOG_TARGET, kind = ?error.kind(), "cannot remove old attachments");
                 }
                 Ok(())

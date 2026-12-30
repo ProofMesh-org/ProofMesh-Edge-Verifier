@@ -9,7 +9,7 @@ use crate::now_ms;
 use crate::scheduling::{Pick, Scheduler, Seeker};
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{ClaimFilter, ClaimedJob, Postponed, Store, StoreError};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -114,7 +114,7 @@ pub struct Dispatcher {
     gate: BlockingGate,
     scheduler: Arc<Scheduler>,
     canaries: Arc<CanaryDesk>,
-    waiters: Mutex<Vec<Waiter>>,
+    waiters: Mutex<HashMap<String, Waiter>>,
     arrivals: Notify,
     wake: Arc<Notify>,
 }
@@ -138,7 +138,7 @@ impl Dispatcher {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Waiter>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Waiter>> {
         self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -150,15 +150,14 @@ impl Dispatcher {
         end_wait: impl std::future::Future<Output = ()>,
     ) -> Option<Offer> {
         let (reply, mut offer) = oneshot::channel();
-        {
-            let mut waiters = self.lock();
-            waiters.retain(|w| w.demand.worker_id != demand.worker_id);
-            waiters.push(Waiter {
+        self.lock().insert(
+            demand.worker_id.clone(),
+            Waiter {
                 demand,
                 fresh: true,
                 reply,
-            });
-        }
+            },
+        );
         self.arrivals.notify_one();
         tokio::select! {
             biased;
@@ -192,38 +191,29 @@ impl Dispatcher {
     }
 
     async fn pass(&self, everyone: bool) {
-        let mut resting = Vec::new();
+        // Keep the senders in the shared map even while planning. A replacement
+        // poll drops the old sender immediately. Its new Demand has a distinct Arc.
         let mut open = HashMap::new();
-        for mut waiter in std::mem::take(&mut *self.lock()) {
+        self.lock().retain(|worker, waiter| {
             if waiter.reply.is_closed() {
-                continue;
+                return false;
             }
             if everyone || waiter.fresh {
                 waiter.fresh = false;
-                open.insert(waiter.demand.worker_id.clone(), waiter);
-            } else {
-                resting.push(waiter);
+                open.insert(worker.clone(), waiter.demand.clone());
             }
-        }
+            true
+        });
         for _ in 0..ROUNDS {
             if open.is_empty() || !self.round(&mut open).await {
                 break;
             }
         }
-        resting.extend(open.into_values());
-        let mut waiters = self.lock();
-        // Nodes that asked again meanwhile have a new place already.
-        resting.retain(|old| {
-            !waiters
-                .iter()
-                .any(|new| new.demand.worker_id == old.demand.worker_id)
-        });
-        waiters.append(&mut resting);
     }
 
     /// Carry out one plan. Says whether another one might place more jobs.
-    async fn round(&self, open: &mut HashMap<String, Waiter>) -> bool {
-        let mut demands: Vec<_> = open.values().map(|w| w.demand.clone()).collect();
+    async fn round(&self, open: &mut HashMap<String, Arc<Demand>>) -> bool {
+        let mut demands: Vec<_> = open.values().cloned().collect();
         demands.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
         let scheduler = self.scheduler.clone();
         let plan = move || {
@@ -246,17 +236,35 @@ impl Dispatcher {
         };
         let mut left_over = false;
         for pick in picks {
-            let Some(waiter) = open.get(&pick.worker_id) else {
+            let Some(demand) = open.get(&pick.worker_id) else {
                 continue;
             };
-            let (worker_id, request_id) = (pick.worker_id.clone(), pick.request_id.clone());
+            // Commit to one poll before writing. A later arrival can queue for
+            // the next slot but cannot cancel an already committing offer.
+            let worker_id = pick.worker_id.clone();
+            let waiter = match self.lock().entry(worker_id.clone()) {
+                Entry::Occupied(entry)
+                    if Arc::ptr_eq(&entry.get().demand, demand)
+                        && !entry.get().reply.is_closed() =>
+                {
+                    entry.remove()
+                }
+                _ => {
+                    open.remove(&worker_id);
+                    continue;
+                }
+            };
+            let request_id = pick.request_id.clone();
             let offer = self.claim(waiter.demand.clone(), pick).await;
             left_over |= offer
                 .as_ref()
                 .is_none_or(|offer| offer.claimed.lease.request_id != request_id);
-            if let (Some(offer), Some(waiter)) = (offer, open.remove(&worker_id)) {
-                // If the node is gone, the refused offer returns the lease itself.
+            if let Some(offer) = offer {
+                open.remove(&worker_id);
                 drop(waiter.reply.send(offer));
+            } else {
+                // Never overwrite a newer poll that arrived during the write.
+                self.lock().entry(worker_id).or_insert(waiter);
             }
         }
         left_over
@@ -334,7 +342,7 @@ fn claim_picked(
         if timeout.is_some_and(|secs| !pick.within_reservation(now, secs)) {
             return Ok(None);
         }
-        if let Some(claimed) = store.claim(named, now)? {
+        if let Some(claimed) = store.claim_with_slots(named, demand.slots, now)? {
             scheduler.dispatched(pick, &claimed.job);
             return Ok(Some(claimed));
         }

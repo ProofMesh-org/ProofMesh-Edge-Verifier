@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use semver::Version;
 
 use super::components::components_dir;
-use super::files::{copy_synced, hash_file, rename_retrying, replace_file};
+use super::files::{copy_synced, hash_file, rename_executable, rename_retrying, sync_parent};
 use super::{
     io_err, now_ms, self_check_line, Activated, Pending, Release, ReleaseFile, Result, Startup,
     State, UpdateError, Updater, VerifiedBundle, MAX_PROBATION_STARTS,
@@ -19,6 +19,14 @@ impl Updater {
     /// 自检候选程序，装好附件，再原子替换。有任务在执行时返回 [`UpdateError::Busy`]，
     /// 空闲后可以重试，不必重新下载。
     pub fn activate(&self, bundle: &VerifiedBundle) -> Result<Activated> {
+        self.activate_with_sync(bundle, sync_parent)
+    }
+
+    pub(super) fn activate_with_sync(
+        &self,
+        bundle: &VerifiedBundle,
+        sync_executable_dir: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Activated> {
         let _operation = self.lock_operation()?;
         let mut state = self.load_state()?;
         if state.pending.is_some() {
@@ -57,7 +65,8 @@ impl Updater {
                 return Err(e);
             }
         };
-        let activated = Activated {
+        let mut activated = Activated {
+            durability: Ok(()),
             version: release.version.clone(),
             _activity: activity,
         };
@@ -68,16 +77,26 @@ impl Updater {
         state.pending = Some(Pending {
             from_version: self.config.running_version.clone(),
             to_version: release.version.clone(),
-            from_sha256,
+            from_sha256: from_sha256.clone(),
             to_sha256: release.worker.sha256.clone(),
             starts: 0,
         });
         self.save_state(&state)?;
-        if let Err(e) = replace_file(&staged, executable, &self.sibling("displaced")) {
-            state.pending = None;
-            self.save_state(&state)?;
-            self.remove_leftovers();
-            return Err(e);
+        // 普通 Err 会让更新循环恢复领单。只有确定旧程序仍在时才允许清理并继续。
+        activated.durability =
+            match rename_executable(&staged, executable, &self.sibling("displaced")) {
+                Ok(()) => sync_executable_dir(executable),
+                Err(error) if hash_file(executable).is_ok_and(|hash| hash == from_sha256) => {
+                    state.pending = None;
+                    self.save_state(&state)?;
+                    self.remove_leftovers();
+                    return Err(error);
+                }
+                // Windows 两步改名可能连恢复原状也失败。保留备份和持锁的重启守卫。
+                Err(error) => Err(error),
+            };
+        if let Err(error) = &activated.durability {
+            crate::log!("cannot confirm durable executable replacement, keeping rollback state for restart: {error}");
         }
         Ok(activated)
     }
@@ -171,11 +190,12 @@ impl Updater {
         if hash_file(&previous).ok().as_ref() != Some(&pending.from_sha256) {
             return Err(UpdateError::BackupDamaged);
         }
-        replace_file(
+        rename_executable(
             &previous,
             &self.config.executable,
             &self.sibling("displaced"),
         )?;
+        sync_parent(&self.config.executable)?;
         state.reject(&pending.to_sha256);
         self.save_state(&state)?;
         Ok(Startup::RolledBack {

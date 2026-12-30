@@ -83,3 +83,29 @@ fn racing_claims_never_share_a_job() {
     assert_eq!(distinct(|l| &l.request_id), JOBS);
     assert_eq!(distinct(|l| &l.lease_id), JOBS);
 }
+
+#[test]
+fn overlapping_polls_cannot_both_commit_the_last_worker_slot() {
+    let f = Fixture::new();
+    let jobs = ["draft-one", "draft-two"];
+    for id in jobs {
+        f.store.enqueue(job(id, DRAFT), T0).unwrap();
+    }
+    let polled = Barrier::new(2);
+    let poll = |id: &str| {
+        let mut named = filter("a");
+        named.request_id = Some(id.to_owned());
+        assert_eq!(f.store.active_leases("a", T0), Ok(0));
+        assert_eq!(f.store.candidates(&named, T0, 1).unwrap().len(), 1);
+        polled.wait();
+        f.store.claim_with_slots(named, 1, T0).unwrap()
+    };
+    let offers = thread::scope(|s| {
+        let a = s.spawn(|| poll(jobs[0]));
+        let b = s.spawn(|| poll(jobs[1]));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(offers.iter().flatten().count(), 1);
+    assert_eq!(f.store.active_leases("a", T0), Ok(1));
+    assert_eq!(f.store.lane_stats(LANE, T0).unwrap().draft.queued, 1);
+}

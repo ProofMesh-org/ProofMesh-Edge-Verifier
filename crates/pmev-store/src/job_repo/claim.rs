@@ -1,6 +1,6 @@
 //! Candidate selection, resource backoff and atomic claims.
 
-use super::queries::{job_record, tier, JOB_COLUMNS};
+use super::queries::{active_lease_count, job_record, tier, JOB_COLUMNS};
 use super::transitions::charge_start;
 use super::validation::check_ttl;
 use super::{ClaimFilter, Claimant, ClaimedJob, Held, JobCandidate, JobLease, WaitingJob};
@@ -195,6 +195,17 @@ impl Store {
     /// `trusted`, excluded members and jobs reserved for trusted nodes. Does
     /// not reap expired leases.
     pub fn claim(&self, filter: ClaimFilter, now_ms: u64) -> Result<Option<ClaimedJob>> {
+        self.claim_with_slots(filter, u32::MAX, now_ms)
+    }
+
+    /// Claim for an edge poll under its negotiated total slot ceiling. The
+    /// planning snapshot may predate another lease for this same worker.
+    pub fn claim_with_slots(
+        &self,
+        filter: ClaimFilter,
+        effective_slots: u32,
+        now_ms: u64,
+    ) -> Result<Option<ClaimedJob>> {
         // Idle polls stay off the writer.
         if self.candidates(&filter, now_ms, 1)?.is_empty() {
             return Ok(None);
@@ -204,6 +215,9 @@ impl Store {
         let policy = self.inner.resources;
         self.write(Durability::Normal, move |conn, ctx| {
             let who = claimant(conn, &filter.worker_id)?;
+            if active_lease_count(conn, &filter.worker_id, now)? >= effective_slots {
+                return Ok(None);
+            }
             let Some(found) = find_candidates(conn, &filter, &who, policy, now, 1)?.pop() else {
                 return Ok(None);
             };

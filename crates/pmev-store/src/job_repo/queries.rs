@@ -271,16 +271,7 @@ impl Store {
     /// enough for every poll.
     pub fn active_leases(&self, worker_id: &str, now_ms: u64) -> Result<u32> {
         let now = int(now_ms)?;
-        self.read_single(|conn| {
-            let count = conn
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM job_leases
-                     WHERE worker_id = ?1 AND released_at_ms IS NULL
-                       AND lease_state <> 'submitted' AND expires_at_ms > ?2",
-                )?
-                .query_row(params![worker_id, now], |r| r.get(0))?;
-            Ok(small(count))
-        })
+        self.read_single(|conn| active_lease_count(conn, worker_id, now))
     }
 
     /// Counts for `GET /v1/stats`. Touches unfinished jobs only. As in the previous
@@ -289,6 +280,18 @@ impl Store {
         let now = int(now_ms)?;
         self.read(|conn| LaneStats::load(conn, lane_id, now, true))
     }
+}
+
+/// Use the same definition of a live slot for poll snapshots and writer admission.
+pub(super) fn active_lease_count(conn: &Connection, worker_id: &str, now: i64) -> Result<u32> {
+    let count = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM job_leases
+             WHERE worker_id = ?1 AND released_at_ms IS NULL
+               AND lease_state <> 'submitted' AND expires_at_ms > ?2",
+        )?
+        .query_row(params![worker_id, now], |r| r.get(0))?;
+    Ok(small(count))
 }
 
 impl LaneStats {
