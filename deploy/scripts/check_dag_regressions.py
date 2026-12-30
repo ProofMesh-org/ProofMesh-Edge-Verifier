@@ -32,12 +32,12 @@ CASES = {
     "modified definition body": [
         (ARBITER, "dag_closure::tests::refuses_other_definitions_under_the_same_name"),
         (ARBITER, "statement_lock::tests::refuses_a_changed_definition_behind_an_unchanged_statement"),
-        (SCHEDULER, "the_root_seal_covers_every_statement_and_definition"),
+        (SCHEDULER, "validation::the_root_seal_covers_every_statement_and_definition"),
         (DRIVER, "closure_review_rechecks_each_upstream_against_the_dispatched_order"),
     ],
     "missing real dependency": [
         (ARBITER, "dag_closure::tests::refuses_incomplete_and_cyclic_graphs"),
-        (SCHEDULER, "forged_dependencies_are_refused"),
+        (SCHEDULER, "sealing::forged_dependencies_are_refused"),
         (WORKER, "lean_engine::tests::dag_requires_the_exact_external_import_before_start"),
     ],
     "replaced .olean.private sidecar": [
