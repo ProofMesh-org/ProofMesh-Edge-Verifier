@@ -11,30 +11,36 @@
 //! 响应为 1 字节状态，成功时后接原始字节。
 
 mod download;
+mod endpoint;
 mod limiter;
+mod sharing;
 mod upload;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use blake3::Hash;
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, ServerConfig};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
-use pmev_contract::edge_v2::{NatType, P2pStatus, MAX_P2P_PEERS};
+use iroh::endpoint::{Connection, ServerConfig};
+#[cfg(test)]
+use iroh::{endpoint::presets, RelayMode};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
+use pmev_contract::edge_v2::{NatType, MAX_P2P_PEERS};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::bao_verify::{Outboard, GROUP_LEN};
-use crate::local_store::{LocalStore, StoreError};
+use crate::local_store::LocalStore;
+#[cfg(test)]
 use crate::packfile::TrustStore;
 use crate::r2_fetcher::RangeSource;
 use limiter::Limiter;
-use upload::accept_loop;
 
 const ALPN: &[u8] = b"pmev/cas/1";
 const REQUEST_LEN: usize = 48;
@@ -191,180 +197,7 @@ pub struct Swarm {
     _runtime: Background,
 }
 
-fn outbound_transport() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams(0u32.into())
-        .max_concurrent_uni_streams(0u32.into())
-        .datagram_receive_buffer_size(None)
-        .stream_receive_window((512u32 * 1024).into())
-        .receive_window((1024u32 * 1024).into())
-        .send_window(16 * 1024)
-        .build()
-}
-
-fn inbound_transport() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams((STREAMS_PER_CONNECTION as u32).into())
-        .max_concurrent_uni_streams(0u32.into())
-        .datagram_receive_buffer_size(None)
-        .stream_receive_window(1024u32.into())
-        .receive_window(4096u32.into())
-        .send_window(256 * 1024)
-        .build()
-}
-
-async fn bind(bind: Vec<SocketAddr>) -> Result<Endpoint, SwarmError> {
-    // Minimal 只设置加密后端，没有中继和地址发现。
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .alpns(vec![ALPN.to_vec()])
-        .relay_mode(RelayMode::Disabled)
-        .transport_config(outbound_transport());
-    if !bind.is_empty() {
-        builder = builder.clear_ip_transports();
-    }
-    for addr in bind {
-        builder = builder
-            .bind_addr(addr)
-            .map_err(|error| SwarmError::Endpoint(error.to_string()))?;
-    }
-    builder
-        .bind()
-        .await
-        .map_err(|error| SwarmError::Endpoint(error.to_string()))
-}
-
 impl Swarm {
-    /// 启动节点。身份密钥每次随机生成，不落盘。
-    ///
-    /// 会短暂阻塞，但可以在异步上下文中调用。开始分享前还需调用 [`Self::refresh_shared`]。
-    pub fn start(config: SwarmConfig, store: LocalStore) -> Result<Self, SwarmError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(8)
-            .thread_name("pmev-p2p")
-            .enable_all()
-            .build()?;
-        let runtime = Background(Some(runtime));
-        let handle = match &runtime.0 {
-            Some(runtime) => runtime.handle().clone(),
-            None => return Err(SwarmError::Timeout),
-        };
-        let (sender, receiver) = mpsc::channel();
-        handle.spawn(async move {
-            let _ = sender.send(bind(config.bind).await);
-        });
-        let endpoint = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| SwarmError::Timeout)??;
-        let inbound = endpoint
-            .create_server_config_builder(vec![ALPN.to_vec()])
-            .set_transport_config(inbound_transport())
-            .build();
-        let shared = Arc::new(Shared {
-            endpoint,
-            inbound: Arc::new(inbound),
-            store,
-            allow_loopback: config.allow_loopback,
-            policy: Mutex::new(config.upload),
-            limiter: Limiter::new(config.upload.limit()),
-            offered: Mutex::default(),
-            uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
-            connections: Arc::new(Semaphore::new(MAX_INBOUND)),
-            inbound_ips: Mutex::default(),
-            penalties: Mutex::default(),
-            counters: Counters::default(),
-        });
-        handle.spawn(accept_loop(shared.clone()));
-        Ok(Self {
-            shared,
-            handle,
-            _runtime: runtime,
-        })
-    }
-
-    /// 本节点标识，64 位小写十六进制。
-    pub fn node_id(&self) -> String {
-        self.shared.endpoint.id().to_string()
-    }
-
-    /// 实际监听的地址。监听全部网卡时 IP 部分为未指定地址，只有端口有意义。
-    pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        self.shared.endpoint.bound_sockets()
-    }
-
-    /// 运行中调整限额，设为 0 时正在进行的上传立即中止。
-    pub fn set_upload_policy(&self, policy: UploadPolicy) {
-        *lock(&self.shared.policy) = policy;
-        self.shared.limiter.set_ceiling(policy.limit());
-    }
-
-    /// 供心跳上报的状态。只下载时不公开节点标识与监听端口。
-    pub fn status(&self) -> P2pStatus {
-        let policy = *lock(&self.shared.policy);
-        let limit = policy.limit();
-        let listen_port = (limit > 0)
-            .then(|| {
-                let addrs = self.local_addrs();
-                let preferred = match policy.nat_type {
-                    NatType::PublicV6 => addrs.iter().find(|a| a.is_ipv6()),
-                    NatType::PublicV4 | NatType::Cone => addrs.iter().find(|a| a.is_ipv4()),
-                    NatType::Symmetric => None,
-                };
-                preferred.or_else(|| addrs.first()).map(|a| a.port())
-            })
-            .flatten();
-        P2pStatus {
-            iroh_node_id: (limit > 0).then(|| self.node_id()),
-            listen_port,
-            nat_type: policy.nat_type,
-            uplink_kbps: policy.uplink_kbps,
-            // 上限 2 MB/s，窄化不会截断。
-            upload_limit_kbps: (limit * 8 / 1000) as u32,
-        }
-    }
-
-    pub fn stats(&self) -> SwarmStats {
-        let counters = &self.shared.counters;
-        SwarmStats {
-            uploaded_bytes: counters.uploaded.load(Ordering::Relaxed),
-            downloaded_bytes: counters.downloaded.load(Ordering::Relaxed),
-            poisoned: counters.poisoned.load(Ordering::Relaxed),
-        }
-    }
-
-    /// 重建可分享列表，返回包数。启动后、装完包后和信任根轮转后都要调用。
-    ///
-    /// 只收录清单在 `trust` 下验签通过且本机存有整包的对象，首次收录时重算整包哈希，
-    /// 因此可能阻塞较久。
-    pub fn refresh_shared(&self, trust: &TrustStore) -> Result<usize, StoreError> {
-        let store = &self.shared.store;
-        let known = lock(&self.shared.offered).clone();
-        let mut offered = HashSet::new();
-        for root in store.cached_pack_roots() {
-            if store.is_private_pack(&root) {
-                continue;
-            }
-            let Some(signed) = store.cached_manifest(&root) else {
-                continue;
-            };
-            let Ok(manifest) = trust.open_manifest(&signed) else {
-                continue;
-            };
-            if manifest.lcas_root != root {
-                continue;
-            }
-            let complete = store
-                .peek(&root)
-                .is_some_and(|pack| pack.len() == manifest.lcas_len);
-            if complete && (known.contains(&root) || store.scrub(&root)?) {
-                offered.insert(root);
-            }
-        }
-        let count = offered.len();
-        *lock(&self.shared.offered) = offered;
-        Ok(count)
-    }
-
     /// 为一次下载建立来源。没有可拨地址的对端、重复项和本机会被略过，最多取 16 个。
     pub fn source(&self, peers: &[Peer]) -> PeerSource {
         let mut seen = HashSet::from([self.shared.endpoint.id()]);

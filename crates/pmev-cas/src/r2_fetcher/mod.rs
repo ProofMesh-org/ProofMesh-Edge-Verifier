@@ -13,16 +13,20 @@ use std::time::{Duration, Instant};
 use blake3::Hash;
 
 use crate::bao_verify::{BaoError, Outboard, VerifiedGroup};
-use crate::inflight_gate::{GateError, InflightRawGate};
+#[cfg(test)]
+use crate::inflight_gate::GateError;
+use crate::inflight_gate::InflightRawGate;
 use crate::local_store::{LocalStore, Pinned, ResolvedFile, StoreError};
 use crate::packfile::{
     Dictionary, FileEntry, ModuleLayout, PackError, TrustRootLedgerError, TrustStore,
-    UnpackerLimits, VerifiedManifest, MAX_LCAS_LEN,
+    UnpackerLimits, VerifiedManifest,
 };
 
 mod admission;
+mod client;
 mod delta;
 mod documents;
+mod error;
 mod install;
 mod origin;
 mod ranges;
@@ -62,27 +66,6 @@ pub struct FetchConfig {
     /// Wall time for optional updates across a preparation. Capped at
     /// 60 seconds. Zero skips all delta requests.
     pub delta_budget: Duration,
-}
-
-impl Default for FetchConfig {
-    fn default() -> Self {
-        Self {
-            allow_loopback_http: false,
-            max_redirects: 5,
-            max_attempts: 5,
-            backoff_base: Duration::from_millis(500),
-            coalesce_gap: 128 * 1024,
-            // 64 MiB covers 100% of real 40-61.6 MiB base packs in 1 streaming GET
-            // (-74% Range requests on cold start), kept low-RAM by rolling-window unpack.
-            max_request_len: 64 * 1024 * 1024,
-            max_object_len: MAX_LCAS_LEN,
-            connect_timeout: Duration::from_secs(10),
-            idle_timeout: Duration::from_secs(30),
-            min_bytes_per_sec: 32 * 1024,
-            keep_packs: false,
-            delta_budget: Duration::from_secs(30),
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,97 +116,6 @@ pub enum FetchErrorKind {
     /// 地址不符合策略，未发出请求。
     Refused,
     Cancelled,
-}
-
-impl From<GateError> for FetchError {
-    fn from(error: GateError) -> Self {
-        match error {
-            GateError::Cancelled => Self::Cancelled,
-            GateError::Deadline => Self::DeltaBudgetExpired,
-            GateError::Limit => PackError::LimitExceeded("unpack workspace").into(),
-        }
-    }
-}
-
-impl From<BaoError> for FetchError {
-    fn from(error: BaoError) -> Self {
-        // 落盘回调的错误经过 BaoError::Sink 传出，这里还原，避免磁盘故障被当成校验失败。
-        match error {
-            BaoError::Sink(error) => match error.downcast::<StoreError>() {
-                Ok(error) => Self::Store(error),
-                Err(error) => Self::Store(StoreError::Io(error)),
-            },
-            error => Self::Bao(error),
-        }
-    }
-}
-
-impl FetchError {
-    /// 只有实际被拒绝的请求携带预签名时，调用方才应尝试更新授权。
-    /// 403 也可能表示对象不存在，调用方须限制更新次数。
-    pub fn is_presigned_access_denied(&self) -> bool {
-        matches!(
-            self,
-            Self::Status {
-                status: 401 | 403,
-                presigned: true,
-                ..
-            }
-        )
-    }
-
-    pub fn kind(&self) -> FetchErrorKind {
-        use FetchErrorKind as Kind;
-        match self {
-            // 对象存储对无权列目录的请求用 403 表示不存在。
-            Self::Status {
-                status: 401 | 403 | 404 | 410,
-                ..
-            } => Kind::Missing,
-            Self::Status { .. }
-            | Self::Transport { .. }
-            | Self::BadResponse { .. }
-            | Self::TooManyRedirects
-            | Self::DeltaBudgetExpired => Kind::Network,
-            Self::BadUrl(_) => Kind::Refused,
-            Self::Cancelled => Kind::Cancelled,
-            Self::Pack(PackError::MissingModule(_)) | Self::Store(StoreError::MissingFile(_)) => {
-                Kind::Missing
-            }
-            Self::TooLarge { .. } | Self::Bao(_) | Self::Pack(_) => Kind::Untrusted,
-            Self::Ledger(TrustRootLedgerError::Io(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                ) =>
-            {
-                Kind::StorageFull
-            }
-            Self::Ledger(TrustRootLedgerError::Io(_) | TrustRootLedgerError::UnsafeLayout(_)) => {
-                Kind::Storage
-            }
-            Self::Ledger(_) => Kind::Untrusted,
-            Self::Store(StoreError::CapacityExceeded { .. }) => Kind::StorageFull,
-            Self::Store(StoreError::Io(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                ) =>
-            {
-                Kind::StorageFull
-            }
-            Self::Store(_) => Kind::Storage,
-        }
-    }
-
-    /// 哈希不符、签名不符和协议错误重试也不会变好，换源由调用方决定。
-    fn is_transient(&self) -> bool {
-        match self {
-            Self::Transport { .. } => true,
-            Self::Status { status, .. } => matches!(status, 408 | 429 | 500..=599),
-            _ => false,
-        }
-    }
 }
 
 /// 一个包的下载来源。
@@ -287,91 +179,6 @@ pub struct HttpFetcher {
     config: FetchConfig,
     cancel: Arc<AtomicBool>,
     source: Option<Arc<dyn RangeSource>>,
-}
-
-impl HttpFetcher {
-    pub fn new(config: FetchConfig) -> Self {
-        Self::with_unpack_gate(
-            config,
-            UnpackerLimits::default(),
-            Arc::new(InflightRawGate::default_gate()),
-        )
-    }
-
-    pub fn with_unpack_gate(
-        config: FetchConfig,
-        limits: UnpackerLimits,
-        gate: Arc<InflightRawGate>,
-    ) -> Self {
-        // 沿用项目的 ring TLS 提供者，包的完整性另由签名与 bao 保证。
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ureq::tls::TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
-        let mut builder = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .https_only(!config.allow_loopback_http)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            // Prevent TLS-handshake thrashing when parallelizing 46-pack fetches (default=3).
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(16)
-            .no_delay(true)
-            .timeout_connect(Some(config.connect_timeout))
-            .timeout_recv_response(Some(config.idle_timeout))
-            .timeout_per_read(Some(config.idle_timeout));
-        if config.allow_loopback_http {
-            builder = builder.proxy(None);
-        }
-        Self {
-            gate,
-            limits,
-            delta_origin: None,
-            delta_deadline: None,
-            request_deadline: None,
-            delta_stats: Arc::default(),
-            agent: builder.build().into(),
-            config,
-            cancel: Arc::default(),
-            source: None,
-        }
-    }
-
-    /// 返回先从 `source` 取大对象、不足部分再走 HTTPS 的克隆。清单、信任根和 `.obao`
-    /// 始终只走 HTTPS。
-    pub fn with_source(&self, source: Arc<dyn RangeSource>) -> Self {
-        Self {
-            source: Some(source),
-            ..self.clone()
-        }
-    }
-
-    /// 返回受 `cancel` 控制的克隆，置位后约 0.1 秒内以 [`FetchError::Cancelled`]
-    /// 返回，即使对端没有任何响应。已校验的半成品留作续传。
-    pub fn with_cancel(&self, cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            cancel,
-            ..self.clone()
-        }
-    }
-
-    fn new_delta_deadline(&self) -> Instant {
-        Instant::now() + self.config.delta_budget.min(Duration::from_secs(60))
-    }
-
-    /// Start one job's optional-update budget. Source clones, all base and
-    /// overlay packs, and any retries share the same monotonic deadline.
-    pub fn for_preparation(&self, cancel: Arc<AtomicBool>) -> Self {
-        let mut fetcher = self.with_cancel(cancel);
-        fetcher.delta_deadline = Some(self.new_delta_deadline());
-        fetcher
-    }
-
-    fn check_cancel(&self) -> Result<(), FetchError> {
-        request_time(&self.cancel, self.request_deadline).map(|_| ())
-    }
 }
 
 /// Optional delta failures are counted separately from transport misses.

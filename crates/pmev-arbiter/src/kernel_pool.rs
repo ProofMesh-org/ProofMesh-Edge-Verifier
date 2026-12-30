@@ -5,6 +5,8 @@
 //! `final_review` can combine it with the other evidence.
 
 mod base;
+mod engine;
+mod failure;
 mod process;
 mod sieve;
 mod staging;
@@ -12,23 +14,23 @@ mod staging;
 mod tests;
 mod workers;
 
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
-use pmev_contract::pm_v1::{is_valid_sha256_hex, sanitize_detail, FailureClass};
+use pmev_contract::pm_v1::is_valid_sha256_hex;
+#[cfg(test)]
+use pmev_contract::pm_v1::FailureClass;
 
 pub use base::{BaseError, BaseInventory, BaseRoot};
+pub(crate) use engine::{check_roots, extra_modules, verify_program};
+pub(crate) use failure::before_the_proof;
 pub(crate) use process::{clean_command, Fault, LineProcess, Watch, MAX_REQUEST_LINE};
 pub(crate) use staging::hash_file;
 pub use staging::{KProof, KProofError, StagedProof, Staging};
 pub(crate) use workers::{Engine, Health, RunError, WorkerPool};
 pub use workers::{PoolLimits, PoolStatus};
-
-use crate::guard_v2::ALLOWED_AXIOMS;
 
 /// Larger than any build of either kernel.
 pub(crate) const MAX_PROGRAM_BYTES: u64 = 1 << 30;
@@ -65,62 +67,6 @@ pub struct KernelFailure {
     pub kind: KernelFailureKind,
     pub detail: String,
 }
-
-impl KernelFailure {
-    pub(crate) fn new(kind: KernelFailureKind, detail: impl AsRef<str>) -> Self {
-        Self {
-            kind,
-            detail: sanitize_detail(detail.as_ref()).unwrap_or_default(),
-        }
-    }
-
-    /// How to file this failure on its own. The final review decides over both kernels.
-    pub fn class(&self) -> FailureClass {
-        match self.kind {
-            KernelFailureKind::ProofRejected => FailureClass::ProofRejected,
-            KernelFailureKind::Timeout => FailureClass::Timeout,
-            KernelFailureKind::Memory => FailureClass::ResourceLimit,
-            KernelFailureKind::NotAllowed
-            | KernelFailureKind::MissingDependency
-            | KernelFailureKind::NotChecked
-            | KernelFailureKind::Unavailable => FailureClass::Environment,
-        }
-    }
-}
-
-/// For faults of a process that has not seen a proof yet.
-pub(crate) fn before_the_proof(fault: Fault) -> KernelFailure {
-    KernelFailure::new(KernelFailureKind::Unavailable, fault.to_string())
-}
-
-impl From<RunError> for KernelFailure {
-    fn from(error: RunError) -> Self {
-        match error {
-            RunError::Unavailable(why) => Self::new(KernelFailureKind::Unavailable, why),
-            RunError::Fault(fault) => fault.into(),
-        }
-    }
-}
-
-impl From<Fault> for KernelFailure {
-    fn from(fault: Fault) -> Self {
-        let kind = match &fault {
-            Fault::Timeout => KernelFailureKind::Timeout,
-            Fault::Memory { .. } => KernelFailureKind::Memory,
-            Fault::Stopped => KernelFailureKind::Unavailable,
-            Fault::Exited(_) | Fault::Protocol(_) | Fault::Io(_) => KernelFailureKind::NotChecked,
-        };
-        Self::new(kind, fault.to_string())
-    }
-}
-
-impl fmt::Display for KernelFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.kind, self.detail)
-    }
-}
-
-impl std::error::Error for KernelFailure {}
 
 /// Proof that the kernel accepted exactly these bytes for exactly these roots. Only a check
 /// in this module creates one.
@@ -159,133 +105,6 @@ struct Sieve {
     base: Arc<BaseInventory>,
     staging: Arc<Staging>,
     ping: AtomicU64,
-}
-
-impl Sieve {
-    fn base_command(&self, modules: &[String]) -> Command {
-        let mut command = clean_command(&self.config.program);
-        for module in modules {
-            command.arg("--olean").arg(module);
-        }
-        command
-            .arg("--lean-path")
-            .arg(self.base.lean_path(";"))
-            .arg("--allowed-axioms")
-            .arg(ALLOWED_AXIOMS.join(","))
-            // Without it a base that redefines Nat.add is believed (upstream 65fef71 made
-            // the check the default later).
-            .arg("--verify-builtins")
-            .arg("-j")
-            .arg(self.config.threads.to_string());
-        // `clean_command` clears the parent environment, so `sieve` does not inherit systemd's
-        // `MALLOC_ARENA_MAX`. On many-core Linux hosts, cap glibc arenas and disable dynamic
-        // mmap-threshold inflation (which otherwise auto-scales to 32 MiB and traps freed heavy
-        // proof buffers in thread arenas) so >= 512 KiB transient allocations `munmap` on drop.
-        #[cfg(target_os = "linux")]
-        command
-            .env("MALLOC_ARENA_MAX", "2")
-            .env("MALLOC_MMAP_THRESHOLD_", "524288");
-        command
-    }
-
-    fn oneshot_command(&self, file: &Path, roots: &[String], modules: &[String]) -> Command {
-        let mut command = self.base_command(modules);
-        command.arg("--kproof").arg(file).arg("--json");
-        for root in roots {
-            command.arg("--check-axioms-of").arg(root);
-        }
-        command
-    }
-}
-
-impl Engine for Sieve {
-    fn prepare(&self, stop: &AtomicBool) -> Result<(), Fault> {
-        verify_program(&self.config.program, &self.config.program_sha256)?;
-        self.base.verify(stop).map_err(|err| match err {
-            BaseError::Stopped => Fault::Stopped,
-            other => Fault::Io(other.to_string()),
-        })
-    }
-
-    fn command(&self) -> Command {
-        let mut command = self.base_command(&self.config.preload);
-        command
-            .arg("--serve-kproof")
-            .arg("--kproof-root")
-            .arg(self.staging.dir());
-        command
-    }
-
-    /// The daemon reads its input only once the base is loaded, so the first answer to a
-    /// ping means ready.
-    fn await_ready(
-        &self,
-        process: &mut LineProcess,
-        timeout: Duration,
-        watch: Watch<'_>,
-    ) -> Result<(), Fault> {
-        self.ping(process, timeout, watch)
-    }
-
-    fn ping(
-        &self,
-        process: &mut LineProcess,
-        timeout: Duration,
-        watch: Watch<'_>,
-    ) -> Result<(), Fault> {
-        let id = format!("ping-{}", self.ping.fetch_add(1, Ordering::Relaxed));
-        let line = process.exchange(&sieve::ping_request(&id), timeout, watch)?;
-        sieve::read_ping(&line, &id)
-    }
-}
-
-pub(crate) fn verify_program(path: &Path, expected: &str) -> Result<(), Fault> {
-    let actual = hash_file(path, MAX_PROGRAM_BYTES)
-        .map_err(|err| Fault::Io(format!("cannot read {}: {err}", path.display())))?;
-    if actual != expected {
-        return Err(Fault::Io(format!(
-            "{} is not the pinned build",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Names go on a command line and into JSON; the kernels look them up verbatim.
-pub(crate) fn check_roots(roots: &[String]) -> Result<(), KernelFailure> {
-    let usable = |root: &String| {
-        !root.is_empty()
-            && !root.starts_with('-')
-            && root.trim() == root
-            && !root.chars().any(char::is_control)
-    };
-    if roots.is_empty() || !roots.iter().all(usable) {
-        return Err(KernelFailure::new(
-            KernelFailureKind::NotChecked,
-            "the target constants cannot be named to the kernel",
-        ));
-    }
-    Ok(())
-}
-
-/// By Lean convention `Mathlib` imports all of `Mathlib.*`.
-pub(crate) fn extra_modules(
-    preload: &[String],
-    base: &BaseInventory,
-    imports: &[String],
-) -> Vec<String> {
-    let covered = |module: &str| {
-        preload.iter().any(|loaded| {
-            module
-                .strip_prefix(loaded.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        })
-    };
-    imports
-        .iter()
-        .filter(|module| !covered(module) && base.contains(module))
-        .cloned()
-        .collect()
 }
 
 pub struct KernelPool {
