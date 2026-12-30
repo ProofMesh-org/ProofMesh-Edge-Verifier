@@ -98,6 +98,12 @@ struct OverlayEntry {
     from_baseline: bool,
 }
 
+#[derive(Debug)]
+struct Disclaimer {
+    key: u64,
+    generation: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct NodeDigest {
     version: Option<(u64, u64)>,
@@ -106,8 +112,8 @@ pub struct NodeDigest {
     /// Sorted by key. A sorted vector takes a third of the memory of a hash map.
     overlay: Vec<OverlayEntry>,
     pending: BTreeMap<u64, Delta>,
-    /// Sorted.
-    false_positives: Vec<u64>,
+    /// Sorted by key. Routing exclusions survive snapshots in the same incarnation.
+    false_positives: Vec<Disclaimer>,
     needs_baseline: bool,
 }
 
@@ -153,12 +159,17 @@ impl NodeDigest {
         if remaining == 0 {
             return Some(false);
         }
-        // Tombstones already account for disclaimed evictions. Disclaimers
-        // survive snapshot replacement, so check them against this filter.
+        // A fresh snapshot already counts the keys held after earlier
+        // disclaimers. Tombstones account for confirmed evictions.
+        let (_, generation) = self.version?;
         let uncertain = self
             .false_positives
             .iter()
-            .filter(|&&key| self.overlay_at(key).is_err() && filter.contains(key))
+            .filter(|d| {
+                d.generation == generation
+                    && self.overlay_at(d.key).is_err()
+                    && filter.contains(d.key)
+            })
             .count();
         (remaining > uncertain).then_some(true)
     }
@@ -176,7 +187,7 @@ impl NodeDigest {
             .sum();
         self.baseline.as_ref().map_or(0, BaselineFilter::heap_bytes)
             + self.overlay.capacity() * std::mem::size_of::<OverlayEntry>()
-            + self.false_positives.capacity() * 8
+            + self.false_positives.capacity() * std::mem::size_of::<Disclaimer>()
             + pending
     }
 
@@ -308,7 +319,7 @@ impl NodeDigest {
                     .binary_search_by_key(key, |f| f.key)
                     .is_ok_and(|i| fresh[i].present)
             };
-            self.false_positives.retain(|key| !added(key));
+            self.false_positives.retain(|d| !added(&d.key));
         }
         merged.append(&mut fresh);
         merged.sort_unstable_by_key(|e| e.key);
@@ -321,16 +332,26 @@ impl NodeDigest {
         self.overlay.binary_search_by_key(&key, |e| e.key)
     }
 
+    fn disclaimer_at(&self, key: u64) -> Result<usize, usize> {
+        self.false_positives.binary_search_by_key(&key, |d| d.key)
+    }
+
     /// Records a claim the node itself has disowned, such as a filter false positive.
     /// Survives later baselines and is cleared when a delta adds the key.
     pub fn mark_absent(&mut self, key: u64) {
+        let Some((_, generation)) = self.version else {
+            return;
+        };
         if let Ok(at) = self.overlay_at(key) {
             self.overlay[at].present = false;
         }
-        if self.false_positives.len() < MAX_KNOWN_FALSE_POSITIVES {
-            if let Err(at) = self.false_positives.binary_search(&key) {
-                self.false_positives.insert(at, key);
+        match self.disclaimer_at(key) {
+            Ok(at) => self.false_positives[at].generation = generation,
+            Err(at) if self.false_positives.len() < MAX_KNOWN_FALSE_POSITIVES => {
+                self.false_positives
+                    .insert(at, Disclaimer { key, generation });
             }
+            Err(_) => {}
         }
     }
 
@@ -340,7 +361,7 @@ impl NodeDigest {
             Ok(_) => Claim::Absent,
             Err(_)
                 if self.baseline.as_ref().is_some_and(|b| b.contains(key))
-                    && self.false_positives.binary_search(&key).is_err() =>
+                    && self.disclaimer_at(key).is_err() =>
             {
                 Claim::Filter
             }
@@ -546,14 +567,44 @@ mod tests {
     }
 
     #[test]
+    fn fresh_snapshot_resolves_a_singleton_filter_false_positive() {
+        for held in [1, 323] {
+            let mut d = NodeDigest::new();
+            d.apply_baseline(baseline(1, 1, 0, &[1])).unwrap();
+            // The pinned BinaryFuse8 filter for [1] also matches 323.
+            assert_eq!(d.claim(323), Claim::Filter);
+            d.mark_absent(323);
+            assert_eq!(d.warmth(), None);
+            assert!(d.needs_baseline());
+
+            // A replay cannot resolve the disclaimer. A newer snapshot can,
+            // even if the worker acquired 323 instead of retaining 1.
+            d.apply_baseline(baseline(1, 1, 0, &[1])).unwrap();
+            assert!(d.needs_baseline());
+            d.apply_baseline(baseline(1, 2, 0, &[held])).unwrap();
+            assert_eq!(d.warmth(), Some(true), "held {held}");
+            assert!(!d.needs_baseline());
+
+            d.apply_delta(delta(1, &[], &[held])).unwrap();
+            assert_eq!(d.warmth(), Some(false));
+            d.apply_baseline(baseline(1, 3, 1, &[])).unwrap();
+            assert_eq!(d.warmth(), Some(false));
+        }
+    }
+
+    #[test]
     fn disowned_keys_stay_absent_until_added_again() {
         let mut d = NodeDigest::new();
         d.apply_baseline(baseline(1, 1, 0, &[5])).unwrap();
         d.mark_absent(5);
         d.apply_baseline(baseline(1, 2, 0, &[5])).unwrap();
         assert!(!d.contains(5));
+        assert_eq!(d.warmth(), Some(true));
+        d.mark_absent(5);
+        assert_eq!(d.warmth(), None);
         d.apply_delta(delta(1, &[5], &[])).unwrap();
         assert_eq!(d.claim(5), Claim::Exact);
+        assert_eq!(d.warmth(), Some(true));
         d.apply_baseline(baseline(1, 3, 1, &[5])).unwrap();
         assert_eq!(d.claim(5), Claim::Filter);
     }
