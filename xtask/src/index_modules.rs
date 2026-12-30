@@ -604,6 +604,9 @@ impl VerifiedTrustRoot {
         }
         let manifest = ParsedManifest::decode(body, is_v2)?;
         if !is_base {
+            if manifest.epoch == 0 {
+                return Err("malformed .ltoc: extension epoch must be positive".into());
+            }
             if let Some(m) = manifest.modules.iter().find(|m| self.is_reserved(&m.name)) {
                 return Err(format!(
                     "extension signing keys are not allowed to issue reserved namespace module `{}`",
@@ -900,7 +903,11 @@ impl ParsedManifest {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.epoch == 0 || !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
+        // v1 base snapshots may start at zero. open_manifest checks key scope.
+        if (self.epoch == 0 && self.uses_oleanz())
+            || !is_pack_id(&self.pack_id)
+            || !is_label(&self.toolchain)
+        {
             return Err("malformed .ltoc: bad epoch, pack id or toolchain".into());
         }
         if self.lcas_len == 0 || self.lcas_len > MAX_LCAS_LEN {
@@ -1640,6 +1647,49 @@ mod tests {
     }
 
     #[test]
+    fn v1_snapshot_zero_requires_base_signatures() {
+        let dir = TempDir::new().unwrap();
+        let base = signing_key(1);
+        let extension = signing_key(2);
+        let trust =
+            read_trust_root(&write_trust_root(dir.path(), &[&base], &[&extension])).unwrap();
+        for epoch in [0, 1] {
+            let sign = |name: &str, key: &SigningKey| {
+                build_signed_ltoc(
+                    "base",
+                    TC,
+                    epoch,
+                    [0xAA; 32],
+                    &[TestModSpec {
+                        name,
+                        layout: ModuleLayout::Plain,
+                        files: vec![TestFileSpec {
+                            kind: FileKind::Olean,
+                            raw_len: PAGE,
+                            hash: [0xBB; 32],
+                            base_addr: BASE_WINDOW.start,
+                        }],
+                    }],
+                    &[key],
+                )
+            };
+            assert_eq!(
+                trust
+                    .open_manifest(&sign("Init.Test", &base))
+                    .unwrap()
+                    .epoch,
+                epoch
+            );
+            assert_eq!(
+                trust
+                    .open_manifest(&sign("Community.Test", &extension))
+                    .is_ok(),
+                epoch != 0
+            );
+        }
+    }
+
+    #[test]
     fn dual_stack_golden_manifests_match_cas_and_publisher() {
         let dir = TempDir::new().unwrap();
         let trust =
@@ -1672,6 +1722,10 @@ mod tests {
             let (_, body, _, version) = open_toc_envelope(&signed).unwrap();
             assert!(ParsedManifest::decode(body, !version).is_err());
             if version {
+                let mut epoch_zero = body.to_vec();
+                // Both labels in this golden body are one byte plus a length byte.
+                epoch_zero[4..12].fill(0);
+                assert!(ParsedManifest::decode(&epoch_zero, true).is_err());
                 let mut invalid = body.to_vec();
                 let offset = invalid.len() - FILE_RECORD + 2;
                 invalid[offset] = 1;

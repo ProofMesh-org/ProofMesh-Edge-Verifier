@@ -489,6 +489,9 @@ impl TrustStore {
         }
         let manifest = Manifest::decode_for_version(body, is_v2)?;
         if !is_base {
+            if manifest.epoch == 0 {
+                return Err(Malformed("extension epoch must be positive"));
+            }
             if let Some(module) = manifest.modules.iter().find(|m| root.is_reserved(&m.name)) {
                 return Err(PackError::OutOfScope(module.name.clone()));
             }
@@ -725,7 +728,12 @@ impl Manifest {
 
     /// 打包端与解析端共用的完整不变量检查。
     fn validate(&self) -> Result<(), PackError> {
-        if self.epoch == 0 || !is_pack_id(&self.pack_id) || !is_label(&self.toolchain) {
+        // The v1 base cooker accepts snapshot zero. Only the trust check
+        // can determine whether a v1 document reached the base threshold.
+        if (self.epoch == 0 && self.uses_oleanz())
+            || !is_pack_id(&self.pack_id)
+            || !is_label(&self.toolchain)
+        {
             return Err(Malformed("bad epoch, pack id or toolchain"));
         }
         if self.lcas_len == 0 || self.lcas_len > MAX_LCAS_LEN {
@@ -1140,6 +1148,13 @@ pub fn build_pack_with_compression(
     let compressor = compressor
         .as_mut()
         .map_err(|error| PackError::Zstd(io::Error::new(error.kind(), error.to_string())))?;
+    // Levels 20+ can otherwise emit fallback frames that exceed the
+    // reader's 16 MiB window. Keep the legacy cooker (level 19) byte-exact.
+    if spec.zstd_level >= 20 {
+        compressor
+            .window_log(crate::oleanz::MAX_ZSTD_WINDOW_LOG)
+            .map_err(PackError::Zstd)?;
+    }
     let mut lcas: Vec<u8> = Vec::new();
     let mut entries = Vec::with_capacity(modules.len());
     let oleanz_cfg = match compression {
@@ -1326,6 +1341,19 @@ impl Default for UnpackerLimits {
 }
 
 impl UnpackerLimits {
+    fn add_member(&self, group_raw: u64, raw_len: u64) -> Result<u64, PackError> {
+        if raw_len == 0 || raw_len > MAX_FILE_LEN {
+            return Err(Malformed("bad file length"));
+        }
+        if raw_len > self.max_file_len {
+            return Err(PackError::LimitExceeded("file exceeds unpacker limit"));
+        }
+        group_raw
+            .checked_add(raw_len)
+            .filter(|&n| n <= self.max_group_raw_len.min(MAX_GROUP_RAW_LEN))
+            .ok_or(PackError::LimitExceeded("group exceeds unpacker limit"))
+    }
+
     /// 4–6 GiB 低内存边缘节点推荐配额：限制单文件 256 MiB / 单组 256 MiB / 并发在途 128 MiB，
     /// 防止 2x–3.4x 解压尖峰 OOM。
     pub const fn constrained_edge() -> Self {
@@ -1342,8 +1370,7 @@ impl UnpackerLimits {
 pub struct Unpacker {
     lcas_root: Hash,
     limits: UnpackerLimits,
-    plain: zstd::bulk::Decompressor<'static>,
-    with_dictionary: Option<zstd::bulk::Decompressor<'static>>,
+    dictionary: Option<zstd::dict::DecoderDictionary<'static>>,
 }
 
 impl Unpacker {
@@ -1373,9 +1400,8 @@ impl Unpacker {
         Ok(Self {
             lcas_root,
             limits,
-            plain: zstd::bulk::Decompressor::new().map_err(PackError::Zstd)?,
-            with_dictionary: dictionary
-                .map(|d| zstd::bulk::Decompressor::with_dictionary(&d.bytes))
+            dictionary: dictionary
+                .map(|d| zstd::dict::DecoderDictionary::try_copy(&d.bytes))
                 .transpose()
                 .map_err(PackError::Zstd)?,
         })
@@ -1419,18 +1445,7 @@ impl Unpacker {
             {
                 return Err(Malformed("bad oleanz group member layout"));
             }
-            if entry.raw_len == 0 || entry.raw_len > MAX_FILE_LEN {
-                return Err(Malformed("bad file length"));
-            }
-            if entry.raw_len > self.limits.max_file_len {
-                return Err(PackError::LimitExceeded("file exceeds unpacker limit"));
-            }
-            group_raw = group_raw
-                .checked_add(entry.raw_len)
-                .ok_or(PackError::LimitExceeded("group exceeds unpacker limit"))?;
-            if group_raw > self.limits.max_group_raw_len.min(MAX_GROUP_RAW_LEN) {
-                return Err(PackError::LimitExceeded("group exceeds unpacker limit"));
-            }
+            group_raw = self.limits.add_member(group_raw, entry.raw_len)?;
         }
         let stored = range
             .slice(leader.stored_range())
@@ -1491,25 +1506,31 @@ impl Unpacker {
         let stored = range
             .slice(file.stored_range())
             .ok_or(PackError::NotCovered)?;
-        if file.raw_len > MAX_FILE_LEN {
-            return Err(Malformed("bad file length"));
-        }
-        if file.raw_len > self.limits.max_file_len {
-            return Err(PackError::LimitExceeded("file exceeds unpacker limit"));
-        }
-        let capacity = file.raw_len as usize;
+        let capacity = self.limits.add_member(0, file.raw_len)? as usize;
         let data = match file.codec {
-            Codec::Raw => stored.to_vec(),
-            Codec::Zstd => self
-                .plain
-                .decompress(stored, capacity)
-                .map_err(PackError::Zstd)?,
-            Codec::ZstdDictionary => self
-                .with_dictionary
-                .as_mut()
-                .ok_or(PackError::WrongDictionary)?
-                .decompress(stored, capacity)
-                .map_err(PackError::Zstd)?,
+            Codec::Raw if stored.len() == capacity => stored.to_vec(),
+            Codec::Raw => return Err(PackError::ContentMismatch),
+            Codec::Zstd | Codec::ZstdDictionary => {
+                let dictionary = if file.codec == Codec::ZstdDictionary {
+                    Some(self.dictionary.as_ref().ok_or(PackError::WrongDictionary)?)
+                } else {
+                    None
+                };
+                let bytes = crate::oleanz::decode_zstd_frame(
+                    stored,
+                    capacity,
+                    self.limits.max_zstd_window_log,
+                    dictionary,
+                )
+                .map_err(PackError::Zstd)?;
+                if bytes.len() > capacity {
+                    return Err(PackError::Zstd(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "zstd frame exceeds signed length",
+                    )));
+                }
+                bytes
+            }
             Codec::OleanzS11 | Codec::OleanzS4 | Codec::OleanzGroupMember => unreachable!(),
         };
         if data.len() != capacity
@@ -1777,6 +1798,169 @@ mod tests {
     }
 
     #[test]
+    fn v1_snapshot_zero_requires_base_signatures() {
+        let mut spec = trust_root(1, 1, &[key(1)]).spec().clone();
+        spec.extension_keys = public(&[key(2)]);
+        let trust = TrustStore::new(TrustRoot::new(spec).unwrap());
+        let data = object(1, BASE_WINDOW.start, 5000);
+        for epoch in [0, 1] {
+            let spec = PackSpec {
+                pack_id: "base",
+                toolchain: "lean",
+                epoch,
+                zstd_level: 3,
+            };
+            let input = ModuleInput {
+                name: "Init.Test",
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data: &data,
+                }],
+            };
+            let mut manifest = build_pack(&spec, &[input], None).unwrap().manifest;
+            let expected = ExpectedPack {
+                pack_id: spec.pack_id,
+                toolchain: spec.toolchain,
+                modules: &["Init.Test"],
+                bao_root: manifest.lcas_root,
+                lcas_len: manifest.lcas_len,
+            };
+            let signed = sign_manifest(&manifest, &[key(1)]).unwrap();
+            assert!(signed.starts_with(&TOC_MAGIC));
+            assert_eq!(
+                trust.verify_manifest(&signed, &expected).unwrap().epoch,
+                epoch
+            );
+            assert_eq!(
+                signing::Document::decode(&signed)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                signed
+            );
+            manifest.modules[0].name = "Community.Test".into();
+            let extension = sign_manifest(&manifest, &[key(2)]).unwrap();
+            assert_eq!(trust.open_manifest(&extension).is_ok(), epoch != 0);
+        }
+    }
+
+    #[test]
+    fn singleton_limits_cover_v1_and_v2_fallback_with_and_without_dictionary() {
+        let fixture = Fixture::new();
+        let trust = fixture.trust();
+        let raw = object(1, BASE_WINDOW.start, 5000);
+        let structured = valid_olean_region(BASE_WINDOW.start + BASE_ALIGN, 400, None);
+        let inputs = [("Plain", &raw), ("Grouped", &structured)].map(|(name, data)| ModuleInput {
+            name,
+            layout: ModuleLayout::Plain,
+            files: vec![FileInput {
+                kind: FileKind::Olean,
+                data,
+            }],
+        });
+        let spec = PackSpec {
+            pack_id: "bounds",
+            toolchain: "lean",
+            epoch: 1,
+            zstd_level: 3,
+        };
+        for dictionary in [None, Some(&fixture.dictionary)] {
+            for compression in [PackCompression::Zstd, PackCompression::OleanzS4] {
+                let mut pack =
+                    build_pack_with_compression(&spec, &inputs, dictionary, compression).unwrap();
+                assert_eq!(
+                    pack.manifest.uses_oleanz(),
+                    compression != PackCompression::Zstd
+                );
+                let verified = trust
+                    .open_manifest(&sign_manifest(&pack.manifest, &[key(1)]).unwrap())
+                    .unwrap();
+                let group = &verified.modules[0].files;
+                let file = &group[0];
+                assert_eq!(
+                    file.codec,
+                    if dictionary.is_some() {
+                        Codec::ZstdDictionary
+                    } else {
+                        Codec::Zstd
+                    }
+                );
+                let range = whole(&pack);
+                let mut tight = Unpacker::with_limits(
+                    &verified,
+                    dictionary,
+                    UnpackerLimits {
+                        max_group_raw_len: file.raw_len - 1,
+                        ..UnpackerLimits::default()
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    tight.extract_group(group, &range),
+                    Err(PackError::LimitExceeded(_))
+                ));
+                assert!(matches!(
+                    tight.extract(file, &range),
+                    Err(PackError::LimitExceeded(_))
+                ));
+                let mut narrow = Unpacker::with_limits(
+                    &verified,
+                    dictionary,
+                    UnpackerLimits {
+                        max_zstd_window_log: 12,
+                        ..UnpackerLimits::default()
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    narrow.extract(file, &range),
+                    Err(PackError::Zstd(_))
+                ));
+
+                // Replace the single-segment bit by an explicit window descriptor.
+                // Keep the known content size, which allows Zstd's one-shot shortcut.
+                let len = file.stored_len as usize;
+                assert!(len < PAGE as usize);
+                assert_ne!(pack.lcas[4] & 0x20, 0);
+                pack.lcas[4] &= !0x20;
+                pack.lcas.copy_within(5..len, 6);
+                pack.manifest.modules[0].files[0].stored_len += 1;
+                for log in [24, 25] {
+                    pack.lcas[5] = (log - 10) << 3;
+                    pack.outboard = Outboard::create(&pack.lcas).unwrap();
+                    pack.manifest.lcas_root = pack.outboard.root();
+                    let signed = sign_manifest(&pack.manifest, &[key(1)]).unwrap();
+                    let verified = trust.open_manifest(&signed).unwrap();
+                    let range = whole(&pack);
+                    let mut default_reader = Unpacker::new(&verified, dictionary).unwrap();
+                    let files = &verified.modules[0].files;
+                    assert_eq!(
+                        default_reader.extract_group(files, &range).is_ok(),
+                        log == 24
+                    );
+                    let mut unpacker = Unpacker::with_limits(
+                        &verified,
+                        dictionary,
+                        UnpackerLimits {
+                            max_group_raw_len: file.raw_len,
+                            max_zstd_window_log: 31,
+                            ..UnpackerLimits::default()
+                        },
+                    )
+                    .unwrap();
+                    let result = unpacker.extract_group(files, &range);
+                    if log == 24 {
+                        assert_eq!(result.unwrap()[0], raw);
+                    } else {
+                        assert!(matches!(result, Err(PackError::Zstd(_))));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn extraction_is_bounded_and_checked() {
         let fixture = Fixture::new();
         let manifest = fixture
@@ -1836,6 +2020,19 @@ mod tests {
         let manifest = Fixture::new().trust().open_manifest(&toc).unwrap();
         let file = &manifest.modules[0].files[0];
         assert_eq!(file.codec, Codec::Raw);
+        let mut limited = Unpacker::with_limits(
+            &manifest,
+            None,
+            UnpackerLimits {
+                max_group_raw_len: file.raw_len - 1,
+                ..UnpackerLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            limited.extract(file, &whole(&pack)),
+            Err(PackError::LimitExceeded(_))
+        ));
         let mut unpacker = Unpacker::new(&manifest, None).unwrap();
         assert_eq!(unpacker.extract(file, &whole(&pack)).unwrap(), data);
     }
@@ -2458,6 +2655,20 @@ mod tests {
             .unwrap();
             assert!(matches!(
                 tight.extract_group(groups[0], &range),
+                Err(PackError::LimitExceeded(_))
+            ));
+
+            let mut group_limited = Unpacker::with_limits(
+                &verified,
+                None,
+                UnpackerLimits {
+                    max_group_raw_len: groups[0].iter().map(|f| f.raw_len).sum::<u64>() - 1,
+                    ..UnpackerLimits::default()
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                group_limited.extract_group(groups[0], &range),
                 Err(PackError::LimitExceeded(_))
             ));
 

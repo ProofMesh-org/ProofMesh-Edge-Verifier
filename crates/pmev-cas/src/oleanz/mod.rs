@@ -197,17 +197,47 @@ pub(crate) fn unpack_pmoz_streams(
 /// Read exactly one ordinary, dictionary-free zstd frame. Leave the extra
 /// byte in the result so each caller can report its own expansion error.
 pub(super) fn decode_zstd(input: &[u8], limit: usize, window: u32) -> io::Result<Vec<u8>> {
-    if !input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-        || input.get(4).is_none_or(|f| f & 0x1b != 0)
-        || window < 10
-    {
+    if !input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || input.get(4).is_none_or(|f| f & 0x1b != 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid zstd header or window",
         ));
     }
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?.single_frame();
-    decoder.window_log_max(window.min(MAX_ZSTD_WINDOW_LOG))?;
+    decode_zstd_frame(input, limit, window, None)
+}
+
+/// Shared by PMOZ streams and singleton LCAS frames. Only LCAS may carry
+/// a prepared dictionary. Return at most one byte past the signed length.
+pub(crate) fn decode_zstd_frame(
+    input: &[u8],
+    limit: usize,
+    window: u32,
+    dictionary: Option<&zstd::dict::DecoderDictionary<'_>>,
+) -> io::Result<Vec<u8>> {
+    use zstd::stream::read::Decoder;
+    use zstd::zstd_safe::{get_frame_header, FrameHeaderStatus, FrameType};
+
+    let window = window.min(MAX_ZSTD_WINDOW_LOG);
+    // Zstd may use single-pass decoding before checking the streaming
+    // window limit when input and output both fit in the first call.
+    match get_frame_header(input) {
+        Ok(FrameHeaderStatus::Complete(header))
+            if header.frameType == FrameType::ZSTD_frame
+                && window >= 10
+                && header.windowSize <= 1u64 << window => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid zstd header or window",
+            ))
+        }
+    }
+    let mut decoder = match dictionary {
+        Some(dict) => Decoder::with_prepared_dictionary(input, dict)?,
+        None => Decoder::with_buffer(input)?,
+    }
+    .single_frame();
+    decoder.window_log_max(window)?;
     let mut out = Vec::new();
     out.try_reserve_exact(limit.min(MAX_INIT_STREAM_ALLOC))
         .map_err(io::Error::other)?;
