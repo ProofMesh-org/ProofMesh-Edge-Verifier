@@ -20,7 +20,7 @@ class AuditTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.file = self.state / "shadow.db"
-        source = Path(__file__).resolve().parents[2] / "crates/pmev-server/src/shadow.rs"
+        source = Path(__file__).resolve().parents[2] / "crates/pmev-server/src/shadow/journal.rs"
         schema = re.search(r'const SCHEMA: &str = "(.*?)";', source.read_text("utf-8"), re.S)
         self.assertIsNotNone(schema)
         self.update(schema[1] + """
