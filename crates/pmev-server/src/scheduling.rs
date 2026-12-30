@@ -13,6 +13,7 @@
 
 mod custody_pool;
 mod slurm;
+pub use custody_pool::ReferenceLoad;
 use custody_pool::References;
 
 use crate::edge_api::canary::{trust_record, write_back};
@@ -666,7 +667,14 @@ impl Scheduler {
             return;
         };
         let fetcher = index.fetcher().with_cancel(cancel.clone());
-        for pack in &self.packs {
+        // Rotate the first pack on periodic passes, including after a
+        // deferred admission. Low-water wakeups do not reset the cursor.
+        let start = if periodic {
+            references.next_start(self.packs.len())
+        } else {
+            0
+        };
+        for pack in self.packs[start..].iter().chain(&self.packs[..start]) {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -677,7 +685,7 @@ impl Scheduler {
                 continue;
             };
             let root = *manifest.lcas_root.as_bytes();
-            let held = references.count(root);
+            let mut held = references.count(root);
             for _ in 0..if periodic {
                 REFERENCES_PER_PACK.saturating_sub(held).max(1)
             } else {
@@ -692,18 +700,30 @@ impl Scheduler {
                     tracing::warn!(pack = %pack.pack_id, "cannot authorize custody read");
                     break;
                 };
-                if let Err(error) = self.load_reference(&fetcher, &pack, &manifest) {
-                    if matches!(
-                        error,
-                        FetchError::Status {
-                            status: 401 | 403,
-                            ..
+                match self.load_reference(&fetcher, &pack, &manifest) {
+                    Ok(ReferenceLoad::Installed) => {
+                        let current = references.count(root);
+                        // Once at the effective sample capacity a rotation
+                        // does not grow coverage. Move on to the next pack.
+                        if periodic && current <= held {
+                            break;
                         }
-                    ) {
-                        references.retire(root);
+                        held = current;
                     }
-                    tracing::warn!(kind = ?error.kind(), pack = %pack.pack_id, "no custody reference");
-                    break;
+                    Ok(ReferenceLoad::Skipped | ReferenceLoad::Deferred) => break,
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            FetchError::Status {
+                                status: 401 | 403,
+                                ..
+                            }
+                        ) {
+                            references.retire(root);
+                        }
+                        tracing::warn!(kind = ?error.kind(), pack = %pack.pack_id, "no custody reference");
+                        break;
+                    }
                 }
             }
         }

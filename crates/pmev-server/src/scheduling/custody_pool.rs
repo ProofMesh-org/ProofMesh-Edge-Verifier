@@ -5,6 +5,7 @@ use pmev_cas::packfile::{Codec, Dictionary, FileEntry, PackError, Unpacker};
 use pmev_cas::r2_fetcher::is_presigned_pack;
 use pmev_scheduler::custody::{GroupFile, SlicePlan, SLICE_LEN};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;
 
 const SAMPLES: usize = 8;
@@ -48,28 +49,49 @@ impl CustodySlicePool {
             capacity,
         })
     }
-    fn take(self: &Arc<Self>, word: u64, bytes: &[u8]) -> Option<Sample> {
-        if bytes.is_empty() || bytes.len() > SLICE_LEN as usize {
+    fn available(&self) -> usize {
+        let state = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.capacity - state.allocated + state.free.len()
+    }
+
+    // Claim the entire batch under one lock. The vacant samples are RAII
+    // guards too, so partial fetches, entropy failures and unwinds return them.
+    fn reserve(self: &Arc<Self>, count: usize) -> Option<Vec<Sample>> {
+        let mut state = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if count > self.capacity - state.allocated + state.free.len() {
             return None;
         }
-        let mut state = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut data = if let Some(buf) = state.free.pop() {
-            buf
-        } else {
-            if state.allocated >= self.capacity {
-                return None;
-            }
-            state.allocated += 1;
-            Box::new([0; SLICE_LEN as usize])
-        };
-        drop(state);
-        data[..bytes.len()].copy_from_slice(bytes);
-        Some(Sample {
-            pool: self.clone(),
-            data,
-            word,
-            len: bytes.len(),
-        })
+        let mut batch = Vec::with_capacity(count);
+        for _ in 0..count {
+            let data = state.free.pop().unwrap_or_else(|| {
+                state.allocated += 1;
+                Box::new([0; SLICE_LEN as usize])
+            });
+            batch.push(Sample {
+                pool: self.clone(),
+                data,
+                word: 0,
+                len: 0,
+            });
+        }
+        Some(batch)
+    }
+
+    #[cfg(test)]
+    fn take(self: &Arc<Self>, word: u64, bytes: &[u8]) -> Option<Sample> {
+        self.reserve(1)?.pop()?.fill(word, bytes)
+    }
+}
+
+impl Sample {
+    fn fill(mut self, word: u64, bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+        self.data.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        self.len = bytes.len();
+        self.word = word;
+        Some(self)
     }
 }
 
@@ -186,8 +208,17 @@ struct Metadata {
     cost: u64,
 }
 
+/// Outcome of one custody admission attempt. Only Installed publishes a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceLoad {
+    Installed,
+    Deferred,
+    Skipped,
+}
+
 #[derive(Default)]
 pub(super) struct References {
+    cursor: AtomicUsize,
     held: Mutex<Vec<Arc<Reference>>>,
     budgets: Mutex<HashMap<Root, Budget>>,
     metadata: Mutex<VecDeque<Arc<Metadata>>>,
@@ -208,9 +239,91 @@ impl Default for CustodySlicePool {
 }
 
 impl References {
+    #[cfg(test)]
+    pub(super) fn scaled(files: usize) -> Self {
+        Self {
+            pool: CustodySlicePool::new(files * SAMPLES),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pin_all(&self) -> impl Sized {
+        self.held().clone()
+    }
+
     fn held(&self) -> MutexGuard<'_, Vec<Arc<Reference>>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub(super) fn next_start(&self, packs: usize) -> usize {
+        self.cursor.fetch_add(1, Ordering::Relaxed) % packs.max(1)
+    }
+
+    // The loader is serialized. Select only unpinned references while
+    // holding the list lock, so no new reader can pin a victim before drop.
+    fn reserve_module(&self, root: Root, name: &str, needed: usize) -> Option<Vec<Sample>> {
+        if needed > self.pool.capacity {
+            return None;
+        }
+        let mut held = self.held();
+        let shortfall = needed.saturating_sub(self.pool.available());
+        if shortfall == 0 && held.len() < MAX_REFS {
+            return self.pool.reserve(needed);
+        }
+
+        // Plan before retiring anything. If too many readers hold samples,
+        // a deferred admission must not also evict the remaining coverage.
+        let mut counts = HashMap::<Root, usize>::new();
+        for r in held.iter() {
+            *counts.entry(r.pack).or_default() += 1;
+        }
+        let own = counts.get(&root).copied().unwrap_or_default();
+        let mut victims = HashSet::new();
+        let mut reclaimed = 0;
+        let mut replacement = held.iter().position(|r| r.pack == root && r.module == name);
+        while reclaimed < shortfall || held.len() - victims.len() >= MAX_REFS {
+            let i = if let Some(i) = replacement.take() {
+                // Replace a low-water module in place, never a sibling.
+                if Arc::strong_count(&held[i]) > 1 {
+                    return None;
+                }
+                i
+            } else {
+                // Prefer the oldest unpinned module of the best represented
+                // pack. Additional replicas cannot evict another pack's last
+                // reference. A pack at quota rotates its own oldest instead.
+                held.iter()
+                    .enumerate()
+                    .filter(|(i, r)| {
+                        !victims.contains(i)
+                            && Arc::strong_count(r) == 1
+                            && if r.pack == root {
+                                counts[&root] == own
+                            } else {
+                                own == 0 || (own < REFERENCES_PER_PACK && counts[&r.pack] > own + 1)
+                            }
+                    })
+                    .min_by_key(|(_, r)| std::cmp::Reverse(counts[&r.pack]))
+                    .map(|(i, _)| i)?
+            };
+            victims.insert(i);
+            let victim = &held[i];
+            *counts.get_mut(&victim.pack)? -= 1;
+            reclaimed += victim
+                .files
+                .iter()
+                .map(ReferenceFile::remaining)
+                .sum::<usize>();
+        }
+        // Removing the last Arc returns its zeroed buffers synchronously.
+        for i in (0..held.len()).rev() {
+            if victims.contains(&i) {
+                held.remove(i);
+            }
+        }
+        self.pool.reserve(needed)
+    }
+
     pub(super) fn count(&self, pack: Root) -> usize {
         self.held().iter().filter(|r| r.pack == pack).count()
     }
@@ -306,7 +419,12 @@ impl Scheduler {
         None
     }
 
-    fn samples(&self, refs: &References, entry: &FileEntry, raw: &[u8]) -> Option<Vec<Sample>> {
+    fn samples(
+        &self,
+        reserved: &mut Vec<Sample>,
+        entry: &FileEntry,
+        raw: &[u8],
+    ) -> Option<Vec<Sample>> {
         if raw.len() as u64 != entry.raw_len || blake3::hash(raw) != entry.hash {
             return None;
         }
@@ -320,8 +438,9 @@ impl Scheduler {
                 let plan =
                     SlicePlan::new(info.blake3, std::slice::from_ref(&info), [0, word]).ok()?;
                 let start = plan.offset() as usize;
-                refs.pool
-                    .take(word, raw.get(start..start + plan.len() as usize)?)
+                reserved
+                    .pop()?
+                    .fill(word, raw.get(start..start + plan.len() as usize)?)
             })
             .collect()
     }
@@ -361,9 +480,15 @@ impl Scheduler {
         if !refs.spend(root, now) {
             return None;
         }
+        let mut reserved = {
+            // Do not race the loader between retiring a victim and reserving
+            // the returned buffers. Release the list lock before decoding.
+            let _held = refs.held();
+            refs.pool.reserve(SAMPLES)?
+        };
         let (range, decoder) = src.local.as_deref()?;
         let group = decoder.lock().ok()?.extract_group(&src.group, range).ok()?;
-        let mut fresh = self.samples(refs, src.entry(), group.get(src.member_idx)?)?;
+        let mut fresh = self.samples(&mut reserved, src.entry(), group.get(src.member_idx)?)?;
         let result = fresh.pop();
         *file.samples.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
         result
@@ -371,25 +496,34 @@ impl Scheduler {
 
     pub(super) fn challenge(&self, worker_id: &str, now: u64) -> Option<CustodyChallenge> {
         let refs = self.references.as_ref()?;
-        let held = refs.held().clone();
-        let mut claimed = Vec::new();
-        {
-            let state = self.state();
-            let digest = state.router.digest(worker_id)?;
-            for reference in &held {
-                if digest.contains(digest_key(&reference.pack)) {
-                    claimed.push((reference, reference.pack, reference.files.as_slice()));
-                } else {
-                    for file in &reference.files {
-                        let hash = file.info().blake3;
-                        if digest.contains(digest_key(&hash)) {
-                            claimed.push((reference, hash, std::slice::from_ref(file)));
+        // Pin only the selected module while sampling. Holding a snapshot
+        // of every Arc would make all victims ineligible on busy heartbeats.
+        let (reference, key, index) = {
+            let held = refs.held();
+            let mut claimed = Vec::new();
+            {
+                let state = self.state();
+                let digest = state.router.digest(worker_id)?;
+                for reference in held.iter() {
+                    if digest.contains(digest_key(&reference.pack)) {
+                        claimed.push((reference, reference.pack, None));
+                    } else {
+                        for (idx, file) in reference.files.iter().enumerate() {
+                            let hash = file.info().blake3;
+                            if digest.contains(digest_key(&hash)) {
+                                claimed.push((reference, hash, Some(idx)));
+                            }
                         }
                     }
                 }
             }
-        }
-        let (reference, key, files) = claimed[self.choose(claimed.len())?];
+            let (reference, key, index) = claimed[self.choose(claimed.len())?];
+            (Arc::clone(reference), key, index)
+        };
+        let files = match index {
+            None => reference.files.as_slice(),
+            Some(i) => std::slice::from_ref(&reference.files[i]),
+        };
         // Never collapse a depleted whole-group challenge onto a sidecar.
         if files.iter().any(|f| {
             f.remaining() == 0
@@ -410,7 +544,7 @@ impl Scheduler {
         // A background rotation may have retired this generation while
         // the caller was sampling. Never issue from a superseded reference.
         let active = refs.held();
-        if !active.iter().any(|r| Arc::ptr_eq(reference, r)) {
+        if !active.iter().any(|r| Arc::ptr_eq(&reference, r)) {
             return None;
         }
         let mut state = self.state();
@@ -435,9 +569,9 @@ impl Scheduler {
         fetcher: &HttpFetcher,
         pack: &PackRef,
         manifest: &VerifiedManifest,
-    ) -> Result<(), FetchError> {
+    ) -> Result<ReferenceLoad, FetchError> {
         let Some(refs) = &self.references else {
-            return Ok(());
+            return Ok(ReferenceLoad::Skipped);
         };
         let _loader = refs.loading.lock().unwrap_or_else(PoisonError::into_inner);
         let root = *manifest.lcas_root.as_bytes();
@@ -447,13 +581,13 @@ impl Scheduler {
         {
             return Err(PackError::Mismatch("custody pack").into());
         }
-        let held = refs.held().clone();
-        let needy = held.iter().find(|r| r.pack == root && r.needy());
-        let known: HashSet<_> = held
-            .iter()
-            .filter(|r| r.pack == root)
-            .map(|r| r.module.as_str())
-            .collect();
+        let (needy, known) = {
+            let held = refs.held();
+            let same = held.iter().filter(|r| r.pack == root);
+            let needy = same.clone().find(|r| r.needy()).map(|r| r.module.clone());
+            let known: HashSet<_> = same.map(|r| r.module.clone()).collect();
+            (needy, known)
+        };
         let suitable: Vec<_> = manifest
             .modules
             .iter()
@@ -462,19 +596,27 @@ impl Scheduler {
                 let wire: u64 = m.files.iter().map(|f| f.stored_len).sum();
                 raw <= MAX_REFERENCE_BYTES
                     && wire <= MAX_REFERENCE_BYTES
-                    && match needy {
-                        Some(r) => r.module == m.name,
+                    && match &needy {
+                        Some(name) => *name == m.name,
                         None => !known.contains(m.name.as_str()),
                     }
             })
             .collect();
+        if suitable.is_empty() {
+            return Ok(ReferenceLoad::Skipped);
+        }
         let Some(i) = self.choose(suitable.len()) else {
-            return Ok(());
+            return Ok(ReferenceLoad::Deferred);
         };
         let module = suitable[i];
         if needy.is_some() && !refs.spend(root, (self.clock)()) {
-            return Ok(());
+            return Ok(ReferenceLoad::Deferred);
         }
+        let Some(mut reserved) =
+            refs.reserve_module(root, &module.name, module.files.len() * SAMPLES)
+        else {
+            return Ok(ReferenceLoad::Deferred);
+        };
         let meta = refs.metadata(fetcher, pack, manifest)?;
         let mut decoder = Unpacker::new(manifest, meta.dictionary.as_ref())?;
         let mut files = Vec::new();
@@ -501,10 +643,12 @@ impl Scheduler {
             let group: Arc<[FileEntry]> = entries.into();
             for (idx, entry) in entries.iter().enumerate() {
                 let source = ResampleSource::new(group.clone(), idx, local.clone())?;
-                let Some(samples) =
-                    self.samples(refs, entry, raw.get(idx).ok_or(PackError::NotCovered)?)
-                else {
-                    return Ok(());
+                let Some(samples) = self.samples(
+                    &mut reserved,
+                    entry,
+                    raw.get(idx).ok_or(PackError::NotCovered)?,
+                ) else {
+                    return Ok(ReferenceLoad::Deferred);
                 };
                 files.push(ReferenceFile {
                     source,
@@ -517,22 +661,20 @@ impl Scheduler {
             .iter()
             .position(|r| r.pack == root && r.module == module.name)
             .or_else(|| {
-                (known.len() >= REFERENCES_PER_PACK)
+                (held.iter().filter(|r| r.pack == root).count() >= REFERENCES_PER_PACK)
                     .then(|| held.iter().position(|r| r.pack == root))
                     .flatten()
             })
         {
             held.remove(pos);
         }
-        if held.len() >= MAX_REFS {
-            held.remove(0);
-        }
+        debug_assert!(held.len() < MAX_REFS);
         held.push(Arc::new(Reference {
             pack: root,
             module: module.name.clone(),
             files,
         }));
-        Ok(())
+        Ok(ReferenceLoad::Installed)
     }
 }
 
@@ -562,7 +704,9 @@ pub(super) fn test_reference(scheduler: &Scheduler, exhausted: bool) {
             samples: Mutex::new(if exhausted && i == 1 {
                 vec![]
             } else {
-                scheduler.samples(refs, &group[i], raw).unwrap()
+                scheduler
+                    .samples(&mut refs.pool.reserve(SAMPLES).unwrap(), &group[i], raw)
+                    .unwrap()
             }),
         })
         .collect();
@@ -613,6 +757,49 @@ mod tests {
         drop(samples);
         let buffers = pool.buffers.lock().unwrap();
         assert_eq!((buffers.allocated, buffers.free.len()), (4, 4));
+    }
+
+    #[test]
+    fn saturated_pool_prefers_replicas_and_does_not_partially_evict_on_deferral() {
+        use pmev_cas::packfile::FileKind;
+        let refs = References::scaled(3);
+        let entry = FileEntry {
+            kind: FileKind::Olean,
+            raw_len: 1,
+            hash: blake3::hash(&[7]),
+            codec: Codec::Raw,
+            offset: 0,
+            stored_len: 1,
+            target_base_addr: 0,
+        };
+        for (pack, module) in [(1, "Only"), (2, "First"), (2, "Second")] {
+            let samples = refs
+                .pool
+                .reserve(SAMPLES)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.fill(0, &[7]).unwrap())
+                .collect();
+            refs.held().push(Arc::new(Reference {
+                pack: [pack; 32],
+                module: module.into(),
+                files: vec![ReferenceFile {
+                    source: ResampleSource::new(vec![entry.clone()].into(), 0, None).unwrap(),
+                    samples: Mutex::new(samples),
+                }],
+            }));
+        }
+        let reader = refs.held()[1].clone();
+        assert!(refs.reserve_module([3; 32], "Large", 3 * SAMPLES).is_none());
+        assert_eq!(refs.held().len(), 3);
+        assert_eq!(refs.pool.available(), 0);
+        let batch = refs.reserve_module([3; 32], "Small", SAMPLES).unwrap();
+        let names: Vec<_> = refs.held().iter().map(|r| r.module.clone()).collect();
+        assert_eq!(names, ["Only", "First"]);
+        assert_eq!(refs.pool.available(), 0);
+        drop(reader);
+        drop(batch);
+        assert_eq!(refs.pool.available(), SAMPLES);
     }
 
     #[test]

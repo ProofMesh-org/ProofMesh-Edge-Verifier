@@ -1082,17 +1082,16 @@ fn fixed_dispatch_trace_is_unchanged_with_active_or_exhausted_custody() {
     assert_eq!(baseline, trace(Some(true)));
 }
 
-#[test]
-fn signed_group_custody_resamples_private_and_ir_followers_in_manifest_order() {
+fn load_signed_group(
+    scheduler: &Scheduler,
+    salt: u64,
+    check_contention: bool,
+) -> (VerifiedManifest, Vec<Vec<u8>>) {
     use ed25519_dalek::SigningKey;
     use pmev_cas::packfile::*;
     use pmev_cas::r2_fetcher::FetchConfig;
-    use pmev_scheduler::custody::{custody_digest, SLICE_LEN};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    let mut rig = Rig::new();
-    let dir = rig.dir.path().join("no-custody-files");
-    rig.scheduler = rig.scheduler.with_references(&dir).unwrap();
     let raw: Vec<_> = (0..5u64)
         .map(|i| {
             let base = BASE_WINDOW.start + (i << 20);
@@ -1102,7 +1101,7 @@ fn signed_group_custody_resamples_private_and_ir_followers_in_manifest_order() {
             bytes.extend((base + 96 + 2399 * 16).to_le_bytes());
             for n in 0..2400u64 {
                 bytes.extend([0, 0, 0, 0, 16, 0, 0, 9]);
-                bytes.extend((n + i * 37).to_le_bytes());
+                bytes.extend((n + i * 37 + salt).to_le_bytes());
             }
             bytes
         })
@@ -1203,16 +1202,76 @@ fn signed_group_custody_resamples_private_and_ir_followers_in_manifest_order() {
         max_attempts: 1,
         ..Default::default()
     });
-    rig.scheduler
-        .load_reference(&fetcher, &pack, &manifest)
-        .unwrap();
+    if check_contention {
+        let readers = scheduler.references.as_ref().unwrap().pin_all();
+        // No budget means no HTTP. The fixture serves just one load.
+        assert_eq!(
+            scheduler
+                .load_reference(&fetcher, &pack, &manifest)
+                .unwrap(),
+            ReferenceLoad::Deferred
+        );
+        drop(readers);
+    }
+    assert_eq!(
+        scheduler
+            .load_reference(&fetcher, &pack, &manifest)
+            .unwrap(),
+        ReferenceLoad::Installed
+    );
     server.join().unwrap();
     let mut stale = pack.clone();
     stale.bao_root = hex::encode([9; 32]);
-    assert!(rig
-        .scheduler
+    assert!(scheduler
         .load_reference(&fetcher, &stale, &manifest)
         .is_err());
+    (manifest, raw)
+}
+
+#[test]
+fn full_custody_pool_defers_pinned_victims_then_challenges_a_new_pack() {
+    let mut rig = Rig::new();
+    // Two modules, five files each, eight slices per file. All 80 buffers
+    // are in use long before the global 512-module limit.
+    rig.scheduler.references = Some(References::scaled(10));
+    let root = |salt, check| {
+        let (m, _) = load_signed_group(&rig.scheduler, salt, check);
+        *m.lcas_root.as_bytes()
+    };
+    let first = root(0, false);
+    let second = root(1, false);
+    let next = root(2, true);
+    let refs = rig.scheduler.references.as_ref().unwrap();
+    assert_eq!(
+        (refs.count(first), refs.count(second), refs.count(next)),
+        (0, 1, 1)
+    );
+    for i in 1..=10 {
+        let worker = node(i, T1);
+        rig.join(&worker);
+        assert!(rig
+            .holds(&worker, &[digest_key(&next)])
+            .custody_challenge
+            .is_some());
+    }
+    assert_eq!(
+        (
+            refs.next_start(3),
+            refs.next_start(3),
+            refs.next_start(3),
+            refs.next_start(3)
+        ),
+        (0, 1, 2, 0)
+    );
+}
+
+#[test]
+fn signed_group_custody_resamples_private_and_ir_followers_in_manifest_order() {
+    use pmev_scheduler::custody::{custody_digest, SLICE_LEN};
+    let mut rig = Rig::new();
+    let dir = rig.dir.path().join("no-custody-files");
+    rig.scheduler = rig.scheduler.with_references(&dir).unwrap();
+    let (manifest, raw) = load_signed_group(&rig.scheduler, 0, false);
     let mut nonces = HashSet::new();
     for i in [2, 4] {
         assert_eq!(manifest.modules[0].files[i].stored_len, 0);

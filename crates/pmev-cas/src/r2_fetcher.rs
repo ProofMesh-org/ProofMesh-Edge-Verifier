@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blake3::Hash;
 use pmev_contract::edge_v2::{trust_root_rotation_url, PackRef};
@@ -111,17 +111,30 @@ impl SlotBudget {
         exclusive: bool,
         cancel: &AtomicBool,
     ) -> Result<Slots<'_>, FetchError> {
+        self.acquire_until(requested, exclusive, cancel, None)
+    }
+
+    fn acquire_until(
+        &self,
+        requested: usize,
+        exclusive: bool,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Slots<'_>, FetchError> {
         // 同步等待，同一线程在队列中至多有一项。
         let id = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.waiting.push_back(id);
         let needed = if exclusive { MAX_SLOTS } else { 1 };
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                state.waiting.retain(|&waiter| waiter != id);
-                self.ready.notify_all();
-                return Err(FetchError::Cancelled);
-            }
+            let wait = match request_time(cancel, deadline) {
+                Ok(remaining) => remaining.unwrap_or(CANCEL_POLL).min(CANCEL_POLL),
+                Err(error) => {
+                    state.waiting.retain(|&waiter| waiter != id);
+                    self.ready.notify_all();
+                    return Err(error);
+                }
+            };
             if state.waiting.front() == Some(&id) && state.free >= needed {
                 state.waiting.pop_front();
                 let count = requested.clamp(needed, state.free);
@@ -136,7 +149,7 @@ impl SlotBudget {
             }
             state = self
                 .ready
-                .wait_timeout(state, CANCEL_POLL)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -193,6 +206,7 @@ impl From<GateError> for FetchError {
     fn from(error: GateError) -> Self {
         match error {
             GateError::Cancelled => Self::Cancelled,
+            GateError::Deadline => Self::DeltaBudgetExpired,
             GateError::Limit => PackError::LimitExceeded("unpack workspace").into(),
         }
     }
@@ -236,6 +250,9 @@ pub struct FetchConfig {
     /// 需要的内容超过包的一半时，把整个 `.lcas` 也留在 CAS 里，供 P2P 分享。
     /// 默认关闭，因为同一内容会占两份空间。
     pub keep_packs: bool,
+    /// Wall time for optional updates across a preparation. Capped at
+    /// 60 seconds. Zero skips all delta requests.
+    pub delta_budget: Duration,
 }
 
 impl Default for FetchConfig {
@@ -254,6 +271,7 @@ impl Default for FetchConfig {
             idle_timeout: Duration::from_secs(30),
             min_bytes_per_sec: 32 * 1024,
             keep_packs: false,
+            delta_budget: Duration::from_secs(30),
         }
     }
 }
@@ -278,6 +296,8 @@ pub enum FetchError {
     BadResponse { url: String, reason: &'static str },
     #[error("content exceeds the {limit} byte limit")]
     TooLarge { limit: u64 },
+    #[error("optional delta budget exhausted")]
+    DeltaBudgetExpired,
     #[error("download cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -344,7 +364,8 @@ impl FetchError {
             Self::Status { .. }
             | Self::Transport { .. }
             | Self::BadResponse { .. }
-            | Self::TooManyRedirects => Kind::Network,
+            | Self::TooManyRedirects
+            | Self::DeltaBudgetExpired => Kind::Network,
             Self::BadUrl(_) => Kind::Refused,
             Self::Cancelled => Kind::Cancelled,
             Self::Pack(PackError::MissingModule(_)) | Self::Store(StoreError::MissingFile(_)) => {
@@ -455,10 +476,28 @@ pub trait RangeSource: Send + Sync {
     ) -> io::Result<()>;
 }
 
+// Only the delta-only clone attaches the deadline to HTTP and admission
+// waits. The parent keeps its original job cancellation and full-fetch policy.
+fn request_time(
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<Option<Duration>, FetchError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FetchError::Cancelled);
+    }
+    let left = deadline.map(|t| t.saturating_duration_since(Instant::now()));
+    if left == Some(Duration::ZERO) {
+        return Err(FetchError::DeltaBudgetExpired);
+    }
+    Ok(left)
+}
+
 /// 阻塞式下载器，可在多个线程间共享，克隆共用连接池。
 #[derive(Clone)]
 pub struct HttpFetcher {
     delta_origin: Option<String>,
+    delta_deadline: Option<Instant>,
+    request_deadline: Option<Instant>,
     delta_stats: Arc<DeltaStats>,
     gate: Arc<InflightRawGate>,
     limits: UnpackerLimits,
@@ -508,6 +547,8 @@ impl HttpFetcher {
             gate,
             limits,
             delta_origin: None,
+            delta_deadline: None,
+            request_deadline: None,
             delta_stats: Arc::default(),
             agent: builder.build().into(),
             config,
@@ -534,11 +575,20 @@ impl HttpFetcher {
         }
     }
 
+    fn new_delta_deadline(&self) -> Instant {
+        Instant::now() + self.config.delta_budget.min(Duration::from_secs(60))
+    }
+
+    /// Start one job's optional-update budget. Source clones, all base and
+    /// overlay packs, and any retries share the same monotonic deadline.
+    pub fn for_preparation(&self, cancel: Arc<AtomicBool>) -> Self {
+        let mut fetcher = self.with_cancel(cancel);
+        fetcher.delta_deadline = Some(self.new_delta_deadline());
+        fetcher
+    }
+
     fn check_cancel(&self) -> Result<(), FetchError> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(FetchError::Cancelled);
-        }
-        Ok(())
+        request_time(&self.cancel, self.request_deadline).map(|_| ())
     }
 
     // ------------------------------------------------------------ 按派单取包
@@ -1525,6 +1575,7 @@ impl HttpFetcher {
         let mut body = Body {
             receiver,
             cancel: self.cancel.clone(),
+            deadline: self.request_deadline,
         };
         match body.event()? {
             Some(Event::Head(head)) => Ok((head, body)),
@@ -1606,6 +1657,10 @@ impl HttpFetcher {
                 request = request.header(header::RANGE, value);
             }
             let mut options = request.config().timeout_recv_body(Some(body_timeout));
+            if let Some(remaining) = request_time(&self.cancel, self.request_deadline)? {
+                // Also bound the blocking transport after the receiver exits.
+                options = options.timeout_global(Some(remaining));
+            }
             if is_presigned(&url) {
                 // 私有 GET 与直传使用相同的直连策略，不从进程环境继承代理凭据。
                 options = options.proxy(None);
@@ -1784,8 +1839,18 @@ impl HttpFetcher {
         direct.config.max_redirects = 0;
         direct.config.max_attempts = 1;
         direct.source = None;
-        for group in std::mem::take(&mut plan.missing) {
+        let deadline = self
+            .delta_deadline
+            .unwrap_or_else(|| self.new_delta_deadline());
+        direct.request_deadline = Some(deadline);
+        let mut remaining = std::mem::take(&mut plan.missing).into_iter();
+        while let Some(group) = remaining.next() {
             self.check_cancel()?;
+            if Instant::now() >= deadline {
+                plan.missing.push(group);
+                plan.missing.extend(remaining);
+                break;
+            }
             if group.leader().codec != crate::packfile::Codec::OleanzS11 {
                 plan.missing.push(group);
                 continue;
@@ -1810,9 +1875,11 @@ impl HttpFetcher {
                     plan.missing.push(group);
                     match result {
                         Ok(None)
-                        | Err(FetchError::Transport { .. } | FetchError::Status { .. }) => {
-                            &self.delta_stats.unavailable
-                        }
+                        | Err(
+                            FetchError::DeltaBudgetExpired
+                            | FetchError::Transport { .. }
+                            | FetchError::Status { .. },
+                        ) => &self.delta_stats.unavailable,
                         _ => &self.delta_stats.invalid,
                     }
                 }
@@ -1886,12 +1953,25 @@ impl HttpFetcher {
         {
             return Ok(None);
         }
-        let _range = RANGES.acquire_range(offer.len, &self.cancel)?;
-        let _writer = WRITERS.acquire(1, total > SMALL_FILE_BYTES, &self.cancel)?;
+        let _range = RANGES.acquire_until(
+            1,
+            offer.len > RANGE_BYTES,
+            &self.cancel,
+            self.request_deadline,
+        )?;
+        let _writer = WRITERS.acquire_until(
+            1,
+            total > SMALL_FILE_BYTES,
+            &self.cancel,
+            self.request_deadline,
+        )?;
         // Combined raw, transform tables, dictionary, compressor and both spans.
         let extra =
             2 * offer.len + 2 * (files[0].stored_len + group.leader().stored_len) + (64 << 20);
-        let _permit = self.gate.materialize(total, extra, true, &self.cancel)?;
+        let _permit =
+            self.gate
+                .materialize_until(total, extra, true, &self.cancel, self.request_deadline)?;
+        self.check_cancel()?;
         let Some(local) = self.local_delta_base(store, &prior, files)? else {
             return Ok(None);
         };
@@ -2055,6 +2135,7 @@ enum Event {
 }
 
 struct Body {
+    deadline: Option<Instant>,
     receiver: mpsc::Receiver<Result<Event, FetchError>>,
     cancel: Arc<AtomicBool>,
 }
@@ -2062,10 +2143,10 @@ struct Body {
 impl Body {
     fn event(&mut self) -> Result<Option<Event>, FetchError> {
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(FetchError::Cancelled);
-            }
-            match self.receiver.recv_timeout(CANCEL_POLL) {
+            let wait = request_time(&self.cancel, self.deadline)?
+                .unwrap_or(CANCEL_POLL)
+                .min(CANCEL_POLL);
+            match self.receiver.recv_timeout(wait) {
                 Ok(event) => return event.map(Some),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
@@ -2711,6 +2792,161 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expired_delta_waiters_release_fifo_admission_and_cancel_wins() {
+        let slots = SlotBudget::new();
+        let gate = InflightRawGate::new(1);
+        let cancel = AtomicBool::new(false);
+        let slot = slots.acquire(1, true, &cancel).unwrap();
+        let permit = gate.acquire(1).unwrap();
+        let deadline = Some(Instant::now() + Duration::from_millis(10));
+        assert!(matches!(
+            slots.acquire_until(1, false, &cancel, deadline),
+            Err(FetchError::DeltaBudgetExpired)
+        ));
+        let deadline = Some(Instant::now() + Duration::from_millis(10));
+        assert!(matches!(
+            gate.materialize_until(1, 0, true, &cancel, deadline),
+            Err(GateError::Deadline)
+        ));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            request_time(&cancel, deadline),
+            Err(FetchError::Cancelled)
+        ));
+        drop((slot, permit));
+        assert!(slots.state.lock().unwrap().waiting.is_empty());
+        assert_eq!(gate.inflight_bytes(), 0);
+        let fresh = AtomicBool::new(false);
+        let next = Some(Instant::now() + Duration::from_secs(1));
+        assert!(gate.materialize_until(1, 0, true, &fresh, next).is_ok());
+    }
+
+    #[test]
+    fn delayed_delta_misses_share_one_deadline_across_groups_and_packs() {
+        use crate::packfile::{
+            build_pack_with_compression, testing::valid_olean_region, Codec, FileInput, FileKind,
+            ModuleInput, PackCompression, PackSpec, BASE_WINDOW,
+        };
+        let mut fixture = Fixture::new();
+        let inputs: Vec<_> = (0..32)
+            .map(|i| {
+                (
+                    format!("Mathlib.M{i}"),
+                    valid_olean_region(BASE_WINDOW.start + (i << 20), 200, None),
+                )
+            })
+            .collect();
+        let modules: Vec<_> = inputs
+            .iter()
+            .map(|(name, data)| ModuleInput {
+                name,
+                layout: ModuleLayout::Plain,
+                files: vec![FileInput {
+                    kind: FileKind::Olean,
+                    data,
+                }],
+            })
+            .collect();
+        fixture.pack = build_pack_with_compression(
+            &PackSpec {
+                pack_id: "many",
+                toolchain: "leanprover/lean4:v4.36.0",
+                epoch: 3,
+                zstd_level: 4,
+            },
+            &modules,
+            Some(&fixture.dictionary),
+            PackCompression::OleanzS11,
+        )
+        .unwrap();
+        let manifest = &fixture.pack.manifest;
+        assert!(manifest
+            .modules
+            .iter()
+            .all(|m| m.files[0].codec == Codec::OleanzS11));
+        let (origin, pack) = pack_server(&fixture);
+        let updates = Server::start(|req| {
+            assert!(req.path.ends_with(".pmds"));
+            // A couple of misses, then an in-flight response that outlasts
+            // even the simulated job lease. The LCAS server remains healthy.
+            std::thread::sleep(if req.index < 2 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(5)
+            });
+            sized(404, b"")
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let http = HttpFetcher::new(FetchConfig {
+            delta_budget: Duration::from_millis(600),
+            ..config()
+        })
+        .with_delta_origin(Some(&updates.base))
+        .unwrap();
+        let (_dir, cache) = store();
+        let trust = fixture.trust();
+        let start = Instant::now();
+        let pass = http.for_preparation(cancel.clone());
+        std::thread::scope(|scope| {
+            let (done, rx) = mpsc::channel::<()>();
+            let job_cancel = cancel.clone();
+            scope.spawn(move || {
+                if matches!(
+                    rx.recv_timeout(Duration::from_secs(3)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    job_cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            let installed = pass
+                .install_whole_pack(&pack, &manifest.toolchain, &trust, &cache)
+                .unwrap();
+            assert_eq!(installed.len(), 32);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(!cancel.load(Ordering::Relaxed));
+            assert_eq!(updates.count(), 3);
+            assert_eq!(origin.ranges().len(), 1);
+            // A second pack on a source clone must not reset the deadline.
+            let overlay = structured_fixture(PackCompression::OleanzS11, 2400);
+            let (other, pack) = pack_server(&overlay);
+            let name = &overlay.pack.manifest.modules[0].name;
+            pass.clone()
+                .install_pack(&pack, &manifest.toolchain, &[name], &trust, &cache)
+                .unwrap();
+            assert_eq!(other.ranges().len(), 1);
+            assert_eq!(updates.count(), 3);
+            drop(done);
+        });
+    }
+
+    #[test]
+    fn job_cancellation_during_delta_is_terminal() {
+        let fixture = structured_fixture(crate::packfile::PackCompression::OleanzS11, 2400);
+        let (origin, pack) = pack_server(&fixture);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let updates = Server::start(move |_| {
+            flag.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(500));
+            sized(404, b"")
+        });
+        let http = fetcher()
+            .with_delta_origin(Some(&updates.base))
+            .unwrap()
+            .for_preparation(cancel);
+        let (_dir, cache) = store();
+        let result = http.install_whole_pack(
+            &pack,
+            &fixture.pack.manifest.toolchain,
+            &fixture.trust(),
+            &cache,
+        );
+        assert!(matches!(result, Err(FetchError::Cancelled)));
+        assert_eq!(updates.count(), 1);
+        assert!(origin.ranges().is_empty());
+    }
+
+    #[test]
     fn signed_delta_origin_hot_cold_and_one_full_fallback() {
         use crate::packfile::{signing::build_delta, PackCompression};
         let old = structured_fixture(PackCompression::OleanzS11, 2400);
@@ -2764,6 +3000,7 @@ pub(crate) mod tests {
             "gate",
             "redirect",
             "bad-target",
+            "slow-delta",
             "cold",
             "missing",
             "corrupt",
@@ -2771,12 +3008,16 @@ pub(crate) mod tests {
             "bad-sig",
             "unavailable",
             "denied",
+            "unauthorized",
             "private",
         ] {
             let objects = objects.clone();
             let updates = Server::start(move |req| {
                 if case == "redirect" {
                     return reply(302, &[("Location", "/other".into())], b"");
+                }
+                if case == "unauthorized" {
+                    return sized(401, b"");
                 }
                 if case == "denied" {
                     return sized(403, b"");
@@ -2789,6 +3030,9 @@ pub(crate) mod tests {
                 };
                 let mut bytes = bytes.clone();
                 if req.path.ends_with(".pmd1") {
+                    if case == "slow-delta" {
+                        std::thread::sleep(Duration::from_secs(4));
+                    }
                     if case == "corrupt" {
                         bytes[0] ^= 1;
                     }
@@ -2811,7 +3055,12 @@ pub(crate) mod tests {
                 LocalStore::open(dir.path(), 2 << 20)
             }
             .unwrap();
-            let http = if case == "gate" {
+            let http = if case == "slow-delta" {
+                HttpFetcher::new(FetchConfig {
+                    delta_budget: Duration::from_millis(750),
+                    ..config()
+                })
+            } else if case == "gate" {
                 HttpFetcher::with_unpack_gate(
                     config(),
                     UnpackerLimits::default(),
@@ -2842,8 +3091,14 @@ pub(crate) mod tests {
                 }
             }
             let prior_requests = origin.count();
+            let start = Instant::now();
             let result = http.install_whole_pack(&pack, &target.toolchain, &trust, &store);
             assert_eq!(prior_requests, origin.count(), "must never fetch a base");
+            if case == "slow-delta" {
+                assert_eq!(updates.ranges().len(), 1);
+                assert!(start.elapsed() < Duration::from_secs(3));
+                assert_eq!(updates.count(), 2);
+            }
             assert_eq!(http.gate.inflight_bytes(), 0);
             if case == "gate" || case == "bad-target" {
                 if case == "gate" {
@@ -2858,10 +3113,13 @@ pub(crate) mod tests {
                 assert!(server.ranges().is_empty());
                 continue;
             }
-            if case == "denied" {
+            if matches!(case, "denied" | "unauthorized") {
                 assert!(matches!(
                     result,
-                    Err(FetchError::Status { status: 403, .. })
+                    Err(FetchError::Status {
+                        status: 401 | 403,
+                        ..
+                    })
                 ));
                 assert!(server.ranges().is_empty());
                 continue;

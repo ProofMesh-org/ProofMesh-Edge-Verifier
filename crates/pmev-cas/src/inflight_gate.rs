@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_INFLIGHT_RAW_BYTES: u64 = 256 << 20;
 pub const CONSTRAINED_EDGE_MAX_INFLIGHT_RAW_BYTES: u64 = 128 << 20;
@@ -12,6 +12,8 @@ pub const CONSTRAINED_EDGE_MAX_INFLIGHT_RAW_BYTES: u64 = 128 << 20;
 pub enum GateError {
     #[error("unpack admission cancelled")]
     Cancelled,
+    #[error("unpack admission deadline elapsed")]
+    Deadline,
     #[error("insufficient unpack workspace")]
     Limit,
 }
@@ -84,7 +86,7 @@ impl InflightRawGate {
         raw: u64,
         cancel: &AtomicBool,
     ) -> Result<InflightRawPermit<'_>, GateError> {
-        self.reserve(raw, raw, cancel)
+        self.reserve(raw, raw, cancel, None)
     }
 
     pub(crate) fn check_workspace(&self, bytes: u64) -> Result<(), GateError> {
@@ -100,6 +102,7 @@ impl InflightRawGate {
         raw: u64,
         workspace: u64,
         cancel: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<InflightRawPermit<'_>, GateError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(GateError::Cancelled);
@@ -119,10 +122,16 @@ impl InflightRawGate {
         state.waiting.push_back(ticket);
         let mut waited = false;
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            let remaining = deadline.map(|t| t.saturating_duration_since(Instant::now()));
+            let cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled || remaining == Some(Duration::ZERO) {
                 state.waiting.retain(|&t| t != ticket);
                 self.ready.notify_all();
-                return Err(GateError::Cancelled);
+                return Err(if cancelled {
+                    GateError::Cancelled
+                } else {
+                    GateError::Deadline
+                });
             }
             if state.waiting.front() == Some(&ticket)
                 && (state.active == 0 || raw <= self.cap.saturating_sub(state.raw))
@@ -153,7 +162,12 @@ impl InflightRawGate {
             waited = true;
             state = self
                 .ready
-                .wait_timeout(state, Duration::from_millis(50))
+                .wait_timeout(
+                    state,
+                    remaining
+                        .unwrap_or(Duration::MAX)
+                        .min(Duration::from_millis(50)),
+                )
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -168,6 +182,17 @@ impl InflightRawGate {
         structured: bool,
         cancel: &AtomicBool,
     ) -> Result<InflightRawPermit<'_>, GateError> {
+        self.materialize_until(raw, compressed, structured, cancel, None)
+    }
+
+    pub(crate) fn materialize_until(
+        &self,
+        raw: u64,
+        compressed: u64,
+        structured: bool,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<InflightRawPermit<'_>, GateError> {
         // transform::check_scratch charges 64 bytes per object and 32
         // per external pointer, each count bounded by raw / 8.
         let scratch = if structured {
@@ -180,7 +205,7 @@ impl InflightRawGate {
             .saturating_add(scratch)
             .saturating_add(compressed)
             .saturating_add(20 << 20);
-        self.reserve(raw, workspace, cancel)
+        self.reserve(raw, workspace, cancel, deadline)
     }
 }
 

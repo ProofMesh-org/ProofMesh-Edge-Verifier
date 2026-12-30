@@ -656,6 +656,7 @@ impl LeanEngine {
         base_packs: &[PackRef],
         toolchain: &str,
         control: &JobControl,
+        base_fetcher: &HttpFetcher,
     ) -> Result<Option<Arc<CachedBaseView>>, FetchFailure> {
         if base_packs.is_empty() {
             return Ok(None);
@@ -702,7 +703,6 @@ impl LeanEngine {
             };
 
             // Cold build: single-pass `install_whole_pack` (1x verify instead of 3x).
-            let base_fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
             let mut files: Vec<ResolvedFile> = Vec::new();
             let mut manifests = Vec::with_capacity(base_packs.len());
             let mut modules = HashMap::with_capacity(base_packs.len());
@@ -884,7 +884,11 @@ impl LeanEngine {
             }
             entry.1.insert(&module.module);
         }
-        let base_view = self.acquire_base_view(&unique_base_packs, toolchain, control)?;
+        let base_fetcher = self
+            .fetcher
+            .for_preparation(Arc::clone(control.cancel_flag()));
+        let base_view =
+            self.acquire_base_view(&unique_base_packs, toolchain, control, &base_fetcher)?;
         // An explicit request for a module from a full base still needs
         // membership in that pack, including on a warm cache hit.
         if let Some(base) = &base_view {
@@ -904,7 +908,6 @@ impl LeanEngine {
         let trust = self
             .trust_store_snapshot()
             .ok_or(FetchFailure::NoTrustRoot)?;
-        let base_fetcher = self.fetcher.with_cancel(Arc::clone(control.cancel_flag()));
         let store = &self.store;
         let mut files: Vec<ResolvedFile> = Vec::new();
         for (pack, names) in extra_wanted.into_values() {
@@ -2316,7 +2319,7 @@ impl JobEngine for LeanEngine {
         if toolchains.is_empty() {
             return PrewarmOutcome::Skipped;
         }
-        let base_fetcher = self.fetcher.with_cancel(Arc::clone(cancel));
+        let base_fetcher = self.fetcher.for_preparation(Arc::clone(cancel));
         if toolchains
             .iter()
             .any(|tc| base_fetcher.is_whole_pack_cached(pack, tc, &trust, &self.store))
