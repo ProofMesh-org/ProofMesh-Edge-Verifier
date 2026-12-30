@@ -1,0 +1,252 @@
+//! 分段提交、凭证分块和可中断的后台上传。
+
+use super::*;
+use sha2::{Digest, Sha256};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
+
+/// 上传期间多久看一次要不要中断。
+const ABORT_POLL: Duration = Duration::from_millis(100);
+
+impl EncodedSubmission {
+    pub fn new(
+        meta: &SubmitResultRequest,
+        attachments: &[(&'static str, Vec<u8>)],
+    ) -> Result<Self, EdgeCodecError> {
+        let meta_bytes = meta.encode()?;
+        let blobs: Vec<(&str, &[u8])> = attachments
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.as_slice()))
+            .collect();
+        Ok(Self::multipart_owned(
+            PATH_SUBMIT_RESULT,
+            meta_bytes,
+            &blobs,
+        ))
+    }
+
+    fn multipart(meta: &[u8], blobs: &[(&str, &[u8])]) -> Self {
+        Self::multipart_owned(PATH_KPROOF_CHUNK, meta.to_vec(), blobs)
+    }
+
+    fn multipart_owned(path: &'static str, meta: Vec<u8>, blobs: &[(&str, &[u8])]) -> Self {
+        let boundary = loop {
+            let candidate = format!("pmev-{:016x}{:016x}", random_u64(), random_u64());
+            let taken = |bytes: &[u8]| {
+                bytes
+                    .windows(candidate.len())
+                    .any(|window| window == candidate.as_bytes())
+            };
+            if !taken(&meta) && !blobs.iter().any(|(_, bytes)| taken(bytes)) {
+                break candidate;
+            }
+        };
+        let mut segments = Vec::with_capacity(2 + blobs.len() * 3 + 1);
+        segments.push(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{PART_META}\"\r\nContent-Type: application/json\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+        segments.push(meta);
+        segments.push(b"\r\n".to_vec());
+        for (name, bytes) in blobs {
+            segments.push(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .into_bytes(),
+            );
+            segments.push(bytes.to_vec());
+            segments.push(b"\r\n".to_vec());
+        }
+        segments.push(format!("--{boundary}--\r\n").into_bytes());
+        let total_len: usize = segments.iter().map(Vec::len).sum();
+        Self {
+            path,
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            segments: Arc::new(segments),
+            total_len,
+        }
+    }
+}
+
+/// 64 KiB 流式发送且可随时中断的分段请求体读取器。
+struct SegmentedAbortable<'a> {
+    segments: &'a [Vec<u8>],
+    seg_idx: usize,
+    seg_off: usize,
+    abort: &'a AtomicBool,
+}
+
+impl<'a> SegmentedAbortable<'a> {
+    fn new(segments: &'a [Vec<u8>], abort: &'a AtomicBool) -> Self {
+        Self {
+            segments,
+            seg_idx: 0,
+            seg_off: 0,
+            abort,
+        }
+    }
+}
+
+impl Read for SegmentedAbortable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.abort.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("upload aborted"));
+        }
+        while self.seg_idx < self.segments.len() {
+            let cur = &self.segments[self.seg_idx];
+            if self.seg_off < cur.len() {
+                let avail = &cur[self.seg_off..];
+                let n = avail.len().min(buffer.len()).min(64 * 1024);
+                buffer[..n].copy_from_slice(&avail[..n]);
+                self.seg_off += n;
+                return Ok(n);
+            }
+            self.seg_idx += 1;
+            self.seg_off = 0;
+        }
+        Ok(0)
+    }
+}
+
+type UploadOp = Box<dyn FnOnce() + Send + 'static>;
+
+fn upload_op_pool() -> &'static mpsc::SyncSender<UploadOp> {
+    static POOL: OnceLock<mpsc::SyncSender<UploadOp>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<UploadOp>(8);
+        let rx = Arc::new(Mutex::new(rx));
+        for idx in 0..2 {
+            let rx = Arc::clone(&rx);
+            let _ = thread::Builder::new()
+                .name(format!("pmev-upload-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match task {
+                        Ok(op) => op(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    })
+}
+
+impl EdgeClient {
+    /// `abort` 的含义同 [`Self::kproof_chunk`]。
+    pub fn submit(
+        &self,
+        submission: &EncodedSubmission,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<SubmitResultResponse, CallError> {
+        let reply = self.upload(submission, SubmitResultResponse::MAX_BYTES, abort)?;
+        decode(&reply)
+    }
+
+    /// 发送凭证的一块，或只询问进度；返回服务端还缺的块，升序。
+    /// `abort` 变为真时中断正在发送的请求，此时返回可重试的错误。
+    pub fn kproof_chunk(
+        &self,
+        lease: &LeaseRef,
+        kproof: &KproofReport,
+        chunk: Option<(u32, &[u8])>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Vec<u32>, CallError> {
+        let request = KproofChunkRequest {
+            protocol_version: EDGE_PROTOCOL_VERSION,
+            worker_id: self.worker_id.clone(),
+            lease: lease.clone(),
+            kproof: kproof.clone(),
+            chunk: chunk.map(|(index, bytes)| ChunkRef {
+                index,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            }),
+        };
+        let blobs: Vec<_> = chunk
+            .iter()
+            .map(|(_, bytes)| (PART_CHUNK, *bytes))
+            .collect();
+        let encoded = EncodedSubmission::multipart(&encode(&request)?, &blobs);
+        let reply = self.upload(&encoded, KproofChunkResponse::MAX_BYTES, abort)?;
+        let missing = decode::<KproofChunkResponse>(&reply)?.missing;
+        // 升序已由契约检查。
+        if missing
+            .last()
+            .is_some_and(|last| *last >= kproof.chunk_count())
+        {
+            return Err(CallError::Protocol(
+                "the server wants a chunk past the end".into(),
+            ));
+        }
+        Ok(missing)
+    }
+
+    pub(super) fn upload(
+        &self,
+        encoded: &EncodedSubmission,
+        max_reply: usize,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Reply, CallError> {
+        let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
+        let (client, encoded) = (self.clone(), encoded.clone());
+        Self::run_upload(abort, move |flag| {
+            let mut reader = SegmentedAbortable::new(&encoded.segments, flag);
+            client.post_reader(
+                &client.data_agent,
+                encoded.path,
+                &encoded.content_type,
+                encoded.total_len,
+                &mut reader,
+                Duration::from_secs(60) + sending,
+                CALL_TIMEOUT,
+                max_reply,
+                None,
+            )
+        })
+    }
+
+    pub(super) fn run_upload<T: Send + 'static>(
+        abort: &dyn Fn() -> bool,
+        send: impl FnOnce(&AtomicBool) -> Result<T, CallError> + Send + 'static,
+    ) -> Result<T, CallError> {
+        if abort() {
+            return Err(CallError::transient("upload aborted"));
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (answer, answered) = mpsc::channel();
+        let flag = Arc::clone(&aborted);
+        let op: UploadOp = Box::new(move || {
+            if !flag.load(Ordering::SeqCst) {
+                let _ = answer.send(send(&flag));
+            }
+        });
+        if let Err(mpsc::TrySendError::Full(op) | mpsc::TrySendError::Disconnected(op)) =
+            upload_op_pool().try_send(op)
+        {
+            thread::Builder::new()
+                .name("upload-overflow".into())
+                .spawn(op)
+                .map_err(|error| {
+                    CallError::transient(format!("upload thread: {}", error.kind()))
+                })?;
+        }
+        loop {
+            match answered.recv_timeout(ABORT_POLL) {
+                Ok(reply) => return reply,
+                Err(mpsc::RecvTimeoutError::Timeout) if abort() => {
+                    aborted.store(true, Ordering::SeqCst);
+                    return Err(CallError::transient("upload aborted"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CallError::transient("the upload thread failed"));
+                }
+            }
+        }
+    }
+}
