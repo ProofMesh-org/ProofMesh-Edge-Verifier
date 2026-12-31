@@ -14,7 +14,10 @@ use crate::{
 use pmev_contract::edge_v2::MemoryClass;
 use pmev_contract::pm_v1::{is_valid_identifier, LeanPayload, DRAFT_CAPABILITY};
 use pmev_contract::tier::HOME_LEAF_ESTIMATE_MB;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
+
+mod coverage;
+use coverage::Coverage;
 
 /// The record repeats the source, so allow for it and some metadata.
 const MAX_RECORD_BYTES: usize = 2 * MAX_PAYLOAD_BYTES;
@@ -143,7 +146,6 @@ impl Store {
         formal: Option<(&str, Option<&str>)>,
         waiting: &[StockOffer],
     ) -> Result<bool> {
-        let waiting = waiting.to_vec();
         let formal = formal.map(|(source, old)| (source.to_owned(), old.map(str::to_owned)));
         let NewCanary {
             canary_id,
@@ -159,6 +161,21 @@ impl Store {
         let now = int(now_ms)?;
         let submitter = job.payload.submitter_member_id.clone();
         let (job, bytes) = prepare_job(job)?;
+        let recheck = match &formal {
+            Some((_, Some(old))) if !waiting.is_empty() => {
+                let alternatives = self.read(|conn| {
+                    Coverage::alternatives(
+                        conn,
+                        &job.lane_id,
+                        &job.request.capability,
+                        &job.request.environment_id,
+                        old,
+                    )
+                })?;
+                Some((Coverage::new(waiting)?, alternatives))
+            }
+            _ => None,
+        };
         let _held = self.inner.payloads.hold_one(&job.sha256);
         self.inner.payloads.put(&job.sha256, &bytes)?;
         self.write(Durability::Normal, move |conn, ctx| {
@@ -207,24 +224,11 @@ impl Store {
                     return Ok(false);
                 }
                 if let Some(old) = replace {
-                    if !waiting.is_empty()
-                        && Self::replacement_on(
-                            conn,
-                            &job.lane_id,
-                            &request.capability,
-                            &request.environment_id,
-                            &waiting,
-                        )?
-                        .as_deref()
-                            != Some(old.as_str())
-                    {
-                        return Ok(false);
-                    }
                     let unused = conn
                         .prepare_cached(
                             "SELECT j.job_id FROM canaries c JOIN jobs j USING (job_id)
                          WHERE c.canary_id = ?1 AND c.worker_id IS NULL AND j.state = 'queued'
-                           AND j.canary_kind <> 'formal_probe'
+                           AND j.canary_kind NOT IN ('formal_probe','draft_probe')
                            AND j.lane_id = ?2 AND j.capability = ?3 AND j.environment_id = ?4",
                         )?
                         .query_row(
@@ -235,6 +239,18 @@ impl Store {
                     let Some(job_id) = unused else {
                         return Ok(false);
                     };
+                    if let Some((coverage, alternatives)) = recheck {
+                        if coverage.last_choice(
+                            conn,
+                            &job.lane_id,
+                            &request.capability,
+                            &request.environment_id,
+                            job_id,
+                            &alternatives,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
                     end_canary(conn, job_id, now)?;
                 }
             }
@@ -305,79 +321,11 @@ impl Store {
         environment_id: &str,
         waiting: &[StockOffer],
     ) -> Result<Option<String>> {
-        self.read(|conn| Self::replacement_on(conn, lane_id, capability, environment_id, waiting))
-    }
-
-    fn replacement_on(
-        conn: &Connection,
-        lane_id: &str,
-        capability: &str,
-        environment_id: &str,
-        waiting: &[StockOffer],
-    ) -> Result<Option<String>> {
         if capability == DRAFT_CAPABILITY {
             return Ok(None);
         }
-        let offers: Vec<_> = waiting
-            .iter()
-            .map(|o| {
-                let purpose = match o.purpose {
-                    StockPurpose::Business => "business",
-                    StockPurpose::Probation => "probation",
-                    StockPurpose::PublicAudit => "public",
-                };
-                (&o.worker, o.cap, o.class.map(MemoryClass::header), purpose)
-            })
-            .collect();
-        let waiting = serde_json::to_string(&offers)
-            .map_err(|_| StoreError::Invalid("invalid canary demand"))?;
-        let public = if offers.iter().any(|o| o.3 == "public")
-            && conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='admission_orders' AND type='table')",
-                [], |r| r.get::<_,bool>(0))? {
-            "EXISTS(SELECT 1 FROM admission_orders a WHERE a.lane_id=?1
-               AND a.request_id=j.origin AND a.public_l1=1)"
-        } else { "0" };
-        let split = memory_predicate(Some(MemoryClass::Split));
-        let mut stmt = conn.prepare_cached(&format!(
-            "WITH stock AS MATERIALIZED (
-                 SELECT canaries.canary_id, j.job_id, j.project_id, j.work_id,
-                        j.min_memory_tier, j.est_peak_ram_mb, ({split}) AS split,
-                        (NOT j.trusted_only AND NOT j.center_only AND NOT j.isolated
-                         AND j.authoritative_attempts < j.max_attempts AND {FORMAL_SOURCE_PRESENT}) AS idle_ok,
-                        CASE WHEN json_valid(canaries.record) THEN json_extract(canaries.record,'$.origin_request_id') END AS origin
-                 FROM canaries INDEXED BY idx_canaries_worker
-                 CROSS JOIN jobs j USING (job_id)
-                 WHERE canaries.worker_id IS NULL AND j.state = 'queued' AND j.lane_id = ?1
-                   AND j.canary_kind NOT IN ('formal_probe','draft_probe')
-                   AND j.capability = ?2 AND j.environment_id = ?3
-             ), offers AS MATERIALIZED (
-                 SELECT json_extract(value, '$[0]') AS worker, json_extract(value, '$[1]') AS cap,
-                        json_extract(value, '$[2]') AS class, json_extract(value, '$[3]') AS purpose
-                 FROM json_each(?4)
-             ), coverage AS (
-                 SELECT j.job_id, count(*) OVER (PARTITION BY w.member_id COLLATE NOCASE) AS choices
-                 FROM stock j CROSS JOIN offers o JOIN workers w ON w.worker_id=o.worker
-                 WHERE w.trust_state <> 'quarantined'
-                   AND CASE o.purpose WHEN 'probation' THEN w.trust_state='probation' AND j.idle_ok
-                       WHEN 'public' THEN j.min_memory_tier=1 AND {public}
-                       ELSE w.canary_due END
-                   AND j.min_memory_tier <= w.memory_tier
-                   AND j.est_peak_ram_mb <= min(o.cap, w.sandbox_cap_ram_mb)
-                   AND (o.class IS NULL OR (o.class='split')=j.split)
-                   AND NOT {MEMBER_SAW_WORK}
-                   GROUP BY j.job_id, w.member_id COLLATE NOCASE
-             )
-             SELECT s.canary_id FROM stock s LEFT JOIN coverage USING (job_id)
-             GROUP BY s.job_id
-             HAVING count(*) FILTER (WHERE choices = 1) = 0
-             ORDER BY count(choices), s.job_id LIMIT 1"
-        ))?;
-        Ok(stmt
-            .query_row(
-                params![lane_id, capability, environment_id, waiting],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let coverage = Coverage::new(waiting)?;
+        self.read(|conn| coverage.nominate(conn, lane_id, capability, environment_id))
     }
 
     /// Only for a worker still due, with no pending assignment or suitable

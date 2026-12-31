@@ -205,6 +205,18 @@ fn admit_at(
     accepted: u64,
     reservation_ms: u64,
 ) -> Admission {
+    admit_with_slots(rig, permit, id, owner, accepted, reservation_ms, 1)
+}
+
+fn admit_with_slots(
+    rig: &Rig,
+    permit: &FormalPermit,
+    id: &str,
+    owner: &str,
+    accepted: u64,
+    reservation_ms: u64,
+    free: u64,
+) -> Admission {
     let mut payload = lean_payload(id, "lean4:l1", GOOD);
     payload.submitter_member_id = Some(owner.into());
     let grant = permit.clone();
@@ -223,7 +235,7 @@ fn admit_at(
             move || accepted,
             move |w, now| {
                 (w.worker_id == grant.worker_id).then(|| SlotOffer {
-                    free: 1,
+                    free,
                     expires_ms: now + reservation_ms,
                     permit: Some(grant.clone()),
                 })

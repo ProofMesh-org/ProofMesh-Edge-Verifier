@@ -5,6 +5,75 @@ use pmev_contract::tier::MemoryTier;
 use pmev_store::{DraftProgress, WorkerProfile, WorkerRecord};
 
 #[tokio::test]
+async fn idle_only_empty_batches_back_off_without_a_periodic_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let desk = CanaryDesk::new(
+        store.clone(),
+        &[],
+        Default::default(),
+        metrics.clone(),
+        metrics.capacity_reports(),
+        Default::default(),
+    );
+    let scheduler = Scheduler::new(
+        store.clone(),
+        &Default::default(),
+        Arc::new(now_ms),
+        Arc::new(|_| true),
+    );
+    let d = Arc::new(Dispatcher::new(
+        store,
+        BlockingGate::new(1, TICK),
+        Arc::new(scheduler),
+        Arc::new(desk),
+        Default::default(),
+    ));
+    let mut background = JoinSet::new();
+    let start = Instant::now();
+    let mut next = start;
+    assert!(!d.schedule(true, &mut background, &mut next).await);
+    assert!(next >= start + PROBE_INTERVAL);
+
+    // Notifications before that deadline must neither bypass nor extend it.
+    next = Instant::now() + TICK * 60;
+    let deadline = next;
+    for _ in 0..512 {
+        assert!(!d.schedule(false, &mut background, &mut next).await);
+    }
+    assert_eq!(next, deadline);
+    // An existing formal poll that missed the gate gets a one-shot retry.
+    let rx = {
+        let mut q = d.lock();
+        let rx = enter_with_permissions(&mut q, 1, "m", DraftProgress::default(), now_ms(), true);
+        let w = q.waiting.values_mut().next().unwrap();
+        w.probe = None;
+        w.idle_member = Some("m".into());
+        w.fresh = false;
+        rx
+    };
+    for _ in 0..512 {
+        assert!(d.schedule(false, &mut background, &mut next).await);
+        assert!(background.is_empty());
+        assert_eq!(next, deadline);
+    }
+    // Cross the gate with no new arrival or business tick. The same
+    // registered poll gets a single batch and spends its member turn.
+    let timer = d.schedule(false, &mut background, &mut next).await;
+    let mut tick = interval_at(Instant::now() + TICK, TICK);
+    next = Instant::now();
+    assert!(!probes::next_timer(&mut tick, &mut background, &mut next, timer).await);
+    assert!(!d.schedule(false, &mut background, &mut next).await);
+    assert_eq!(background.len(), 1);
+    assert!(!d.lock().idle.due("m", now_ms()));
+    background.join_next().await.unwrap().unwrap();
+    drop(rx);
+    next = Instant::now() + PROBE_INTERVAL;
+    assert!(!d.schedule(false, &mut background, &mut next).await);
+}
+
+#[tokio::test]
 async fn completed_batches_are_reaped_even_when_every_business_tick_is_overdue() {
     let mut tick = interval_at(Instant::now() - TICK * 10, TICK);
     let mut background = JoinSet::new();

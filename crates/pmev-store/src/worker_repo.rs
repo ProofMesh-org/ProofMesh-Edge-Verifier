@@ -65,6 +65,12 @@ pub struct QualificationSnapshot {
     pub record: Option<WorkerRecord>,
     pub pending: bool,
     pub active_leases: u32,
+    /// Unexpired reservations on this worker, separate from active leases.
+    pub reserved_slots: u64,
+    /// A public L1 reservation on any device of the registered member.
+    pub member_formal_reserved: bool,
+    /// An unreleased formal lease blocks eligibility. A reservation alone
+    /// does not, so the worker can still claim its reserved job.
     pub formal_eligible: bool,
     pub draft: DraftProgress,
     pub formal: Option<(FormalPermit, FormalProgress)>,
@@ -205,14 +211,23 @@ fn find_worker(conn: &Connection, worker_id: &str) -> Result<Option<WorkerRecord
     rows.next()?.map(worker_record).transpose()
 }
 
-fn has_held_work(conn: &Connection, worker_id: &str, now: i64) -> Result<bool> {
-    Ok(crate::admission::has_reservation(conn, worker_id, now)?
-        || conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM job_leases INDEXED BY idx_leases_worker_active
-                 WHERE worker_id = ?1 AND released_at_ms IS NULL AND lease_state = 'submitted')",
-            )?
-            .query_row([worker_id], |r| r.get(0))?)
+fn has_submitted_lease(conn: &Connection, worker_id: &str) -> Result<bool> {
+    // A submitted lease awaits release even past its execution deadline.
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM job_leases INDEXED BY idx_leases_worker_active
+             WHERE worker_id = ?1 AND released_at_ms IS NULL AND lease_state = 'submitted')",
+        )?
+        .query_row([worker_id], |r| r.get(0))?)
+}
+
+fn confirms_no_submission(lookup: Result<bool>) -> Result<bool> {
+    match lookup {
+        // Store::read must see corruption to mark the database damaged.
+        Err(e @ StoreError::DatabaseCorrupt(_)) => Err(e),
+        Ok(false) => Ok(true),
+        Ok(true) | Err(_) => Ok(false),
+    }
 }
 
 fn trust_state(conn: &Connection, worker_id: &str) -> Result<TrustState> {
@@ -228,7 +243,7 @@ impl Store {
         self.read(|conn| find_worker(conn, worker_id))
     }
 
-    /// Observe the worker, pending draft probe and both exams in one read transaction.
+    /// Read registration, exams, leases and reservations in one transaction.
     pub fn qualification_snapshot(
         &self,
         worker_id: &str,
@@ -240,7 +255,8 @@ impl Store {
 
     /// The extra flag is for diagnostics only. A reservation or a submitted
     /// lease can still be outstanding when the normal active count is zero.
-    /// On a failed optional lookup keep the qualification and omit the hint.
+    /// A failed submission lookup suppresses the hint unless it reports
+    /// database corruption, which must propagate to the store.
     pub fn qualification_with_idle_slot(
         &self,
         worker_id: &str,
@@ -248,8 +264,11 @@ impl Store {
     ) -> Result<(QualificationSnapshot, bool)> {
         let now = int(now_ms)?;
         self.read(|conn| {
-            // A concurrent grant change or completed job must not mix the
-            // previous exam record with eligibility from a different read.
+            // A reservation converted to a lease must be counted only once.
+            let record = find_worker(conn, worker_id)?;
+            let member_id = record.as_ref().map(|w| w.profile.member_id.as_str());
+            let (reserved_slots, member_formal_reserved) =
+                crate::admission::reservation_usage(conn, worker_id, member_id, now)?;
             let formal = formal_repo::current_progress(conn, worker_id, now)?;
             let formal_eligible = match formal.as_ref() {
                 Some((permit, exam)) if exam.negative > 0 => {
@@ -258,17 +277,20 @@ impl Store {
                 _ => false,
             };
             let snapshot = QualificationSnapshot {
-                record: find_worker(conn, worker_id)?,
+                record,
                 pending: canary_repo::pending_draft_probe(conn, worker_id)?,
                 draft: DraftProgress::load(conn, worker_id)?,
                 active_leases: active_lease_count(conn, worker_id, now)?,
+                reserved_slots,
+                member_formal_reserved,
                 formal_eligible,
                 formal,
             };
             let idle = snapshot.record.is_some()
                 && !snapshot.pending
                 && snapshot.active_leases == 0
-                && matches!(has_held_work(conn, worker_id, now), Ok(false));
+                && snapshot.reserved_slots == 0
+                && confirms_no_submission(has_submitted_lease(conn, worker_id))?;
             Ok((snapshot, idle))
         })
     }
@@ -293,8 +315,19 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::host_stats::HOST_WORKER_LOAD;
+    use super::{confirms_no_submission, host_stats::HOST_WORKER_LOAD, StoreError};
     use rusqlite::Connection;
+
+    #[test]
+    fn idle_hint_requires_confirmed_absence_and_propagates_database_corruption() {
+        assert_eq!(confirms_no_submission(Ok(false)), Ok(true));
+        assert_eq!(confirms_no_submission(Ok(true)), Ok(false));
+        for err in [StoreError::ReadTimeout, StoreError::Sqlite("query".into())] {
+            assert_eq!(confirms_no_submission(Err(err)), Ok(false));
+        }
+        let corrupt = StoreError::DatabaseCorrupt("damaged".into());
+        assert_eq!(confirms_no_submission(Err(corrupt.clone())), Err(corrupt));
+    }
 
     #[test]
     fn host_worker_load_streams_the_window_without_a_group_sort() {
