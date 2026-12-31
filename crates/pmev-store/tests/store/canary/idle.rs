@@ -150,6 +150,66 @@ fn probation_offer(worker: &str) -> StockOffer {
 }
 
 #[test]
+fn a_second_device_with_other_capacity_cannot_hide_an_idle_offers_only_sample() {
+    let f = Fixture::new();
+    seed(&f, "small", 2048);
+    seed(&f, "large", 4096);
+    signed_source(&f, "fresh", "b", "Author", 4096);
+    let mut device = profile("also-a", MemoryTier::T1_16G);
+    device.member_id = f
+        .store
+        .worker("a")
+        .unwrap()
+        .unwrap()
+        .profile
+        .member_id
+        .to_ascii_uppercase();
+    f.store.register_worker(device, T0).unwrap();
+    f.store
+        .update_trust("also-a", |t| t.canary_due = true)
+        .unwrap();
+    let idle = StockOffer {
+        cap: 2048,
+        class: Some(MemoryClass::Split),
+        ..probation_offer("a")
+    };
+    let business = StockOffer {
+        purpose: StockPurpose::Business,
+        ..probation_offer("also-a")
+    };
+    let replace = |old, waiting: &[StockOffer]| {
+        let mut new = canary("fresh");
+        new.record = r#"{"origin_request_id":"fresh"}"#.into();
+        new.job.schedule.est_peak_ram_mb = 4096;
+        f.store
+            .stock_formal_canary_for(new, "fresh", Some(old), waiting, T0)
+            .unwrap()
+    };
+    // A new offer arrived while the old nomination was being forged.
+    let waiting = [idle.clone(), business.clone(), idle];
+    assert!(!replace("small", &waiting));
+    let mut before = ready(&f);
+    before.sort();
+    assert_eq!(before, ["large", "small"]);
+    let rotate = |offers: &[StockOffer]| {
+        f.store
+            .formal_replacement(LANE, FORMAL, "lean436", offers)
+            .unwrap()
+    };
+    assert_eq!(rotate(&waiting).as_deref(), Some("large"));
+    let whole = StockOffer {
+        class: Some(MemoryClass::Whole),
+        ..business
+    };
+    assert_eq!(rotate(&[waiting[0].clone(), whole.clone()]), None);
+    assert!(!replace("large", &[waiting[0].clone(), whole]));
+    assert!(replace("large", &waiting));
+    let mut after = ready(&f);
+    after.sort();
+    assert_eq!(after, ["fresh", "small"]);
+}
+
+#[test]
 fn every_one_of_sixteen_samples_can_be_someones_last_choice() {
     let f = Fixture::new();
     for n in 0..16 {
@@ -186,6 +246,61 @@ fn every_one_of_sixteen_samples_can_be_someones_last_choice() {
     assert_eq!(rotate(&waiting), None);
     waiting.remove(7);
     assert_eq!(rotate(&waiting).as_deref(), Some("sample-7"));
+}
+
+#[test]
+fn pruning_an_alternative_origin_during_forging_protects_the_last_live_question() {
+    let f = Fixture::new();
+    // Insert the second question's origin first so retention prunes it first.
+    signed_source(&f, "alternate", "b", "Author", 2048);
+    seed(&f, "oldest", 2048);
+    let mut second = canary("alternate");
+    second.record = r#"{"origin_request_id":"alternate"}"#.into();
+    second.job.schedule.est_peak_ram_mb = 2048;
+    assert!(f
+        .store
+        .stock_formal_canary(second, "alternate", None, T0)
+        .unwrap());
+    signed_source(&f, "fresh", "b", "Author", 2048);
+    // Public admission records outlive their underlying signed jobs.
+    f.store.bind_pool("test").unwrap();
+    assert_eq!(f.sql().execute(
+        "INSERT INTO admission_orders (request_id, lane_id, payload_sha256, public_l1, job_id, decided_ms)
+         SELECT request_id, lane_id, payload_sha256, 1, job_id, 0 FROM jobs WHERE canary_kind IS NULL", []
+    ).unwrap(), 3);
+    let offers = [
+        StockPurpose::Business,
+        StockPurpose::PublicAudit,
+        StockPurpose::Probation,
+    ]
+    .map(|purpose| StockOffer {
+        purpose,
+        ..probation_offer("a")
+    });
+    let rotate = |offer: &StockOffer| {
+        f.store
+            .formal_replacement(LANE, FORMAL, "lean436", std::slice::from_ref(offer))
+            .unwrap()
+    };
+    for offer in &offers {
+        assert_eq!(rotate(offer).as_deref(), Some("oldest"));
+    }
+    assert_eq!(
+        f.store.prune_settled(T0 + 1, 1).unwrap(),
+        [(LANE.into(), "alternate".into())]
+    );
+    assert!(f.store.formal_canary_source_present("oldest").unwrap());
+    assert!(!f.store.formal_canary_source_present("alternate").unwrap());
+    for offer in offers {
+        let mut new = canary("fresh");
+        new.record = r#"{"origin_request_id":"fresh"}"#.into();
+        assert_ne!(rotate(&offer).as_deref(), Some("oldest"));
+        assert!(!f
+            .store
+            .stock_formal_canary_for(new, "fresh", Some("oldest"), &[offer], T0 + 2)
+            .unwrap());
+    }
+    assert_eq!(ready(&f), ["alternate", "oldest"]);
 }
 
 #[test]

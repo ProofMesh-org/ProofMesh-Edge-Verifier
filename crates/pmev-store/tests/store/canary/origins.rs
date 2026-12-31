@@ -187,14 +187,17 @@ fn rotation_preserves_another_waiting_members_only_usable_sample() {
     let f = Fixture::new();
     let sample = |id: &str, submitter: &str, ram| {
         let mut item = canary(id);
+        item.record = format!(r#"{{"origin_request_id":"{id}"}}"#);
         item.job.payload.submitter_member_id = Some(submitter.into());
         item.job.schedule.est_peak_ram_mb = ram;
-        assert!(f.store.insert_canary(item, T0).unwrap());
+        assert!(f.store.stock_formal_canary(item, id, None, T0).unwrap());
     };
     // A has seen every job. B can take only the oldest. C can take the
     // other two. Each sample covers exactly one member, so merely counting
     // eligible members would throw away B's only option.
     signed_source(&f, "small", "a", "Member-C", 2048);
+    signed_source(&f, "large", "d", "Member-A", 4096);
+    signed_source(&f, "larger", "d", "Member-A", 4096);
     sample("small", "Member-C", 2048);
     sample("large", "Member-A", 4096);
     sample("larger", "Member-A", 4096);
@@ -210,7 +213,7 @@ fn rotation_preserves_another_waiting_members_only_usable_sample() {
     };
     assert_eq!(rotate().as_deref(), Some("large"));
     assert!(f.store.assign_canary("large", "c", T0).unwrap());
-    assert_ne!(rotate().as_deref(), Some("large"));
+    assert_eq!(rotate(), None, "each remaining question is a sole choice");
 }
 
 #[test]
