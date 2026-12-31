@@ -171,6 +171,17 @@ async fn idle_false_pass_is_quarantined_and_never_becomes_a_receipt() {
 }
 
 #[tokio::test]
+async fn short_idle_poll_can_use_stock_with_the_draft_timer_disabled() {
+    let rig = seeded_rig().await;
+    let node = rig.node(1).await;
+    let answer = node.claim_for(1, "lean4:l1").await;
+    assert_eq!(answer.0, 200);
+    let lease = lease_of(&ClaimAssignment::decode(&answer.1).unwrap());
+    assert!(rig.behind(&lease).1);
+    assert!(rig.rendered().contains("pmev_idle_formal_leases_total 1\n"));
+}
+
+#[tokio::test]
 async fn draft_timer_cannot_starve_a_waiting_formal_only_poll() {
     let rig = rig_with(EdgeHooks::default(), |c| {
         c.draft_probation = true;

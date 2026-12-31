@@ -5,13 +5,27 @@ use crate::edge_api::dispatch::Demand;
 use crate::internal_api::ONLINE_WINDOW_MS;
 use pmev_contract::edge_v2::TrustState;
 use pmev_scheduler::stealth_canary::ConfirmedCanary;
-use pmev_store::ClaimFilter;
+use pmev_store::{ClaimFilter, StoredCanary};
 
 impl CanaryDesk {
     pub(in crate::edge_api) fn try_idle_formal(
         &self,
         demand: &Demand,
         member: &str,
+    ) -> Result<Attempt, StoreError> {
+        self.try_idle_with(demand, member, |filter, now| {
+            let random = getrandom::u64().map_err(|_| StoreError::Busy)?;
+            self.store
+                .idle_formal_candidate(filter, demand.memory_class, now, random)
+        })
+    }
+
+    // Discovery is advisory. Only the named writer can grant a lease.
+    pub(super) fn try_idle_with(
+        &self,
+        demand: &Demand,
+        member: &str,
+        mut candidate: impl FnMut(&ClaimFilter, u64) -> Result<Option<StoredCanary>, StoreError>,
     ) -> Result<Attempt, StoreError> {
         let id = &demand.worker_id;
         let now = now_ms();
@@ -60,11 +74,7 @@ impl CanaryDesk {
                 capabilities: vec![lane.capability.clone()],
                 ..offer.clone()
             };
-            let random = getrandom::u64().map_err(|_| StoreError::Busy)?;
-            if let Some(sample) =
-                self.store
-                    .idle_formal_candidate(&filter, demand.memory_class, now, random)?
-            {
+            if let Some(sample) = candidate(&filter, now)? {
                 let valid = parse(&sample.record)
                     .and_then(ConfirmedCanary::from_record)
                     .is_some_and(|c| {
@@ -95,7 +105,9 @@ impl CanaryDesk {
                     now_ms(),
                 )?
                 else {
-                    return Ok(Attempt::Wait);
+                    // A competing claim or withdrawal only lost this lane.
+                    // Try each remaining offer at most once in this turn.
+                    continue;
                 };
                 self.metrics.idle_formal_leases.add(1);
                 if sample.worker_id.is_none() {

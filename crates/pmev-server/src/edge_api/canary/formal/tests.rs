@@ -17,6 +17,7 @@ const ENV: &str = "lean-test";
 const WORKER: &str = "edge-a";
 const MEMBER: &str = "member-a";
 mod audits;
+mod idle;
 struct Checker;
 impl TrustedChecker for Checker {
     fn environment_fingerprint(&self) -> String {
