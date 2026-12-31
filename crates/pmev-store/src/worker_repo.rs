@@ -8,10 +8,13 @@ pub(crate) use host_stats::capacity_workers;
 pub(crate) use trust::{check_order, quarantine};
 
 use crate::{
+    canary_repo,
     convert::{int, parse_enum, small, uint},
     db::Store,
     error::{Result, StoreError},
-    job_repo::QueueCounts,
+    formal_repo,
+    job_repo::{active_lease_count, QueueCounts},
+    DraftProgress, FormalPermit, FormalProgress,
 };
 use pmev_contract::{
     edge_v2::{NatType, TrustState},
@@ -53,6 +56,18 @@ pub struct WorkerRecord {
     pub last_seen_at_ms: u64,
     /// Last self-reported worker binary version from `/edge/v2/heartbeat` (e.g. `"0.2.0"`).
     pub client_version: Option<String>,
+}
+
+/// Stored evidence only. Callers still check current scope, restrictions and
+/// live capacity before reporting readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualificationSnapshot {
+    pub record: Option<WorkerRecord>,
+    pub pending: bool,
+    pub active_leases: u32,
+    pub formal_eligible: bool,
+    pub draft: DraftProgress,
+    pub formal: Option<(FormalPermit, FormalProgress)>,
 }
 
 /// Full-window totals for one lane, with a bounded sample of its workers.
@@ -201,6 +216,34 @@ fn trust_state(conn: &Connection, worker_id: &str) -> Result<TrustState> {
 impl Store {
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
         self.read(|conn| find_worker(conn, worker_id))
+    }
+
+    /// Observe the worker, pending draft probe and both exams in one read transaction.
+    pub fn qualification_snapshot(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> Result<QualificationSnapshot> {
+        let now = int(now_ms)?;
+        self.read(|conn| {
+            // A concurrent grant change or completed job must not mix the
+            // previous exam record with eligibility from a different read.
+            let formal = formal_repo::current_progress(conn, worker_id, now)?;
+            let formal_eligible = match formal.as_ref() {
+                Some((permit, exam)) if exam.negative > 0 => {
+                    formal_repo::eligible(conn, permit, now)?
+                }
+                _ => false,
+            };
+            Ok(QualificationSnapshot {
+                record: find_worker(conn, worker_id)?,
+                pending: canary_repo::pending_draft_probe(conn, worker_id)?,
+                draft: DraftProgress::load(conn, worker_id)?,
+                active_leases: active_lease_count(conn, worker_id, now)?,
+                formal_eligible,
+                formal,
+            })
+        })
     }
 
     /// Workers seen at or after `seen_since_ms`, most recent first.

@@ -14,7 +14,7 @@
 //!
 //! - Host side: [`Store::enqueue`], [`Store::job_status`], [`Store::host_stats`], [`Store::lane_stats`].
 //! - Workers: [`Store::register_worker`], [`Store::touch_worker`],
-//!   [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
+//!   [`Store::qualification_snapshot`], [`Store::active_leases`], [`Store::candidates`], [`Store::claim`],
 //!   [`Store::leased_payload`], [`Store::decline`], [`Store::give_back`], [`Store::start`], [`Store::renew`],
 //!   [`Store::extend_for_upload`],
 //!   [`Store::submit`].
@@ -92,6 +92,6 @@ pub use payload::MAX_PAYLOAD_BYTES;
 pub use quorum_repo::StoredQuorum;
 pub use uptime::{UptimeWindow, UptimeWorker, UPTIME_WINDOW_MS};
 pub use worker_repo::{
-    HostCapacityWorker, HostStats, HostWorker, QuarantineOrder, QuarantineReport, WorkerProfile,
-    WorkerRecord, WorkerTrust,
+    HostCapacityWorker, HostStats, HostWorker, QualificationSnapshot, QuarantineOrder,
+    QuarantineReport, WorkerProfile, WorkerRecord, WorkerTrust,
 };

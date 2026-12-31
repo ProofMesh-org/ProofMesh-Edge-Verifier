@@ -189,6 +189,8 @@ struct Progress {
     trusted: bool,
     draft_state: Stage,
     formal_state: Stage,
+    draft_exam_passed: Option<bool>,
+    formal_exam_passed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -203,9 +205,10 @@ enum Stage {
 }
 
 impl Stage {
-    fn label(&self) -> &'static str {
+    fn label(&self, exam_passed: bool) -> &'static str {
         match self {
             Self::Disabled => "未启用",
+            Self::Waiting if exam_passed => "考核已通过，接单条件待确认",
             Self::Waiting => "等待条件满足",
             Self::Testing => "考核中",
             Self::Pending => "待中心确认",
@@ -232,20 +235,36 @@ impl EdgeClient {
         if state.worker_id != self.worker_id || state.member_id.trim().is_empty() {
             return Err("中心身份不匹配，资格未知".into());
         }
-        let draft = if matches!(state.draft_state, Stage::Disabled) {
-            "草稿考核未启用".to_owned()
-        } else {
-            format!("草稿验证{}", state.draft_state.label())
-        };
-        let formal = if state.trusted {
-            "可信验证身份，未查询可信通道接单资格".to_owned()
-        } else {
-            format!("受限正式计算{}", state.formal_state.label())
-        };
-        println!(
-            "中心考核记录显示节点 {}，{draft}，{formal}。当前连接、授权和接单条件需实时复核。核准和积分另查。",
-            self.worker_id
-        );
+        println!("{}", state.message());
         Ok(())
     }
 }
+
+impl Progress {
+    fn message(&self) -> String {
+        let draft_passed = !self.trusted && self.draft_exam_passed == Some(true);
+        let draft = if matches!(self.draft_state, Stage::Disabled) {
+            "草稿考核未启用".to_owned()
+        } else {
+            format!("草稿验证{}", self.draft_state.label(draft_passed))
+        };
+        let formal = if self.trusted {
+            "可信验证身份，未查询可信通道接单资格".to_owned()
+        } else {
+            let draft_valid = match self.draft_state {
+                Stage::Ready => self.draft_exam_passed != Some(false),
+                Stage::Waiting => draft_passed,
+                _ => false,
+            };
+            let formal_passed = draft_valid && self.formal_exam_passed == Some(true);
+            format!("受限正式计算{}", self.formal_state.label(formal_passed))
+        };
+        format!(
+            "中心考核记录显示节点 {}，{draft}，{formal}。当前连接、授权和接单条件需实时复核。核准和积分另查。",
+            self.worker_id
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

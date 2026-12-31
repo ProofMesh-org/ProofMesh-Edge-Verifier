@@ -18,7 +18,9 @@ mod formal;
 mod inventory;
 mod settlement;
 
-pub(crate) use assignment::{probe_claim_allowed, stored, FORMAL_SOURCE_PRESENT, MEMBER_SAW_WORK};
+pub(crate) use assignment::{
+    pending_draft_probe, probe_claim_allowed, stored, FORMAL_SOURCE_PRESENT, MEMBER_SAW_WORK,
+};
 pub use draft::DraftProgress;
 pub(crate) use draft::{defer_probe, ensure_draft_storage};
 pub(crate) use formal::draft_allows_formal;

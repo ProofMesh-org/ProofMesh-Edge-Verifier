@@ -177,6 +177,20 @@ pub(crate) fn current_permit(
         .optional()?)
 }
 
+/// Read evidence for the current grant and registered client version in the
+/// caller's transaction, so a withdrawal cannot race the progress lookup.
+pub(crate) fn current_progress(
+    conn: &Connection,
+    worker_id: &str,
+    now: i64,
+) -> Result<Option<(FormalPermit, FormalProgress)>> {
+    let Some(permit) = current_permit(conn, worker_id, now)? else {
+        return Ok(None);
+    };
+    let progress = progress::read(conn, &permit)?;
+    Ok(Some((permit, progress)))
+}
+
 pub(crate) fn binding(conn: &Connection, lease_id: &str) -> Result<Option<FormalBinding>> {
     if !enabled(conn)? {
         return Ok(None);

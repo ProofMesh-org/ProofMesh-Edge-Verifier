@@ -9,6 +9,9 @@ use pmev_contract::pm_v1::{is_valid_identifier, EnqueueAck, EnqueueStatus, DRAFT
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
+/// Maximum age of a newly due exam and upper bound on its admission grace.
+pub const RETEST_GRACE_MS: u64 = 6_000;
+
 #[cfg(test)]
 mod tests;
 
@@ -169,6 +172,60 @@ pub enum Admission {
     Refused,
 }
 
+#[derive(Debug)]
+pub enum AdmissionAttempt {
+    Decided(Admission),
+    /// No decision or reservation. The permit identifies whom to watch.
+    Retesting(FormalPermit),
+}
+
+fn retest_permit(
+    conn: &Connection,
+    worker: &HostCapacityWorker,
+    environment: &str,
+    now_ms: u64,
+) -> Result<Option<FormalPermit>> {
+    let now = int(now_ms)?;
+    let Some((permit, progress)) =
+        crate::formal_repo::current_progress(conn, &worker.worker_id, now)?
+    else {
+        return Ok(None);
+    };
+    let draft = &worker.draft_progress;
+    if !permit.member_id.eq_ignore_ascii_case(&worker.member_id)
+        || permit.environment_id != environment
+        || progress.positive == 0
+        || progress.negative == 0
+        || !draft.formal_baseline(
+            worker.trust_state,
+            worker.custody_failed,
+            worker.spot_audit_failed,
+            &permit.scope,
+            now_ms,
+        )
+    {
+        return Ok(None);
+    }
+    // A submitted formal lease still holds the member's place. The only
+    // outstanding work allowed on this device is its current draft retest.
+    let free: bool = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM workers WHERE worker_id=?1 AND length(client_version)>0)
+         AND NOT EXISTS(SELECT 1 FROM job_leases l JOIN formal_leases f USING(lease_id)
+             WHERE l.member_id=?2 COLLATE NOCASE AND l.released_at_ms IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM job_leases l JOIN jobs j USING(job_id)
+             LEFT JOIN canaries c USING(job_id)
+             WHERE l.worker_id=?1 AND l.released_at_ms IS NULL AND (
+                 j.canary_kind IS NOT 'draft_probe' OR j.environment_id<>?3
+                 OR l.acquired_at_ms NOT BETWEEN ?4 AND ?5
+                 OR (l.lease_state<>'submitted' AND l.expires_at_ms<=?5)
+                 OR CASE WHEN json_valid(c.record) THEN json_extract(c.record,'$.scope') END IS NOT ?6))",
+    )?.query_row(
+        params![worker.worker_id, worker.member_id, environment, int(draft.retest_due_ms)?, now, draft.scope],
+        |r| r.get(0),
+    )?;
+    Ok(free.then_some(permit))
+}
+
 impl Store {
     /// First enablement binds every address of this database to one pool.
     pub fn bind_pool(&self, pool_id: &str) -> Result<()> {
@@ -244,6 +301,26 @@ impl Store {
         clock: impl Fn() -> u64 + Send + 'static,
         offer: impl Fn(&HostCapacityWorker, u64) -> Option<SlotOffer> + Send + 'static,
     ) -> Result<Admission> {
+        let immediate: Option<fn(&HostCapacityWorker, u64) -> bool> = None;
+        match self.admit_lean_or_wait(new, pool_id, public_l1, clock, offer, immediate)? {
+            AdmissionAttempt::Decided(decision) => Ok(decision),
+            AdmissionAttempt::Retesting(_) => unreachable!("retesting disabled"),
+        }
+    }
+
+    /// Like [`Store::admit_lean`], but may leave a new public order undecided.
+    /// All callbacks run on the writer and must not perform I/O or call the
+    /// store. Wait outside the transaction, then use `admit_lean` to decide.
+    pub fn admit_lean_or_wait(
+        &self,
+        new: NewJob,
+        pool_id: String,
+        public_l1: bool,
+        clock: impl Fn() -> u64 + Send + 'static,
+        offer: impl Fn(&HostCapacityWorker, u64) -> Option<SlotOffer> + Send + 'static,
+        retesting: Option<impl Fn(&HostCapacityWorker, u64) -> bool + Send + 'static>,
+    ) -> Result<AdmissionAttempt> {
+        use AdmissionAttempt::{Decided, Retesting};
         let payload = &new.payload;
         let request = &payload.request;
         check(
@@ -269,6 +346,7 @@ impl Store {
             .clone()
             .ok_or(StoreError::Invalid("missing submitter"))?;
         let min_tier = new.schedule.min_memory_tier;
+        let required_mb = new.schedule.est_peak_ram_mb;
         let (job, bytes) = prepare_job(new)?;
         let digest = job.sha256.clone();
         let held = self.inner.payloads.hold_one(&digest);
@@ -281,6 +359,7 @@ impl Store {
             )?;
             check(bound, "admission pool mismatch")?;
             let request = &job.request;
+            let replay = |id| Decided(Admission::Accepted(ack(&job, EnqueueStatus::Replayed, id)));
             let prior: Option<(bool, Option<i64>)> = conn
                 .prepare_cached(
                     "SELECT lane_id=?2 AND payload_sha256=?3 AND public_l1=?4,job_id
@@ -293,10 +372,8 @@ impl Store {
                 .optional()?;
             match prior {
                 Some((false, _)) => return Err(StoreError::RequestConflict),
-                Some((true, None)) => return Ok(Admission::Refused),
-                Some((true, Some(id))) => {
-                    return Ok(Admission::Accepted(ack(&job, EnqueueStatus::Replayed, id)))
-                }
+                Some((true, None)) => return Ok(Decided(Admission::Refused)),
+                Some((true, Some(id))) => return Ok(replay(id)),
                 None => {}
             }
             // Never upgrade a legacy formal order. Resolve a same-lane
@@ -312,14 +389,13 @@ impl Store {
                 .optional()?;
             if let Some((id, same)) = legacy {
                 if !public_l1 && same {
-                    return Ok(Admission::Accepted(ack(&job, EnqueueStatus::Replayed, id)));
+                    return Ok(replay(id));
                 }
                 return Err(StoreError::RequestConflict);
             }
 
             let now = int(clock())?;
-            conn.prepare_cached("DELETE FROM admission_reservations WHERE expires_ms<=?1")?
-                .execute([now])?;
+            let workers;
             let mut selected = None;
             // A repeated trusted timeout would force this formal order onto
             // trusted-only workers. Never reserve an ordinary worker for it.
@@ -328,7 +404,7 @@ impl Store {
             {
                 let held = reservations(conn, now)?;
                 let since = (now - 120_000).max(0);
-                let workers = crate::worker_repo::capacity_workers(
+                workers = crate::worker_repo::capacity_workers(
                     conn,
                     &job.lane_id,
                     &job.lane_id,
@@ -336,7 +412,8 @@ impl Store {
                     since,
                     since,
                 )?;
-                for worker in workers {
+                let mut candidates = Vec::new();
+                for worker in &workers {
                     if worker.member_id.eq_ignore_ascii_case(&submitter)
                         || worker.memory_tier < min_tier
                         || worker.trust_state == pmev_contract::edge_v2::TrustState::Quarantined
@@ -347,7 +424,22 @@ impl Store {
                     {
                         continue;
                     }
-                    let Some(slot) = offer(&worker, clock()) else {
+                    let at = clock();
+                    let due = worker.draft_progress.retest_due_ms;
+                    if public_l1
+                        && retesting.is_some()
+                        && due > 0
+                        && at
+                            .checked_sub(due)
+                            .is_some_and(|age| age <= RETEST_GRACE_MS)
+                        && worker.active_jobs == 0
+                        && worker.active_lease_count <= 1
+                        && !held.slots.contains_key(&worker.worker_id)
+                        && worker.sandbox_cap_ram_mb >= required_mb
+                    {
+                        candidates.push(worker);
+                    }
+                    let Some(slot) = offer(worker, at) else {
                         continue;
                     };
                     let limit = u64::from(worker.cpu_logical_cores.clamp(1, 16))
@@ -373,7 +465,26 @@ impl Store {
                         break;
                     }
                 }
+                // Exhaust normal offers before any extra per-worker queries.
+                if let Some(retesting) = retesting.filter(|_| selected.is_none()) {
+                    for worker in candidates {
+                        let at = clock();
+                        let age = at.checked_sub(worker.draft_progress.retest_due_ms);
+                        if age.is_none_or(|ms| ms > RETEST_GRACE_MS) || !retesting(worker, at) {
+                            continue;
+                        }
+                        if let Some(permit) =
+                            retest_permit(conn, worker, &request.environment_id, at)?
+                        {
+                            return Ok(Retesting(permit));
+                        }
+                    }
+                }
             }
+            // reservations() already excludes expired rows. Defer even this
+            // housekeeping until we are certain to record a decision.
+            conn.prepare_cached("DELETE FROM admission_reservations WHERE expires_ms<=?1")?
+                .execute([now])?;
             let id = if let Some((worker, limit, expires)) = selected {
                 let id = insert_job(conn, ctx, &job, now)?;
                 conn.execute(
@@ -408,13 +519,13 @@ impl Store {
             )?;
             // An Err would roll back the fence. Only a committed Ok(Refused)
             // may be translated into a sealed capacity response.
-            Ok(match id {
+            Ok(Decided(match id {
                 Some(id) => Admission::Accepted(ack(&job, EnqueueStatus::Enqueued, id)),
                 None => Admission::Refused,
-            })
+            }))
         });
         drop(held);
-        if !matches!(result, Ok(Admission::Accepted(_))) {
+        if !matches!(result, Ok(Decided(Admission::Accepted(_)))) {
             // Cleanup rechecks references under the payload stripe. Failure
             // leaves a collectible orphan and cannot change a committed fence.
             let _ = self.remove_unused_payloads(vec![digest]);

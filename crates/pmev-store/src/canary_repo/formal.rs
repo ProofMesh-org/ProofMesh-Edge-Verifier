@@ -15,8 +15,29 @@ use crate::{
 use pmev_contract::{edge_v2::TrustState, pm_v1::Outcome, tier::HOME_SMALL_LEAF_ESTIMATE_MB};
 use rusqlite::{params, Connection};
 
-/// The store cannot depend on the scheduler. At the writer boundary the
-/// scheduler's Beta(1,1) >= 0.8 is exactly good + 1 >= 4 * (bad + 1).
+impl DraftProgress {
+    /// Evidence shared by ordinary admission and the short retest hint.
+    /// The scheduler's Beta(1,1) >= 0.8 is exactly good + 1 >= 4 * (bad + 1).
+    pub(crate) fn formal_baseline(
+        &self,
+        state: TrustState,
+        custody_failed: u32,
+        spot_audit_failed: u32,
+        formal_scope: &str,
+        now_ms: u64,
+    ) -> bool {
+        let bad = 3 * u64::from(custody_failed) + 10 * u64::from(spot_audit_failed);
+        state == TrustState::Probation
+            && !self.blocked
+            && self.cooldown_until_ms <= now_ms
+            && self.positive >= 4
+            && self.passed >= 4
+            && u64::from(self.passed.min(60)) + 1 >= 4 * (bad + 1)
+            && !self.scope.is_empty()
+            && sha256_hex(format!("formal-v1\n{}", self.scope).as_bytes()) == formal_scope
+    }
+}
+
 pub(crate) fn draft_allows_formal(
     conn: &Connection,
     worker_id: &str,
@@ -25,23 +46,21 @@ pub(crate) fn draft_allows_formal(
 ) -> Result<bool> {
     let p = DraftProgress::load(conn, worker_id)?;
     let trust = WorkerTrust::load(conn, worker_id)?;
-    let bad = 3 * u64::from(trust.custody_failed) + 10 * u64::from(trust.spot_audit_failed);
     let expired = if p.retest_due_ms == 0 {
         now_ms >= p.updated_ms.saturating_add(86_400_000)
     } else {
         p.jobs_remaining == 0 || now_ms >= p.retest_due_ms
     };
-    if trust.state != TrustState::Probation
-        || p.blocked
-        || expired
+    if expired
         || p.retest_positive_pending
         || p.retest_negative_pending
-        || p.cooldown_until_ms > now_ms
-        || p.positive < 4
-        || p.passed < 4
-        || u64::from(p.passed.min(60)) + 1 < 4 * (bad + 1)
-        || p.scope.is_empty()
-        || sha256_hex(format!("formal-v1\n{}", p.scope).as_bytes()) != formal_scope
+        || !p.formal_baseline(
+            trust.state,
+            trust.custody_failed,
+            trust.spot_audit_failed,
+            formal_scope,
+            now_ms,
+        )
     {
         return Ok(false);
     }
