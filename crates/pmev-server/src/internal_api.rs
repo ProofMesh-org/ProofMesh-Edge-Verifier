@@ -310,4 +310,80 @@ mod capacity_tests {
         assert!(reports.after_trust_check(worker, first).is_none());
         assert!(reports.for_claim(worker, 0).1);
     }
+
+    #[test]
+    fn draft_hint_requires_the_same_live_report_and_scope() {
+        use pmev_contract::{edge_v2::CapacityReport, lane::LeanLane, pm_v1::DRAFT_CAPABILITY};
+
+        let reports = CapacityReports::default();
+        let worker = "worker";
+        let scope = "l1-v1";
+        reports.set_draft_scope(scope.into());
+        let header = CapacityReport {
+            configured_slots: 1,
+            effective_slots: 1,
+            active_slots: 0,
+            available_slots: 1,
+            capabilities: [DRAFT_CAPABILITY.into()].into(),
+            toolchains: ["leanprover/lean4:v4.36.0".into()].into(),
+            private_packs: false,
+            capacity_reason: "ok".into(),
+        };
+        let publish = |at, free_mb| {
+            let mut inner = reports.after_trust_check(worker, None).unwrap();
+            let evidence = inner.report_for_worker(
+                worker,
+                header.clone(),
+                vec![LeanLane::L1Draft.name().into()],
+                false,
+                false,
+                true,
+                true,
+                Some(free_mb),
+                at,
+            );
+            evidence.heartbeat_slots_free = Some(1);
+            evidence.trust_root_version = Some(1);
+            drop(inner);
+            reports.draft_context(worker).1.unwrap()
+        };
+        let now = crate::now_ms();
+        let current =
+            |generation| reports.current_draft_report(worker, scope, generation, now, now, Some(1));
+        let first = publish(now, 3_575);
+        assert!(current(first));
+        assert!(!reports.current_draft_report(worker, "l1-v2", first, now, now, None));
+        assert!(!reports.current_draft_report(worker, scope, first, now, u64::MAX, None));
+        assert!(!reports.current_draft_report(worker, scope, first, now, now, Some(2)));
+        assert!(!reports.current_draft_report(
+            worker,
+            scope,
+            first,
+            now - super::ONLINE_WINDOW_MS - 1,
+            now,
+            None
+        ));
+
+        // Same expiry and capacity header, different free memory.
+        let replacement = publish(now, 4_560);
+        assert!(!current(first));
+        assert!(current(replacement));
+        reports.set_center_draining(worker, true);
+        assert!(!current(replacement));
+        reports.lift_center_draining(worker);
+        assert!(current(replacement));
+        reports.clear(worker);
+        assert!(!current(replacement));
+
+        let earlier = now.saturating_sub(CapacityReports::LEASE_MS);
+        let expired = publish(earlier, 3_575);
+        assert!(!reports.current_draft_report(worker, scope, expired, earlier, earlier, None));
+        assert!(!reports.expired(worker));
+        let fresh = publish(now, 3_575);
+        assert!(current(fresh));
+        assert!(reports
+            .get(worker, now + CapacityReports::LEASE_MS)
+            .is_none());
+        assert!(!current(fresh));
+    }
 }

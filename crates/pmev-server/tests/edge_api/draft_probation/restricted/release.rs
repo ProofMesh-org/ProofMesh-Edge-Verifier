@@ -1,3 +1,4 @@
+use super::progress::{check_memory, send_capacity, BOTH};
 use super::*;
 use pmev_contract::pm_v1::decision_detail;
 use pmev_store::JobLease;
@@ -132,18 +133,9 @@ async fn release_during_claim(case: Poll) {
         // worker's 15% reserve, but just 1836 MiB with it. L1 needs 2048.
         let mut low = heartbeat(&node.worker_id, false);
         low.free_ram_mb = 3600;
-        let response = node
-            .post(PATH_HEARTBEAT)
-            .header("content-type", "application/json")
-            .header(
-                HEADER_CAPACITY_REPORT,
-                serde_json::to_string(&mixed_capacity()).unwrap(),
-            )
-            .body(low.encode().unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
+        send_capacity(&node, &low, &mixed_capacity()).await;
+        // The submitted lease still awaits review despite the free slot.
+        check_memory(&node, "waiting", "waiting", BOTH, None).await;
     } else if let Some(worker) = busy {
         advertise(worker, &busy_report).await;
     }
@@ -163,6 +155,17 @@ async fn release_during_claim(case: Poll) {
         assert!(timeout(Duration::from_millis(1500), &mut poll)
             .await
             .is_err());
+        if matches!(case, Poll::LowMemory) {
+            // Approval released the lease. The same heartbeat now explains the wait.
+            check_memory(
+                &node,
+                "waiting",
+                "waiting",
+                BOTH,
+                Some(("insufficient_memory", 1836)),
+            )
+            .await;
+        }
         advertise(worker, &mixed_capacity()).await;
     }
     let reply = timeout(Duration::from_secs(5), poll)

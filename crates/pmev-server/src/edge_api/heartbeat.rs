@@ -116,6 +116,17 @@ fn effective_capacity_kinds(
     (kinds.into_iter().map(str::to_owned).collect(), l1_draft)
 }
 
+impl Edge {
+    pub(super) fn minimum_trust_root_version(&self) -> Option<u64> {
+        let current = self.packs.as_ref()?.trust_root_version();
+        Some(
+            self.config
+                .min_trust_root_version
+                .map_or(current, |floor| current.max(floor)),
+        )
+    }
+}
+
 pub(super) async fn heartbeat(
     State(edge): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -161,6 +172,7 @@ pub(super) async fn heartbeat(
     let probation_member = !central && edge.config.draft_probation_for(&caller.identity.member_id);
     let reported_trust_root = request.trust_root_version;
     let heartbeat_free_ram_mb = request.free_ram_mb;
+    let heartbeat_slots_free = request.sandbox_slots_free;
     let p2p_src_ip = p2p_source_ip(peer.ip(), &headers, &edge.config.trusted_proxies);
     let p2p_status = request.p2p.clone();
     let Identity {
@@ -172,17 +184,9 @@ pub(super) async fn heartbeat(
     if trusted {
         edge.metrics.node_toolchains(&worker_id, None);
     }
-    let (min_trust_root_version, trust_root_base_url) = match &edge.packs {
-        Some(packs) => {
-            let current = packs.trust_root_version();
-            let min_ver = edge
-                .config
-                .min_trust_root_version
-                .map_or(current, |floor| current.max(floor));
-            (Some(min_ver), edge.config.trust_root_base_url.clone())
-        }
-        None => (None, None),
-    };
+    let min_trust_root_version = edge.minimum_trust_root_version();
+    let trust_root_base_url =
+        min_trust_root_version.and_then(|_| edge.config.trust_root_base_url.clone());
     if let Some(min_ver) = min_trust_root_version {
         let outdated = reported_trust_root.is_none_or(|version| version < min_ver);
         edge.metrics.trust_root_status(&worker_id, outdated);
@@ -263,7 +267,7 @@ pub(super) async fn heartbeat(
         // Publish the DB-confirmed release and the fresh offer together.
         capacities.lift_center_draining(&capacity_worker_id);
         if let Some(report) = capacity_report {
-            capacities.report_for_worker(
+            let evidence = capacities.report_for_worker(
                 &capacity_worker_id,
                 report,
                 capacity_kinds,
@@ -274,6 +278,8 @@ pub(super) async fn heartbeat(
                 Some(heartbeat_free_ram_mb),
                 now,
             );
+            evidence.heartbeat_slots_free = Some(heartbeat_slots_free);
+            evidence.trust_root_version = reported_trust_root;
             if let Some((member, limit)) = reviewer_mb {
                 capacities.reviewer_offer(&capacity_worker_id, member, limit);
             }
