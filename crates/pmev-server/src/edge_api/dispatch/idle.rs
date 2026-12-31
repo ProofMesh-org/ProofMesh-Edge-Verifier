@@ -15,6 +15,12 @@ pub(super) struct Turns {
 }
 
 impl Turns {
+    pub(super) fn due(&self, member: &str, now: u64) -> bool {
+        self.members
+            .get(member)
+            .is_none_or(|at| now.saturating_sub(*at) >= INTERVAL_MS)
+    }
+
     pub(super) fn sweep(&mut self, now: u64) {
         for turns in [&mut self.members, &mut self.devices] {
             turns.retain(|_, at| now.saturating_sub(*at) <= ONLINE_WINDOW_MS);
@@ -40,8 +46,8 @@ impl Queue {
             if !Arc::ptr_eq(demand, &w.demand) || w.reply.is_closed() || !w.poll.current() {
                 continue;
             }
-            let last = self.idle.members.get(member).copied();
-            if last.is_none_or(|at| now.saturating_sub(at) >= INTERVAL_MS) {
+            if self.idle.due(member, now) {
+                let last = self.idle.members.get(member).copied();
                 turns.push((last, self.idle.devices.get(id).copied(), id, member));
             }
         }

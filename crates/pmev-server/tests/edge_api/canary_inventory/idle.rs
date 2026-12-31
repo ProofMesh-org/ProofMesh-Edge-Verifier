@@ -201,3 +201,23 @@ async fn idle_false_pass_is_quarantined_and_never_becomes_a_receipt() {
         .unwrap()
         .is_none_or(|r| r.view.signed.is_none()));
 }
+
+#[tokio::test]
+async fn draft_timer_cannot_starve_a_waiting_formal_only_poll() {
+    let rig = rig_with(EdgeHooks::default(), |c| {
+        c.draft_probation = true;
+        c.idle_formal_probation = true;
+    })
+    .await;
+    common::register(&rig.store, "independent");
+    seed_signed(&rig, &signer(&rig.dir), distinct_job(41), "independent");
+    stock(&rig, 1).await;
+    let node = rig.node(1).await;
+    // A poll can arrive between draft batches. It must remain eligible
+    // on the next batch even when it is no longer a fresh business poll.
+    let answer = node.claim_for(5, "lean4:l1").await;
+    assert_eq!(answer.0, 200, "idle formal poll starved by draft timer");
+    let lease = lease_of(&ClaimAssignment::decode(&answer.1).unwrap());
+    assert!(rig.behind(&lease).1);
+    assert!(rig.rendered().contains("pmev_idle_formal_leases_total 1\n"));
+}

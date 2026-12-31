@@ -402,14 +402,24 @@ impl Dispatcher {
                 queue.turns.sweep(now);
                 queue.idle.sweep(now);
             }
+            // A full business scan may fall between two draft batches.
+            // Include due idle polls on the batch timer as well, or a poll
+            // whose fresh business attempt just missed it can wait forever.
+            let queue = &mut *queue;
+            let idle = &queue.idle;
             queue.waiting.retain(|worker, waiter| {
                 if waiter.reply.is_closed() {
                     return false;
                 }
-                if everyone || waiter.fresh {
+                let idle_due = probing
+                    && waiter
+                        .idle_member
+                        .as_deref()
+                        .is_some_and(|m| idle.due(m, now));
+                if everyone || waiter.fresh || idle_due {
                     waiter.fresh = false;
                     if !waiter.demand.filters.is_empty() {
-                        idle_requested |= waiter.idle_member.is_some();
+                        idle_requested |= idle_due;
                         open.insert(worker.clone(), waiter.demand.clone());
                     }
                 }
@@ -445,7 +455,7 @@ impl Dispatcher {
             }
         }
         batch.retain(|d| d.filters.is_empty() || open.contains_key(&d.worker_id));
-        if probing && idle_requested && !open.is_empty() {
+        if idle_requested && !open.is_empty() {
             self.lock().add_idle(&open, &mut batch, now_ms());
         }
         batch
