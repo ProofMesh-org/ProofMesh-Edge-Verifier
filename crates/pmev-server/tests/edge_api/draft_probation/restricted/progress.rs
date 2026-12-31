@@ -56,6 +56,75 @@ async fn identity_progress_requires_live_capacity_and_formal_offer() {
 }
 
 #[tokio::test]
+async fn the_last_slot_stays_busy_from_reservation_to_lease() {
+    let (rig, _) = pilot().await;
+    let node = rig.stranger(1, "draft_verifier");
+    let grant = qualify_formal(&node).await;
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    check_status(&node, "ready", "ready", BOTH).await;
+
+    let id = public_id("reserved");
+    assert!(matches!(
+        admit(&rig, &grant, &id, "author"),
+        Admission::Accepted(_)
+    ));
+    let held = rig.store.reservations(now_ms()).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held.values().next(), Some(&node.worker_id));
+    assert_eq!(rig.store.active_leases(&node.worker_id, now_ms()), Ok(0));
+    for _ in 0..2 {
+        check_status(&node, "waiting", "waiting", BOTH).await;
+    }
+    assert!(matches!(
+        admit(&rig, &grant, &public_id("extra"), "author"),
+        Admission::Refused
+    ));
+    assert_eq!(rig.store.reservations(now_ms()), Ok(held));
+    assert_eq!(rig.behind(&node.begin().await), (id, false));
+    assert!(rig.store.reservations(now_ms()).unwrap().is_empty());
+    assert_eq!(rig.store.active_leases(&node.worker_id, now_ms()), Ok(1));
+    check_status(&node, "waiting", "waiting", BOTH).await;
+}
+
+#[tokio::test]
+async fn a_formal_reservation_leaves_only_the_spare_draft_slot() {
+    let (rig, _) = pilot().await;
+    let node = rig.stranger(1, "draft_verifier");
+    let grant = qualify_formal(&node).await;
+    let two = CapacityReport {
+        configured_slots: 2,
+        effective_slots: 2,
+        available_slots: 2,
+        ..mixed_capacity()
+    };
+    advertise(&node, &two).await;
+    assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+    check_status(&node, "ready", "ready", BOTH).await;
+    let id = public_id("one-of-two");
+    assert!(matches!(
+        admit_with_slots(&rig, &grant, &id, "author", now_ms(), 30_000, 2),
+        Admission::Accepted(_)
+    ));
+    check_status(&node, "ready", "waiting", BOTH).await;
+
+    // A pending reservation cannot be the job already running at heartbeat time.
+    let busy = CapacityReport {
+        active_slots: 1,
+        available_slots: 1,
+        ..two.clone()
+    };
+    advertise(&node, &busy).await;
+    assert_eq!(rig.store.active_leases(&node.worker_id, now_ms()), Ok(0));
+    assert_eq!(rig.store.reservations(now_ms()).unwrap().len(), 1);
+    check_status(&node, "waiting", "waiting", BOTH).await;
+    advertise(&node, &two).await;
+    check_status(&node, "ready", "waiting", BOTH).await;
+    assert_eq!(rig.behind(&node.begin().await), (id, false));
+    assert!(rig.store.reservations(now_ms()).unwrap().is_empty());
+    check_status(&node, "ready", "waiting", BOTH).await;
+}
+
+#[tokio::test]
 async fn progress_after_reviewer_check_uses_the_current_grant() {
     let revocation = Revocation::default();
     let (rig, _) = pilot_with_review(

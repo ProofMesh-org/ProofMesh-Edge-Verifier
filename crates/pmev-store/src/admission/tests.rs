@@ -119,6 +119,42 @@ fn draft_and_formal_compete_for_one_physical_slot() {
     assert_eq!(stats.draft.queued + stats.formal.queued, 1);
 }
 
+fn held_slots(store: &Store, worker: &str, now: u64) -> (u64, bool) {
+    let s = store.qualification_snapshot(worker, now).unwrap();
+    assert_eq!(s.active_leases, 0);
+    assert!(s.formal_eligible);
+    (s.reserved_slots, s.member_formal_reserved)
+}
+
+#[test]
+fn draft_reservations_count_only_on_their_own_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    add(&store, "device", "Alice");
+    add(&store, "other", "ALICE");
+    store.bind_pool("pool").unwrap();
+    for id in ["draft-1", "draft-2"] {
+        let decision = store
+            .admit_lean(
+                task(id, false),
+                "pool".into(),
+                false,
+                || 100,
+                |w, _| {
+                    (w.worker_id == "device").then_some(SlotOffer {
+                        free: 2,
+                        expires_ms: 10_000,
+                        permit: None,
+                    })
+                },
+            )
+            .unwrap();
+        assert!(matches!(decision, Admission::Accepted(_)));
+    }
+    assert_eq!(held_slots(&store, "device", 100), (2, false));
+    assert_eq!(held_slots(&store, "other", 100), (0, false));
+}
+
 #[test]
 fn same_member_has_one_formal_slot_across_devices_and_lease_conversion() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,11 +163,20 @@ fn same_member_has_one_formal_slot_across_devices_and_lease_conversion() {
     store.bind_pool("pool").unwrap();
     let p = add(&store, "device", "Alice");
     let sibling = add(&store, "other", "ALICE");
+    add(&store, "outsider", "Bob");
     let id = format!("pmformal-{}", "2".repeat(64));
     let Admission::Accepted(ack) = reserve(&store, &id, p.clone(), true) else {
         panic!()
     };
     let seq = ack.enqueue_seq.unwrap() as i64;
+    // Reading at or past expiry must not delete the row, even if time rolls back.
+    for now in [9_999, 10_000, 10_001, 9_999] {
+        let live = now < 10_000;
+        assert_eq!(held_slots(&store, "device", now), (u64::from(live), live));
+        assert_eq!(held_slots(&store, "other", now), (0, live));
+        assert_eq!(held_slots(&store, "outsider", now), (0, false));
+        assert_eq!(admission_counts(&store), (1, 1, 1));
+    }
     assert!(store.public_l1_request("L1", &id).unwrap());
     assert_eq!(
         store.public_l1_jobs(&[seq, seq + 1]).unwrap(),
@@ -157,6 +202,13 @@ fn same_member_has_one_formal_slot_across_devices_and_lease_conversion() {
         .unwrap();
     assert_eq!(claimed.lease.worker_id, "device");
     assert!(store.reservations(100).unwrap().is_empty());
+    for (worker, active) in [("device", 1), ("other", 0)] {
+        let s = store.qualification_snapshot(worker, 100).unwrap();
+        assert_eq!((s.active_leases, s.reserved_slots), (active, 0));
+        assert!(!s.member_formal_reserved);
+        assert!(!s.formal_eligible);
+    }
+    assert_eq!(held_slots(&store, "outsider", 100), (0, false));
     assert!(matches!(other(4), Admission::Refused));
     assert!(matches!(
         reserve(&store, "draft", sibling.clone(), false),

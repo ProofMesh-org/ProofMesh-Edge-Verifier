@@ -158,6 +158,35 @@ pub(crate) fn reservations(conn: &Connection, now: i64) -> Result<Reservations> 
     Ok(held)
 }
 
+/// Read this device's held slots and its member's public L1 reservation
+/// in the caller's snapshot, without consuming the order's reservation.
+pub(crate) fn reservation_usage(
+    conn: &Connection,
+    worker_id: &str,
+    member_id: Option<&str>,
+    now: i64,
+) -> Result<(u64, bool)> {
+    if !enabled(conn)? {
+        return Ok((0, false));
+    }
+    let Some(member_id) = member_id else {
+        return Ok((0, false));
+    };
+    let (slots, formal): (i64, bool) = conn
+        .prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM admission_reservations
+                     WHERE worker_id=?1 AND expires_ms>?3),
+                    EXISTS(SELECT 1 FROM admission_reservations
+                           WHERE public_l1=1 AND member_id=?2 AND expires_ms>?3)",
+        )?
+        .query_row(params![worker_id, member_id, now], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let slots = u64::try_from(slots)
+        .map_err(|_| StoreError::DatabaseCorrupt("negative reservation count".into()))?;
+    Ok((slots, formal))
+}
+
 pub struct SlotOffer {
     /// Available in addition to the active leases passed to the callback.
     /// The writer still subtracts all unconverted reservations.

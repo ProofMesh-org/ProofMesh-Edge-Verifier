@@ -65,6 +65,8 @@ pub(super) async fn me(
             record,
             pending,
             active_leases,
+            reserved_slots,
+            member_formal_reserved,
             formal_eligible,
             draft,
             formal,
@@ -95,7 +97,8 @@ pub(super) async fn me(
                 && cap.probation_member
                 && record.as_ref().is_some_and(|r| {
                     now.saturating_sub(r.last_seen_at_ms) <= ONLINE_WINDOW_MS
-                        && cap.available(u64::from(active_leases), r.profile.cpu_logical_cores) > 0
+                        && cap.available(u64::from(active_leases), r.profile.cpu_logical_cores)
+                            > reserved_slots
                         && heartbeat_budget_mb(cap, r.profile.total_ram_mb).is_some_and(|mb| {
                             mb.min(r.profile.sandbox_cap_ram_mb)
                                 .min(r.profile.memory_tier.sandbox_ram_mb())
@@ -145,6 +148,7 @@ pub(super) async fn me(
                 && reviewer_ready
                 && permit.expires_at_ms > now
                 && formal_eligible
+                && !member_formal_reserved
             {
                 Ready
             } else {

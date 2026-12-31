@@ -65,6 +65,12 @@ pub struct QualificationSnapshot {
     pub record: Option<WorkerRecord>,
     pub pending: bool,
     pub active_leases: u32,
+    /// Unexpired reservations on this worker, separate from active leases.
+    pub reserved_slots: u64,
+    /// A public L1 reservation on any device of the registered member.
+    pub member_formal_reserved: bool,
+    /// An unreleased formal lease blocks eligibility. A reservation alone
+    /// does not, so the worker can still claim its reserved job.
     pub formal_eligible: bool,
     pub draft: DraftProgress,
     pub formal: Option<(FormalPermit, FormalProgress)>,
@@ -218,7 +224,7 @@ impl Store {
         self.read(|conn| find_worker(conn, worker_id))
     }
 
-    /// Observe the worker, pending draft probe and both exams in one read transaction.
+    /// Read registration, exams, leases and reservations in one transaction.
     pub fn qualification_snapshot(
         &self,
         worker_id: &str,
@@ -226,8 +232,11 @@ impl Store {
     ) -> Result<QualificationSnapshot> {
         let now = int(now_ms)?;
         self.read(|conn| {
-            // A concurrent grant change or completed job must not mix the
-            // previous exam record with eligibility from a different read.
+            // A reservation converted to a lease must be counted only once.
+            let record = find_worker(conn, worker_id)?;
+            let member_id = record.as_ref().map(|w| w.profile.member_id.as_str());
+            let (reserved_slots, member_formal_reserved) =
+                crate::admission::reservation_usage(conn, worker_id, member_id, now)?;
             let formal = formal_repo::current_progress(conn, worker_id, now)?;
             let formal_eligible = match formal.as_ref() {
                 Some((permit, exam)) if exam.negative > 0 => {
@@ -236,10 +245,12 @@ impl Store {
                 _ => false,
             };
             Ok(QualificationSnapshot {
-                record: find_worker(conn, worker_id)?,
+                record,
                 pending: canary_repo::pending_draft_probe(conn, worker_id)?,
                 draft: DraftProgress::load(conn, worker_id)?,
                 active_leases: active_lease_count(conn, worker_id, now)?,
+                reserved_slots,
+                member_formal_reserved,
                 formal_eligible,
                 formal,
             })
