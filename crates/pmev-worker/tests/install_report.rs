@@ -9,6 +9,9 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
+#[path = "install_report/wsl.rs"]
+mod wsl;
+
 const WORKER: &str = r#"#!/bin/sh
 echo "$*" >>"$HOME/worker.log"
 echo "pmev-worker 1.0.0-no-leak self-check ok"
@@ -36,23 +39,19 @@ enum Scenario {
     ReadOnlyUnit,
 }
 
-fn install(case: Scenario) {
-    let no_service = matches!(case, Scenario::MissingConfig);
-    let preserve = matches!(case, Scenario::Reinstall);
-    let restart = if matches!(case, Scenario::RestartFailure) {
-        42
-    } else {
-        0
-    };
+fn user_controllers() -> String {
+    let uid = rustix::process::geteuid().as_raw();
+    format!("sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers")
+}
+
+fn sandbox() -> tempfile::TempDir {
     let temp = tempfile::Builder::new()
         .prefix("no-leak $")
         .tempdir()
         .unwrap();
     let home = temp.path();
-    let uid = rustix::process::geteuid().as_raw();
-    let cgroup = format!("sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
     fixture(home, "sys/fs/cgroup/cgroup.controllers", "memory pids");
-    fixture(home, &format!("{cgroup}/cgroup.controllers"), "memory pids");
+    fixture(home, &user_controllers(), "memory pids");
     fixture(home, "sys/kernel/security/lsm", "landlock");
     fixture(home, "proc/pressure/memory", "some avg10=0.00");
     fixture(home, "proc/version", "Linux");
@@ -77,8 +76,42 @@ fn install(case: Scenario) {
     let script = include_str!("../../../deploy/scripts/install_home_worker.sh")
         .replace("\r\n", "\n")
         .replace("/proc/", "./proc/")
-        .replace("/sys/", "./sys/");
+        .replace("/sys/", "./sys/")
+        .replace("/run/user/", "./run/user/");
     fixture(home, "install.sh", &script);
+    temp
+}
+
+fn installer(home: &Path) -> Command {
+    // 避免重试逻辑回归时，测试自身也无限等待。
+    let mut cmd = Command::new(home.join("bin/timeout"));
+    cmd.args(["20", "/bin/bash"])
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::join_paths([home.join("bin")]).unwrap())
+        .arg("install.sh");
+    cmd
+}
+
+fn local_install(home: &Path) -> Command {
+    let mut cmd = installer(home);
+    cmd.args(["--file", "candidate", "--sha256"])
+        .arg(hex::encode(Sha256::digest(WORKER.as_bytes())));
+    cmd
+}
+
+fn install(case: Scenario) {
+    let no_service = matches!(case, Scenario::MissingConfig);
+    let preserve = matches!(case, Scenario::Reinstall);
+    let restart = if matches!(case, Scenario::RestartFailure) {
+        42
+    } else {
+        0
+    };
+    let temp = sandbox();
+    let home = temp.path();
+    let uid = rustix::process::geteuid().as_raw();
     let unit = home.join(".config/systemd/user/pmev-worker.service");
     let protected = home.join("keep-original");
     if matches!(case, Scenario::LinkedUnit) {
@@ -103,14 +136,8 @@ fn install(case: Scenario) {
             );
         }
     }
-    let mut cmd = Command::new("/bin/bash");
-    cmd.current_dir(home)
-        .env_clear()
-        .env("HOME", home)
-        .env("PATH", std::env::join_paths([bin]).unwrap())
-        .env("RESTART", restart.to_string())
-        .args(["install.sh", "--file", "candidate", "--sha256"])
-        .arg(hex::encode(Sha256::digest(WORKER.as_bytes())));
+    let mut cmd = local_install(home);
+    cmd.env("RESTART", restart.to_string());
     if no_service {
         cmd.arg("--no-service");
     } else {
