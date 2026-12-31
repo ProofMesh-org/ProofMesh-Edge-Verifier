@@ -11,7 +11,9 @@ use crate::{
     job_repo::{insert_job, prepare_job},
     payload::MAX_PAYLOAD_BYTES,
 };
+use pmev_contract::edge_v2::MemoryClass;
 use pmev_contract::pm_v1::{is_valid_identifier, LeanPayload, DRAFT_CAPABILITY};
+use pmev_contract::tier::HOME_LEAF_ESTIMATE_MB;
 use rusqlite::{params, OptionalExtension};
 
 /// The record repeats the source, so allow for it and some metadata.
@@ -23,6 +25,18 @@ struct Target<'a> {
     cap: u32,
     restricted: bool,
     class: Option<pmev_contract::edge_v2::MemoryClass>,
+}
+
+pub(crate) fn memory_predicate(class: Option<MemoryClass>) -> String {
+    let split = format!(
+        "j.min_memory_tier=1 AND j.est_peak_ram_mb <= {HOME_LEAF_ESTIMATE_MB}
+                         AND j.infra_oom_escalations=0"
+    );
+    match class {
+        Some(MemoryClass::Split) => split,
+        Some(MemoryClass::Whole) => format!("NOT ({split})"),
+        None => "1".into(),
+    }
 }
 
 const SIGNED_PASS: &str = "j.state IN ('completed', 'exhausted') AND j.state = 'completed'

@@ -18,6 +18,7 @@ use rusqlite::params;
 
 enum Mode {
     Ordinary,
+    IdleFormal(Option<pmev_contract::edge_v2::MemoryClass>, String),
     DraftProbe(DraftProgress),
     Restricted(FormalBinding, Option<String>),
     Reviewer(Reviewer),
@@ -45,6 +46,20 @@ impl Store {
             return Ok(None);
         }
         self.claim_filtered(filter, effective_slots, now_ms, Mode::Ordinary)
+    }
+
+    /// A named, confirmed formal question may occupy an idle node only.
+    /// Recheck the actual sample, exposure, probation, reservations and
+    /// zero other live leases under the same writer as the assignment.
+    pub fn claim_idle_formal(
+        &self,
+        filter: ClaimFilter,
+        class: Option<pmev_contract::edge_v2::MemoryClass>,
+        canary_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ClaimedJob>> {
+        super::idle::validate(&filter, true)?;
+        self.claim_filtered(filter, 1, now_ms, Mode::IdleFormal(class, canary_id.into()))
     }
 
     /// The host recognizes one configured center worker for a pilot rerun.
@@ -197,6 +212,9 @@ impl Store {
             }
             let (sample, formal, reviewer, replaced) = match &mode {
                 Mode::Ordinary => (None, None, Reviewer::None, None),
+                Mode::IdleFormal(class, _) => {
+                    (Some(Probe::Idle(*class)), None, Reviewer::None, None)
+                }
                 Mode::Reviewer(reviewer) => (None, None, *reviewer, None),
                 Mode::DraftProbe(p) => (Some(Probe::Draft(p)), None, Reviewer::None, None),
                 Mode::Restricted(f, origin) => {
@@ -225,6 +243,16 @@ impl Store {
             else {
                 return Ok(None);
             };
+            if let Mode::IdleFormal(_, id) = &mode {
+                if !conn
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM canaries WHERE job_id=?1 AND canary_id=?2)",
+                    )?
+                    .query_row(params![found.job_id, id], |r| r.get::<_, bool>(0))?
+                {
+                    return Ok(None);
+                }
+            }
             if !formal_repo::can_claim(
                 conn,
                 &filter,
@@ -235,6 +263,10 @@ impl Store {
                 now,
             )? {
                 return Ok(None);
+            }
+            if matches!(mode, Mode::IdleFormal(..)) {
+                conn.prepare_cached("UPDATE workers SET canary_due=1 WHERE worker_id=?1")?
+                    .execute([&filter.worker_id])?;
             }
             if reserve {
                 // probe_sql required this worker or an unassigned sample.

@@ -24,6 +24,8 @@ pub struct EdgeConfig {
     pub bind: SocketAddr,
     /// Candidate computation only. Never upgrades a member to trusted verifier.
     pub formal_compute: bool,
+    /// Opt-in because an otherwise empty pool can reveal an exam by timing.
+    pub idle_formal_probation: bool,
     /// Exact Host-configured device for independent pilot reruns.
     pub formal_reviewer_worker: Option<String>,
     /// Keep the original callback available to recover already frozen decisions.
@@ -191,6 +193,7 @@ impl EdgeConfig {
         Ok(Some(Self {
             bind,
             formal_compute: env.flag("PM_VERIFY_EDGE_FORMAL_COMPUTE")?,
+            idle_formal_probation: env.flag("PM_VERIFY_EDGE_IDLE_FORMAL_PROBATION")?,
             formal_reviewer_worker,
             formal_callback: None,
             draft_probation: env.flag("PM_VERIFY_EDGE_DRAFT_PROBATION")?,

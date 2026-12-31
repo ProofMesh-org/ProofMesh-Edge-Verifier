@@ -105,6 +105,7 @@ fn enter_with_permissions(
         Waiter {
             poll,
             probe: Some(probe),
+            idle_member: None,
             demand,
             fresh: true,
             reply,
@@ -302,4 +303,51 @@ fn one_turn_per_member_and_a_refill_preserves_original_order() {
             2_011 + crate::internal_api::ONLINE_WINDOW_MS
         )
         .is_empty());
+}
+
+#[test]
+fn idle_turns_are_per_member_bounded_and_ignore_stale_polls() {
+    let mut q = Queue::default();
+    let mut receivers = Vec::new();
+    for id in 1..=8 {
+        let member = if id <= 2 {
+            String::from("same")
+        } else {
+            format!("m-{id}")
+        };
+        receivers.push(enter_with_permissions(
+            &mut q,
+            id,
+            &member,
+            DraftProgress::default(),
+            1_000,
+            true,
+        ));
+        let w = q.waiting.get_mut(&format!("draft-{id:012x}")).unwrap();
+        w.probe = None;
+        w.idle_member = Some(member);
+    }
+    let open = q
+        .waiting
+        .iter()
+        .map(|(id, w)| (id.clone(), w.demand.clone()))
+        .collect();
+    drop(receivers.pop());
+    q.begin("draft-000000000007");
+    let mut run = |now| {
+        let mut batch = vec![];
+        q.add_idle(&open, &mut batch, now);
+        batch
+            .into_iter()
+            .map(|d| d.worker_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = run(2_000);
+    assert_eq!(first.len(), 4);
+    assert!(first.contains(&"draft-000000000001".into()));
+    assert_eq!(run(2_001), ["draft-000000000006"]);
+    assert!(run(6_999).is_empty());
+    let next = run(7_000);
+    assert!(next.contains(&"draft-000000000002".into()));
+    assert!(!next.contains(&"draft-000000000001".into()));
 }

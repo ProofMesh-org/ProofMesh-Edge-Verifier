@@ -43,6 +43,22 @@ fn dispatch_reads_one_ordered_index_range() {
 }
 
 #[test]
+fn idle_probation_visits_stock_instead_of_historical_business_jobs() {
+    let conn = migrated_memory();
+    let p = plan(&conn, &super::claim::idle::sql(None));
+    assert!(p.contains("SEARCH j USING INTEGER PRIMARY KEY"), "{p}");
+    assert!(p.contains("idx_canaries_worker (worker_id=?)"), "{p}");
+    assert!(
+        p.contains("idx_jobs_work (project_id=? AND work_id=?)"),
+        "{p}"
+    );
+    assert!(
+        !p.contains("SCAN j\n") && !p.contains("SCAN canaries"),
+        "{p}"
+    );
+}
+
+#[test]
 fn waiting_jobs_are_read_in_index_order() {
     let conn = migrated_memory();
     for (range, seek) in [

@@ -1,6 +1,8 @@
 //! The real edge listener and SQLite store, with a deterministic central checker.
 use super::*;
 
+mod idle;
+
 async fn inventory(rig: &Rig, reason: &str, ready: usize) {
     let status = format!(r#"pmev_canary_stock_status{{lane="L1",reason="{reason}"}} 1"#);
     rig.eventually(&status, |rig| {

@@ -38,7 +38,7 @@ impl Dispatcher {
             .await
             .is_err()
         {
-            tracing::warn!("draft probe batch deferred");
+            tracing::warn!("assessment batch deferred");
         }
         Instant::now()
     }
@@ -67,15 +67,15 @@ impl Dispatcher {
             let Some(w) = queue.take(demand) else { return };
             (w, queue.turns.version())
         };
-        let Some(probe) = waiter.probe.as_ref() else {
-            self.lock().restore(waiter);
-            return;
-        };
         let attempt = self.business_waiting(demand).and_then(|busy| {
             if busy || !waiter.poll.current() || waiter.reply.is_closed() {
                 Ok(Attempt::Wait)
-            } else {
+            } else if let Some(probe) = &waiter.probe {
                 self.canaries.try_probe(probe)
+            } else if let Some(member) = &waiter.idle_member {
+                self.canaries.try_idle_formal(demand, member)
+            } else {
+                Ok(Attempt::Wait)
             }
         });
         // A mixed worker might have gained real work during the write.
@@ -84,7 +84,8 @@ impl Dispatcher {
         let mut missing = false;
         match attempt {
             Ok(Attempt::Claimed(job)) => {
-                let claimed = self.offer(*job);
+                let mut claimed = self.offer(*job);
+                claimed.idle_formal = waiter.idle_member.is_some();
                 if matches!(self.business_waiting(demand), Ok(false)) {
                     offer = Some(claimed);
                 }
@@ -92,7 +93,7 @@ impl Dispatcher {
             Ok(Attempt::Recheck) => return,
             Ok(Attempt::OutOfStock) => missing = true,
             Ok(Attempt::Wait) => {}
-            Err(_) => tracing::warn!("draft probe claim deferred"),
+            Err(_) => tracing::warn!("assessment claim deferred"),
         }
         let mut queue = self.lock();
         if !waiter.poll.current() || waiter.reply.is_closed() {
@@ -104,10 +105,12 @@ impl Dispatcher {
             drop(waiter.reply.send(offer));
             return;
         }
-        if missing {
-            queue.turns.missing(worker, version, now);
-        } else {
-            queue.turns.defer(worker, now);
+        if waiter.probe.is_some() {
+            if missing {
+                queue.turns.missing(worker, version, now);
+            } else {
+                queue.turns.defer(worker, now);
+            }
         }
         // While taken, this waiter could miss a business wake. Recheck it
         // without making any unrelated poll query the store.

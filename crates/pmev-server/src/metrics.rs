@@ -48,6 +48,8 @@ pub struct Metrics {
     pub(crate) r2_upload_bytes: Counter,
     pub(crate) r2_upload_errors: Counter,
     pub canaries_caught: Counter,
+    pub(crate) idle_formal_leases: Counter,
+    pub(crate) idle_formal_no_sample: Counter,
     pub(crate) draft_probes_assigned: Counter,
     pub(crate) edge_claims_queued: Counter,
     pub(crate) draft_probes_promoted: Counter,

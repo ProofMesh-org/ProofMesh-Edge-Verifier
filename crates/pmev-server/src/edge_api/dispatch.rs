@@ -1,8 +1,9 @@
 //! Matches waiting long polls with jobs.
 //!
-//! A single business planner, with at most one background batch of draft probes.
+//! A single business planner, with at most one bounded background batch of exams.
 //! The scheduler says who gets what; the store has the last word.
 
+mod idle;
 mod probes;
 mod restricted;
 mod rotation;
@@ -70,6 +71,7 @@ impl Demand {
 /// the lease back, so a vanished client delays nothing.
 pub struct Offer {
     pub claimed: ClaimedJob,
+    pub(super) idle_formal: bool,
     store: Store,
     gate: BlockingGate,
     wake: Arc<Notify>,
@@ -135,6 +137,7 @@ impl Drop for Offer {
 struct Waiter {
     poll: Poll,
     probe: Option<Probe>,
+    idle_member: Option<String>,
     demand: Arc<Demand>,
     /// Not tried yet.
     fresh: bool,
@@ -158,6 +161,7 @@ struct Queue {
     polls: HashMap<String, Weak<AtomicBool>>,
     waiting: HashMap<String, Waiter>,
     turns: Rotation,
+    idle: idle::Turns,
 }
 
 impl Queue {
@@ -308,6 +312,7 @@ impl Dispatcher {
         metrics: &crate::metrics::Metrics,
         demand: Arc<Demand>,
         mut probe: Option<Probe>,
+        idle_member: Option<&str>,
         end_wait: impl std::future::Future<Output = ()>,
     ) -> Option<Offer> {
         let (reply, mut offer) = oneshot::channel();
@@ -324,6 +329,7 @@ impl Dispatcher {
                 Waiter {
                     poll: poll.clone(),
                     probe,
+                    idle_member: idle_member.map(str::to_ascii_lowercase),
                     demand,
                     fresh: true,
                     reply,
@@ -358,11 +364,11 @@ impl Dispatcher {
                 woken.as_mut().enable();
             }
             let enabled = self.canaries.draft_enabled();
-            let due = enabled && background.is_empty() && Instant::now() >= next_batch;
+            let due = background.is_empty() && Instant::now() >= next_batch;
             let batch = self.pass(everyone, due).await;
             if !batch.is_empty() {
                 background.spawn(self.clone().pass_probes(batch));
-            } else if due {
+            } else if enabled && due {
                 next_batch = Instant::now() + PROBE_INTERVAL;
             }
             everyone = tokio::select! {
@@ -387,12 +393,14 @@ impl Dispatcher {
         // Take one snapshot. A poll arriving during placement has neither
         // participated in business matching nor earned a probe this pass.
         let mut open = HashMap::new();
+        let mut idle_requested = false;
         let mut batch = {
             let mut queue = self.lock();
             let now = now_ms();
             if everyone {
                 queue.polls.retain(|_, token| token.strong_count() > 0);
                 queue.turns.sweep(now);
+                queue.idle.sweep(now);
             }
             queue.waiting.retain(|worker, waiter| {
                 if waiter.reply.is_closed() {
@@ -401,12 +409,13 @@ impl Dispatcher {
                 if everyone || waiter.fresh {
                     waiter.fresh = false;
                     if !waiter.demand.filters.is_empty() {
+                        idle_requested |= waiter.idle_member.is_some();
                         open.insert(worker.clone(), waiter.demand.clone());
                     }
                 }
                 true
             });
-            if probing {
+            if probing && self.canaries.draft_enabled() {
                 queue.turns.batch(&queue.waiting, now)
             } else {
                 Vec::new()
@@ -431,11 +440,14 @@ impl Dispatcher {
                         queue.defer_mixed(d, now);
                     }
                     batch.retain(|d| d.filters.is_empty());
-                    break;
+                    return batch;
                 }
             }
         }
         batch.retain(|d| d.filters.is_empty() || open.contains_key(&d.worker_id));
+        if probing && idle_requested && !open.is_empty() {
+            self.lock().add_idle(&open, &mut batch, now_ms());
+        }
         batch
     }
 
@@ -498,6 +510,7 @@ impl Dispatcher {
     fn offer(&self, claimed: ClaimedJob) -> Offer {
         Offer {
             claimed,
+            idle_formal: false,
             store: self.store.clone(),
             gate: self.gate.clone(),
             wake: self.wake.clone(),
