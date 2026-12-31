@@ -16,6 +16,9 @@ use url::{Host, Url};
 
 use crate::config::Token;
 
+mod claim_id;
+mod withdrawal;
+
 mod control;
 pub(crate) mod device;
 mod r2;
@@ -166,6 +169,7 @@ impl Read for Abortable<'_> {
 struct Reply {
     body: Vec<u8>,
     status: u16,
+    accepts_claim_withdraw: bool,
     server_ms: Option<u64>,
     at: Instant,
     r2_upload: bool,
@@ -193,6 +197,7 @@ pub struct EdgeClient {
     /// Split-Plane Control Agent: dedicated to heartbeat/claim/start/renew/decline
     /// so slow WAN `.kproof` uploads never cause HOL starvation on 10s renew deadlines.
     control_agent: ureq::Agent,
+    claim_ids: Arc<claim_id::ClaimIds>,
     /// Data agent for submissions, certificate chunks and direct-upload metadata.
     data_agent: ureq::Agent,
     /// 本机显式固定的 R2 源。独立的连接池只接触对象存储。
@@ -278,6 +283,7 @@ impl EdgeClient {
         let (base, loopback) = Self::endpoint(server_url)?;
         Ok(Self {
             control_agent: Self::agent(loopback),
+            claim_ids: Arc::default(),
             data_agent: Self::agent(loopback),
             r2: None,
             accepts_kproof_z2: Arc::new(AtomicBool::new(false)),

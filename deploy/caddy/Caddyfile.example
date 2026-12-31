@@ -97,7 +97,8 @@ edge.example.org {
 
 	@edge {
 		method POST
-		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/start /edge/v2/renew /edge/v2/decline /edge/v2/me
+		# claim/withdraw 由中心鉴权，仅撤回当前尚未交付的一轮领单。
+		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/claim/withdraw /edge/v2/start /edge/v2/renew /edge/v2/decline /edge/v2/me
 	}
 	handle @edge {
 		request_body {

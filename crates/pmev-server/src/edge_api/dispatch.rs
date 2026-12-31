@@ -4,11 +4,14 @@
 //! The scheduler says who gets what; the store has the last word.
 
 mod idle;
+mod polls;
 mod probes;
 mod restricted;
 mod rotation;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod withdraw_tests;
 
 use super::canary::{draft::Probe, CanaryDesk};
 use crate::http_util::{stopped, ApiError, BlockingGate};
@@ -16,9 +19,9 @@ use crate::now_ms;
 use crate::scheduling::{Pick, Scheduler, Seeker};
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{ClaimFilter, ClaimedJob, FormalPermit, Postponed, Store, StoreError};
+pub(super) use polls::Poll;
 use rotation::Rotation;
 use std::collections::{hash_map::Entry, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -144,41 +147,15 @@ struct Waiter {
     reply: oneshot::Sender<Offer>,
 }
 
-/// Register immediately after authentication, before the first asynchronous
-/// eligibility check. Even a poll that cannot join the queue replaces its
-/// predecessor. Already delivered leases are independent of this token.
-#[derive(Clone)]
-pub(super) struct Poll(Arc<AtomicBool>);
-
-impl Poll {
-    pub(super) fn current(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
 #[derive(Default)]
 struct Queue {
-    polls: HashMap<String, Weak<AtomicBool>>,
+    polls: HashMap<String, Weak<polls::State>>,
     waiting: HashMap<String, Waiter>,
     turns: Rotation,
     idle: idle::Turns,
 }
 
 impl Queue {
-    fn begin(&mut self, worker: &str) -> Poll {
-        let poll = Poll(Arc::new(AtomicBool::new(true)));
-        if let Some(prior) = self
-            .polls
-            .insert(worker.to_owned(), Arc::downgrade(&poll.0))
-        {
-            if let Some(current) = prior.upgrade() {
-                current.store(false, Ordering::Release);
-            }
-        }
-        self.waiting.remove(worker);
-        poll
-    }
-
     fn take(&mut self, demand: &Arc<Demand>) -> Option<Waiter> {
         if let Entry::Occupied(entry) = self.waiting.entry(demand.worker_id.clone()) {
             let w = entry.get();
@@ -244,10 +221,6 @@ impl Dispatcher {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn begin_poll(&self, worker: &str) -> Poll {
-        self.lock().begin(worker)
-    }
-
     /// A superseded poll may finish authorization late. It must not publish
     /// its stale grant over a newer poll's withdrawal.
     pub(super) fn publish(&self, poll: &Poll, publish: impl FnOnce()) {
@@ -293,6 +266,9 @@ impl Dispatcher {
     pub(super) fn deliver(&self, poll: &Poll, offer: Offer) -> bool {
         let mut queue = self.lock();
         if !poll.current() {
+            return false;
+        }
+        if !queue.handoff(&offer.claimed.lease.worker_id, poll) {
             return false;
         }
         if offer.claimed.job.schedule.canary_kind.is_some()

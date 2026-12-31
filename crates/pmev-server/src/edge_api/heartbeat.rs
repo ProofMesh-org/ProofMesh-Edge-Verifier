@@ -310,6 +310,10 @@ pub(super) async fn heartbeat(
         trust_root_base_url,
     ))?;
     response.headers_mut().insert(
+        header::HeaderName::from_static(pmev_contract::edge_v2::HEADER_ACCEPT_CLAIM_WITHDRAW),
+        HeaderValue::from_static(pmev_contract::edge_v2::ACCEPT_CLAIM_WITHDRAW_VALUE),
+    );
+    response.headers_mut().insert(
         header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
         HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
     );

@@ -17,9 +17,10 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use pmev_contract::edge_v2::{
-    ClaimRequest, MemoryClass, TrustState, ACCEPT_KPROOF_ENCODINGS_VALUE,
-    HEADER_ACCEPT_KPROOF_ENCODING, HEADER_KPROOF_UPLOAD, HEADER_MEMORY_CLASS, HEADER_PRIVATE_PACKS,
-    HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1, PRIVATE_PACKS_R2_GET_V1,
+    is_valid_poll_id, ClaimRequest, ClaimWithdrawRequest, EdgeErrorCode, MemoryClass, TrustState,
+    ACCEPT_KPROOF_ENCODINGS_VALUE, HEADER_ACCEPT_KPROOF_ENCODING, HEADER_CLAIM_ID,
+    HEADER_KPROOF_UPLOAD, HEADER_MEMORY_CLASS, HEADER_PRIVATE_PACKS, HEARTBEAT_INTERVAL_SECS,
+    KPROOF_UPLOAD_R2_PUT_V1, PRIVATE_PACKS_R2_GET_V1,
 };
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{ClaimFilter, Store, StoreError};
@@ -98,6 +99,52 @@ pub(crate) fn formal_limited(
     Ok(Limits::read(store, member_id, false, slots)?.limited())
 }
 
+/// A missing ID is a legacy poll. An ambiguous ID must never replace a live poll.
+fn claim_id(headers: &HeaderMap) -> Result<Option<&str>, EdgeError> {
+    let mut values = headers.get_all(HEADER_CLAIM_ID).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let id = value.to_str().map_err(|_| EdgeError::INVALID)?;
+    if values.next().is_some() || !is_valid_poll_id(id) {
+        return Err(EdgeError::INVALID);
+    }
+    Ok(Some(id))
+}
+
+/// Called only under the dispatcher's queue lock for the matching poll.
+fn clear_formal_offer(edge: &Edge, worker_id: &str) {
+    if edge.config.formal_compute {
+        edge.metrics
+            .capacity_reports()
+            .formal_offer(worker_id, None);
+    }
+}
+
+pub(super) async fn withdraw(
+    State(edge): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, EdgeError> {
+    let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let request: ClaimWithdrawRequest = edge
+        .receive(&caller, body, |m: &ClaimWithdrawRequest| &m.worker_id)
+        .await?;
+    let worker = &caller.identity.worker_id;
+    let withdrawn = edge.dispatcher.withdraw_poll(worker, &request.poll_id, || {
+        clear_formal_offer(&edge, worker)
+    });
+    if !withdrawn {
+        return Err(EdgeError::new(
+            StatusCode::CONFLICT,
+            EdgeErrorCode::InvalidRequest,
+        ));
+    }
+    // Delivery lost the race. Any outstanding Offer still returns asynchronously.
+    Ok(no_content())
+}
+
 pub(super) async fn claim(
     State(edge): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -105,15 +152,15 @@ pub(super) async fn claim(
     body: Body,
 ) -> Result<Response, EdgeError> {
     let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    let poll_id = claim_id(&headers)?;
     let request: ClaimRequest = edge
         .receive(&caller, body, |m: &ClaimRequest| &m.worker_id)
         .await?;
-    let poll = edge.dispatcher.begin_poll(&request.worker_id);
+    let worker = &caller.identity.worker_id;
+    let (poll, registration) = edge
+        .dispatcher
+        .register_poll(worker, poll_id, || clear_formal_offer(&edge, worker));
     let reports = edge.metrics.capacity_reports();
-    if edge.config.formal_compute {
-        edge.dispatcher
-            .publish(&poll, || reports.formal_offer(&request.worker_id, None));
-    }
     if caller.identity.trusted {
         edge.metrics
             .node_toolchains(&caller.identity.worker_id, Some(&request.toolchains));
@@ -262,6 +309,7 @@ pub(super) async fn claim(
         let mut shutdown = edge.shutdown.clone();
         tokio::select! {
             biased;
+            () = poll.cancelled() => {}
             () = stopped(&mut shutdown) => {}
             () = tokio::time::sleep_until(until) => {}
             () = edge.pending_slot(&caller.identity, pending_certs_cap, started, until), if recheck => {}
@@ -271,6 +319,7 @@ pub(super) async fn claim(
     if !has_room || (filters.is_empty() && probe.is_none() && assessment.is_none()) {
         // A formal-only poll at the cap has no place in the dispatch queue.
         end_wait().await;
+        registration.finish_empty();
         return Ok(no_content());
     }
     // Only an existing formal verifier in probation can take a stock exam.
@@ -325,6 +374,7 @@ pub(super) async fn claim(
         {
             offer
         } else {
+            registration.finish_empty();
             return Ok(no_content());
         };
         // The wait may have been long. This applies to every job alike, so the check

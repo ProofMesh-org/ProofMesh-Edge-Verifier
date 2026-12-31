@@ -13,6 +13,16 @@ impl EdgeClient {
         request: &HeartbeatRequest,
         capacity: &CapacityReport,
     ) -> Result<HeartbeatResponse, CallError> {
+        // Local encoding and validation errors must revoke the previous offer too.
+        self.claim_ids
+            .finish_heartbeat(self.send_heartbeat(request, capacity))
+    }
+
+    fn send_heartbeat(
+        &self,
+        request: &HeartbeatRequest,
+        capacity: &CapacityReport,
+    ) -> Result<Reply, CallError> {
         let body = encode(request)?;
         let report = if self.accepts_capacity_report() {
             capacity
@@ -32,7 +42,7 @@ impl EdgeClient {
             bytes: &body,
             abort: &never_abort,
         };
-        let reply = self.post_reader(
+        self.post_reader(
             &self.control_agent,
             PATH_HEARTBEAT,
             "application/json",
@@ -44,8 +54,7 @@ impl EdgeClient {
             report
                 .as_deref()
                 .map(|value| (HEADER_CAPACITY_REPORT, value)),
-        )?;
-        decode(&reply)
+        )
     }
 
     /// 可由运行器在停机时中止请求体发送。已在服务端等待的响应仍由调用者用

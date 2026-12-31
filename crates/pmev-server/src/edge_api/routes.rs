@@ -1,7 +1,7 @@
 //! Edge HTTP routes and request metrics.
 
 use super::attachments::kproof_chunk;
-use super::claim::claim;
+use super::claim::{claim, withdraw};
 use super::heartbeat::heartbeat;
 use super::leases::{decline, renew, start};
 use super::progress::{me, PATH_ME};
@@ -14,9 +14,9 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use pmev_contract::edge_v2::{
-    EdgeErrorCode, PATH_CLAIM, PATH_DECLINE, PATH_HEARTBEAT, PATH_KPROOF_CHUNK,
-    PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW, PATH_START,
-    PATH_SUBMIT_RESULT,
+    EdgeErrorCode, PATH_CLAIM, PATH_CLAIM_WITHDRAW, PATH_DECLINE, PATH_HEARTBEAT,
+    PATH_KPROOF_CHUNK, PATH_KPROOF_UPLOAD_COMPLETE, PATH_KPROOF_UPLOAD_TICKET, PATH_RENEW,
+    PATH_START, PATH_SUBMIT_RESULT,
 };
 
 pub(super) fn router(edge: Shared) -> Router {
@@ -39,6 +39,7 @@ pub(super) fn router(edge: Shared) -> Router {
         .route(PATH_HEARTBEAT, post(heartbeat).fallback(no_method))
         .route(PATH_ME, post(me).fallback(no_method))
         .route(PATH_CLAIM, post(claim).fallback(no_method))
+        .route(PATH_CLAIM_WITHDRAW, post(withdraw).fallback(no_method))
         .route(PATH_START, post(start).fallback(no_method))
         .route(PATH_RENEW, post(renew).fallback(no_method))
         .route(PATH_DECLINE, post(decline).fallback(no_method))
@@ -54,6 +55,7 @@ async fn count(State(edge): State<Shared>, request: Request, next: Next) -> Resp
         PATH_HEARTBEAT => "heartbeat",
         PATH_ME => "me",
         PATH_CLAIM => "claim",
+        PATH_CLAIM_WITHDRAW => "claim_withdraw",
         PATH_START => "start",
         PATH_RENEW => "renew",
         PATH_DECLINE => "decline",

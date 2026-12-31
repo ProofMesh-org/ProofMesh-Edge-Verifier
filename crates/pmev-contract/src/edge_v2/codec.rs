@@ -118,7 +118,7 @@ pub(super) use edge_message;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeErrorCode {
-    /// 400
+    /// 400, or 409 when a withdrawal finds no matching pending claim.
     InvalidRequest,
     /// 401
     Unauthorized,

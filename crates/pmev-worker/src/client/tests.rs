@@ -179,17 +179,35 @@ fn backoff_grows_jitters_and_stays_bounded() {
 fn refusals_need_a_matching_status() {
     let body = |code: &str| format!(r#"{{"error":"{code}"}}"#).into_bytes();
     assert_eq!(
-        refusal(409, &body("stale_lease"), None),
+        refusal(PATH_CLAIM_WITHDRAW, 409, &body("invalid_request"), None),
+        CallError::Edge(EdgeErrorCode::InvalidRequest)
+    );
+    assert!(matches!(
+        refusal(PATH_CLAIM_WITHDRAW, 409, &body("stale_lease"), None),
+        CallError::Protocol(_)
+    ));
+    assert!(matches!(
+        refusal(PATH_CLAIM, 409, &body("invalid_request"), None),
+        CallError::Protocol(_)
+    ));
+    assert_eq!(
+        refusal(PATH_CLAIM, 409, &body("stale_lease"), None),
         CallError::Edge(EdgeErrorCode::StaleLease)
     );
     // 代理的 502 页面不能冒充“租约已失效”。
-    assert!(refusal(502, &body("stale_lease"), None).is_transient());
-    assert!(refusal(503, &body("server_busy"), None).is_transient());
-    assert!(refusal(500, b"<html>", None).is_transient());
-    assert!(matches!(refusal(404, b"", None), CallError::Protocol(_)));
-    assert!(matches!(refusal(302, b"", None), CallError::Protocol(_)));
+    assert!(refusal(PATH_CLAIM, 502, &body("stale_lease"), None).is_transient());
+    assert!(refusal(PATH_CLAIM, 503, &body("server_busy"), None).is_transient());
+    assert!(refusal(PATH_CLAIM, 500, b"<html>", None).is_transient());
+    assert!(matches!(
+        refusal(PATH_CLAIM, 404, b"", None),
+        CallError::Protocol(_)
+    ));
+    assert!(matches!(
+        refusal(PATH_CLAIM, 302, b"", None),
+        CallError::Protocol(_)
+    ));
     assert_eq!(
-        refusal(401, b"", None),
+        refusal(PATH_CLAIM, 401, b"", None),
         CallError::Edge(EdgeErrorCode::Unauthorized)
     );
 }
@@ -200,6 +218,7 @@ fn lease_deadline_uses_the_server_clock() {
     let reply = |server_ms| Reply {
         body: Vec::new(),
         status: 200,
+        accepts_claim_withdraw: false,
         server_ms,
         at,
         r2_upload: false,

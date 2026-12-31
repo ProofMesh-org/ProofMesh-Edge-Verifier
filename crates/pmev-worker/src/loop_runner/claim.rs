@@ -237,9 +237,16 @@ impl<E: JobEngine> Runner<'_, E> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     abort.store(true, Ordering::SeqCst);
                     drop(receiver);
+                    // Only a still-running claim can have a pending poll. Keep
+                    // its guard alive across ticks without extending the deadline.
+                    let withdrawal = std::cell::OnceCell::new();
                     let until = Instant::now() + CLAIM_SHUTDOWN_TIMEOUT;
                     while !handle.is_finished() {
                         let left = until.saturating_duration_since(Instant::now());
+                        withdrawal.get_or_init(|| {
+                            self.client
+                                .withdraw_pending_claim(handle.thread().id(), until)
+                        });
                         if left.is_zero() {
                             log!(
                                 "claim cleanup timed out; leaving any outstanding lease to expire"

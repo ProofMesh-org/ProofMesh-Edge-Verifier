@@ -272,6 +272,66 @@ fn a_claim_names_the_installed_toolchains() {
     ));
 }
 
+#[test]
+fn claim_withdraw_keeps_the_poll_id_out_of_claim_json() {
+    assert_eq!(HEADER_ACCEPT_CLAIM_WITHDRAW, "x-pmev-accept-claim-withdraw");
+    assert_eq!(ACCEPT_CLAIM_WITHDRAW_VALUE, "v1");
+    assert_eq!(HEADER_CLAIM_ID, "x-pmev-claim-id");
+    assert_eq!(PATH_CLAIM_WITHDRAW, "/edge/v2/claim/withdraw");
+
+    let mut original = round_trip(&claim());
+    assert!(original.get("poll_id").is_none());
+    original["poll_id"] = json!(&HEX64[..32]);
+    assert!(matches!(
+        ClaimRequest::decode(original.to_string().as_bytes()),
+        Err(EdgeCodecError::Malformed { .. })
+    ));
+}
+
+#[test]
+fn claim_withdraw_requires_one_worker_and_one_valid_poll_id() {
+    let request = ClaimWithdrawRequest {
+        protocol_version: 2,
+        worker_id: claim().worker_id,
+        poll_id: HEX64[..32].into(),
+    };
+    let valid = round_trip(&request);
+    assert_eq!(
+        valid,
+        json!({"protocol_version": 2, "worker_id": "draft-a1b2c3d4e5f6", "poll_id": &HEX64[..32]})
+    );
+    assert_eq!(ClaimWithdrawRequest::MAX_BYTES, 1024);
+    rejects::<ClaimWithdrawRequest>(&valid, "/worker_id", json!("draft-ABCDEF123456"));
+    assert!(is_valid_poll_id("00000000000000000000000000000001"));
+    assert!(is_valid_poll_id("ffffffffffffffffffffffffffffffff"));
+    for bad in [
+        "",
+        &HEX64[..31],
+        &HEX64[..33],
+        "00000000000000000000000000000000",
+        "0123456789abcdef0123456789abcdeF",
+        "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef0123456789abcde ",
+        "0123456789abcdef0123456789abcdé",
+    ] {
+        assert!(!is_valid_poll_id(bad));
+        rejects::<ClaimWithdrawRequest>(&valid, "/poll_id", json!(bad));
+    }
+    for bad in [
+        r#"[2,"draft-a1b2c3d4e5f6","0123456789abcdef0123456789abcdef"]"#,
+        r#"{"protocol_version":2,"worker_id":"draft-a1b2c3d4e5f6"}"#,
+        r#"{"protocol_version":2,"worker_id":"draft-a1b2c3d4e5f6","poll_id":null}"#,
+        r#"{"protocol_version":2,"worker_id":"draft-a1b2c3d4e5f6",
+            "poll_id":"0123456789abcdef0123456789abcdef",
+            "poll_id":"0123456789abcdef0123456789abcdef"}"#,
+    ] {
+        assert!(matches!(
+            ClaimWithdrawRequest::decode(bad.as_bytes()),
+            Err(EdgeCodecError::Malformed { .. })
+        ));
+    }
+}
+
 /// A real attempt or epoch would show a node which jobs ran before.
 #[test]
 fn assignments_hide_the_lease_history() {
