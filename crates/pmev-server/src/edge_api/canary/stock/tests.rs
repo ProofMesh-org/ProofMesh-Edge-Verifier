@@ -14,6 +14,7 @@ fn business(member: &str) -> Need {
         requested: Instant::now(),
         checked: false,
         cursor: None,
+        previous_idle: None,
     }
 }
 
@@ -174,6 +175,57 @@ fn one_member_keeps_separate_offers_and_cursors_across_purposes() {
 }
 
 #[test]
+fn alternating_idle_devices_keep_paging_without_buying_an_extra_turn() {
+    let mut q = FormalNeeds::default();
+    let a = idle("m");
+    let b = Need {
+        worker: "second".into(),
+        memory_cap_mb: 4096,
+        class: Some(MemoryClass::Whole),
+        ..idle("M")
+    };
+    for i in 0..4 {
+        for (device, job) in [(&a, 1), (&b, 2)] {
+            q.record(LANE, device.clone());
+            assert_eq!(q.waiting(LANE).len(), 1);
+            let mut turn = q.next(LANE, true).unwrap();
+            assert_eq!(turn.worker, device.worker);
+            assert_eq!(turn.cursor, (i > 0).then_some((100 - i, job)));
+            turn.cursor = Some((99 - i, job));
+            q.advance(LANE, &turn);
+        }
+    }
+    let mut changed = a;
+    changed.memory_cap_mb = 1024;
+    q.record(LANE, changed);
+    assert_eq!(q.next(LANE, true).unwrap().cursor, None);
+}
+
+#[test]
+fn a_late_page_only_updates_the_matching_device_until_its_idle_window_expires() {
+    let mut q = FormalNeeds::default();
+    let original = idle("a");
+    let second = Need {
+        worker: "other".into(),
+        ..idle("a")
+    };
+    q.record(LANE, original.clone());
+    let mut read = q.next(LANE, true).unwrap();
+    q.record(LANE, second.clone());
+    read.cursor = Some((5, 9));
+    q.advance(LANE, &read);
+    assert_eq!(q.next(LANE, true).unwrap().cursor, None);
+    q.record(LANE, original.clone());
+    assert_eq!(q.next(LANE, true).unwrap().cursor, read.cursor);
+    q.record(LANE, second);
+    let active = q.0.get_mut(LANE).unwrap().front_mut().unwrap();
+    active.previous_idle.as_mut().unwrap().requested -=
+        Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS + 1);
+    q.record(LANE, original);
+    assert_eq!(q.next(LANE, true).unwrap().cursor, None);
+}
+
+#[test]
 fn overflow_never_removes_a_member_with_an_unexamined_purpose() {
     let mut q = FormalNeeds::default();
     for i in 0..WAITING_MEMBERS {
@@ -201,8 +253,15 @@ fn stale_and_expired_hints_cannot_suppress_a_fresh_offer() {
     expired.permit.as_mut().unwrap().expires_at_ms = now_ms();
     q.record(LANE, expired);
     q.record(LANE, idle("a"));
-    q.0.get_mut(LANE).unwrap().back_mut().unwrap().requested -= NEED_TTL;
     q.record(LANE, business("A"));
+    q.record(LANE, audit("b"));
+    let age = Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS + 1);
+    for n in q.0.get_mut(LANE).unwrap() {
+        n.requested -= age;
+        if let Some(p) = &mut n.permit {
+            p.expires_at_ms = now_ms();
+        }
+    }
     assert!(q.next(LANE, true).is_none());
     assert_eq!(q.waiting(LANE).len(), 1);
     assert_eq!(q.next(LANE, false).unwrap().worker, "business-A");

@@ -249,6 +249,61 @@ fn every_one_of_sixteen_samples_can_be_someones_last_choice() {
 }
 
 #[test]
+fn pruning_an_alternative_origin_during_forging_protects_the_last_live_question() {
+    let f = Fixture::new();
+    // Insert the second question's origin first so retention prunes it first.
+    signed_source(&f, "alternate", "b", "Author", 2048);
+    seed(&f, "oldest", 2048);
+    let mut second = canary("alternate");
+    second.record = r#"{"origin_request_id":"alternate"}"#.into();
+    second.job.schedule.est_peak_ram_mb = 2048;
+    assert!(f
+        .store
+        .stock_formal_canary(second, "alternate", None, T0)
+        .unwrap());
+    signed_source(&f, "fresh", "b", "Author", 2048);
+    // Public admission records outlive their underlying signed jobs.
+    f.store.bind_pool("test").unwrap();
+    assert_eq!(f.sql().execute(
+        "INSERT INTO admission_orders (request_id, lane_id, payload_sha256, public_l1, job_id, decided_ms)
+         SELECT request_id, lane_id, payload_sha256, 1, job_id, 0 FROM jobs WHERE canary_kind IS NULL", []
+    ).unwrap(), 3);
+    let offers = [
+        StockPurpose::Business,
+        StockPurpose::PublicAudit,
+        StockPurpose::Probation,
+    ]
+    .map(|purpose| StockOffer {
+        purpose,
+        ..probation_offer("a")
+    });
+    let rotate = |offer: &StockOffer| {
+        f.store
+            .formal_replacement(LANE, FORMAL, "lean436", std::slice::from_ref(offer))
+            .unwrap()
+    };
+    for offer in &offers {
+        assert_eq!(rotate(offer).as_deref(), Some("oldest"));
+    }
+    assert_eq!(
+        f.store.prune_settled(T0 + 1, 1).unwrap(),
+        [(LANE.into(), "alternate".into())]
+    );
+    assert!(f.store.formal_canary_source_present("oldest").unwrap());
+    assert!(!f.store.formal_canary_source_present("alternate").unwrap());
+    for offer in offers {
+        let mut new = canary("fresh");
+        new.record = r#"{"origin_request_id":"fresh"}"#.into();
+        assert_ne!(rotate(&offer).as_deref(), Some("oldest"));
+        assert!(!f
+            .store
+            .stock_formal_canary_for(new, "fresh", Some("oldest"), &[offer], T0 + 2)
+            .unwrap());
+    }
+    assert_eq!(ready(&f), ["alternate", "oldest"]);
+}
+
+#[test]
 fn replacement_rechecks_coverage_if_another_question_was_taken_during_forging() {
     let f = Fixture::new();
     seed(&f, "oldest", 2048);

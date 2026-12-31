@@ -146,7 +146,6 @@ impl Store {
         formal: Option<(&str, Option<&str>)>,
         waiting: &[StockOffer],
     ) -> Result<bool> {
-        let waiting = waiting.to_vec();
         let formal = formal.map(|(source, old)| (source.to_owned(), old.map(str::to_owned)));
         let NewCanary {
             canary_id,
@@ -162,6 +161,21 @@ impl Store {
         let now = int(now_ms)?;
         let submitter = job.payload.submitter_member_id.clone();
         let (job, bytes) = prepare_job(job)?;
+        let recheck = match &formal {
+            Some((_, Some(old))) if !waiting.is_empty() => {
+                let alternatives = self.read(|conn| {
+                    Coverage::alternatives(
+                        conn,
+                        &job.lane_id,
+                        &job.request.capability,
+                        &job.request.environment_id,
+                        old,
+                    )
+                })?;
+                Some((Coverage::new(waiting)?, alternatives))
+            }
+            _ => None,
+        };
         let _held = self.inner.payloads.hold_one(&job.sha256);
         self.inner.payloads.put(&job.sha256, &bytes)?;
         self.write(Durability::Normal, move |conn, ctx| {
@@ -225,16 +239,17 @@ impl Store {
                     let Some(job_id) = unused else {
                         return Ok(false);
                     };
-                    if !waiting.is_empty()
-                        && Coverage::new(conn, &waiting)?.last_choice(
+                    if let Some((coverage, alternatives)) = recheck {
+                        if coverage.last_choice(
                             conn,
                             &job.lane_id,
                             &request.capability,
                             &request.environment_id,
                             job_id,
-                        )?
-                    {
-                        return Ok(false);
+                            &alternatives,
+                        )? {
+                            return Ok(false);
+                        }
                     }
                     end_canary(conn, job_id, now)?;
                 }
@@ -309,9 +324,8 @@ impl Store {
         if capability == DRAFT_CAPABILITY {
             return Ok(None);
         }
-        self.read(|conn| {
-            Coverage::new(conn, waiting)?.nominate(conn, lane_id, capability, environment_id)
-        })
+        let coverage = Coverage::new(waiting)?;
+        self.read(|conn| coverage.nominate(conn, lane_id, capability, environment_id))
     }
 
     /// Only for a worker still due, with no pending assignment or suitable

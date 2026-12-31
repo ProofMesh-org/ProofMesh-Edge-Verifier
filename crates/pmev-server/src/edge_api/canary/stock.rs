@@ -41,6 +41,30 @@ struct Need {
     requested: Instant,
     checked: bool,
     cursor: Option<(i64, i64)>,
+    previous_idle: Option<IdlePage>,
+}
+
+/// Idle turns alternate between devices of one member. Retain one
+/// extra bookmark so a pair cannot keep resetting each other to page 1.
+/// This never enters the offer list or gives the member another turn.
+#[derive(Clone)]
+struct IdlePage {
+    worker: String,
+    class: Option<MemoryClass>,
+    cap: u32,
+    requested: Instant,
+    cursor: Option<(i64, i64)>,
+}
+
+impl IdlePage {
+    fn matches(&self, need: &Need) -> bool {
+        need.idle
+            && self.worker == need.worker
+            && self.class == need.class
+            && self.cap == need.memory_cap_mb
+            && self.requested.elapsed()
+                < Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS)
+    }
 }
 
 impl Need {
@@ -103,6 +127,18 @@ impl FormalNeeds {
             if existing.same_offer(&need) {
                 need.checked = existing.checked;
                 need.cursor = existing.cursor;
+                need.previous_idle = existing.previous_idle.take();
+            } else if need.idle {
+                if let Some(previous) = existing.previous_idle.take().filter(|p| p.matches(&need)) {
+                    need.cursor = previous.cursor;
+                }
+                need.previous_idle = Some(IdlePage {
+                    worker: std::mem::take(&mut existing.worker),
+                    class: existing.class,
+                    cap: existing.memory_cap_mb,
+                    requested: existing.requested,
+                    cursor: existing.cursor,
+                });
             }
             *existing = need;
             return;
@@ -152,9 +188,15 @@ impl FormalNeeds {
             .get_mut(lane)
             .into_iter()
             .flatten()
-            .find(|n| n.same_offer(need))
+            .find(|n| n.same_slot(need))
         {
-            current.cursor = need.cursor;
+            if current.same_offer(need) {
+                current.cursor = need.cursor;
+            } else if let Some(previous) =
+                current.previous_idle.as_mut().filter(|p| p.matches(need))
+            {
+                previous.cursor = need.cursor;
+            }
         }
     }
 }
@@ -213,6 +255,7 @@ impl CanaryDesk {
                 requested: Instant::now(),
                 checked: false,
                 cursor: None,
+                previous_idle: None,
             },
         );
     }
