@@ -147,6 +147,11 @@ impl Home {
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{redirect}Connection: close\r\n\r\n{body}", body.len()).unwrap();
         }
         let result = child.wait_with_output().unwrap();
+        match (cmd, ok) {
+            ("progress", true) => assert!(result.stderr.is_empty()),
+            ("progress", false) => assert!(result.stdout.is_empty()),
+            _ => {}
+        }
         let output = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
         assert!(
             !output.contains("pmt_")
@@ -209,6 +214,38 @@ fn single_draft_login_then_read_only_progress_and_no_overwrite() {
     assert!(!fs::read_to_string(&site).unwrap().contains("pmt_"));
     fs::write(&site, "").unwrap();
     assert!(home.run("progress", false, &[]).contains("站点不匹配"));
+}
+
+#[test]
+fn progress_memory_wait_cli() {
+    let home = Home::new();
+    home.run(
+        "login",
+        true,
+        &[(START, 200, start()), (POLL, 200, approved())],
+    );
+    let mut reply = json!({
+        "worker_id": edge_worker_id(&secret()), "member_id": "private-response", "trusted": false,
+        "draft_state": "waiting", "draft_exam_passed": true, "formal_state": "disabled",
+        "draft_memory_wait": {"reason": "insufficient_memory", "budget_mb": 1822, "required_mb": 2048}
+    });
+    let shown = home.run("progress", true, &[(ME, 200, reply.clone())]);
+    let (status, hint) = shown
+        .split_once("按矿机上次报到的数据估算，")
+        .expect("missing draft memory estimate");
+    assert!(status.contains("草稿验证考核已通过，接单条件待确认，受限正式计算未启用"));
+    assert!(
+        hint.contains("草稿验证每题可用内存 1822 MiB，本次检查需要 2048 MiB，额度还差 226 MiB。")
+    );
+
+    let mut broken = reply.clone();
+    broken["draft_memory_wait"]["budget_mb"] = json!("1822");
+    let fallback = home.run("progress", true, &[(ME, 200, broken)]);
+    assert_eq!(fallback.trim_end(), status.trim_end());
+
+    reply["worker_id"] = json!("other");
+    let error = home.run("progress", false, &[(ME, 200, reply)]);
+    assert_eq!(error.trim_end(), "pmev-worker: 中心身份不匹配，资格未知");
 }
 
 #[test]

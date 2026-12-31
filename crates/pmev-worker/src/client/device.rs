@@ -1,6 +1,7 @@
 //! 用户主动发起的设备登录与资格查询。中心心跳和领取协议保持不变。
 use super::{header, EdgeClient, Token, CALL_TIMEOUT};
 use crate::Outcome;
+use pmev_contract::tier::HOME_SMALL_LEAF_ESTIMATE_MB;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::io::Read;
 use std::path::Path;
@@ -19,6 +20,17 @@ fn post<T: DeserializeOwned>(
     body: &[u8],
     timeout: Duration,
 ) -> Result<T, u16> {
+    let bytes = post_bytes(agent, url, auth, body, timeout)?;
+    serde_json::from_slice(&bytes).map_err(|_| 0)
+}
+
+fn post_bytes(
+    agent: &ureq::Agent,
+    url: String,
+    auth: Option<&str>,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, u16> {
     let mut req = agent
         .post(url)
         .header(header::CONTENT_TYPE, "application/json");
@@ -44,7 +56,7 @@ fn post<T: DeserializeOwned>(
     if bytes.len() > 4096 {
         return Err(0);
     }
-    serde_json::from_slice(&bytes).map_err(|_| 0)
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -193,6 +205,22 @@ struct Progress {
     formal_exam_passed: Option<bool>,
 }
 
+// 同一份回复单独解析提示，重键或格式错误不影响资格。具名的无标签变体只接受对象。
+#[derive(Deserialize)]
+struct ProgressHints {
+    draft_memory_wait: DraftMemoryWait,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DraftMemoryWait {
+    Fields {
+        reason: String,
+        budget_mb: u32,
+        required_mb: u32,
+    },
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
@@ -220,7 +248,8 @@ impl Stage {
 
 impl EdgeClient {
     pub(crate) fn progress(&self) -> Outcome {
-        let state: Progress = post(
+        let invalid = "未得到有效的中心回复，资格未知";
+        let bytes = post_bytes(
             &self.control_agent,
             format!("{}/edge/v2/me", self.base),
             Some(&self.authorization),
@@ -230,17 +259,54 @@ impl EdgeClient {
         .map_err(|status| match status {
             404 | 405 => "中心不支持此查询，资格未知。可用 status 查看本地历史",
             401 | 403 => "中心拒绝查询，资格未知。请核对本机身份及权限",
-            _ => "未得到有效的中心回复，资格未知",
+            _ => invalid,
         })?;
+        let state: Progress = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
         if state.worker_id != self.worker_id || state.member_id.trim().is_empty() {
             return Err("中心身份不匹配，资格未知".into());
         }
-        println!("{}", state.message());
+        println!("{}", state.message_with_hint(&bytes));
         Ok(())
     }
 }
 
 impl Progress {
+    fn message_with_hint(&self, bytes: &[u8]) -> String {
+        let message = self.message();
+        let conflicting_pass = self.formal_exam_passed == Some(true)
+            && (self.draft_exam_passed != Some(true)
+                || !matches!(self.formal_state, Stage::Waiting));
+        if self.trusted
+            || !matches!(self.draft_state, Stage::Waiting)
+            || !matches!(self.formal_state, Stage::Disabled | Stage::Waiting)
+            || conflicting_pass
+        {
+            return message;
+        }
+        let Ok(hints) = serde_json::from_slice::<ProgressHints>(bytes) else {
+            return message;
+        };
+        let DraftMemoryWait::Fields {
+            reason,
+            budget_mb: budget,
+            required_mb: required,
+        } = hints.draft_memory_wait;
+        if required != HOME_SMALL_LEAF_ESTIMATE_MB || !(256..required).contains(&budget) {
+            return message;
+        }
+        let advice = match reason.as_str() {
+            "insufficient_memory" => {
+                "电脑实际要腾出的内存量可能不同。可先保存工作，退出闲置应用，稍后再查 progress。"
+            }
+            "sandbox_cap" => {
+                "矿机给任务的内存上限也低于要求，仅退出应用还不够。请核对矿机的内存设置。"
+            }
+            _ => return message,
+        };
+        let gap = required - budget;
+        format!("{message}按矿机上次报到的数据估算，草稿验证每题可用内存 {budget} MiB，本次检查需要 {required} MiB，额度还差 {gap} MiB。{advice}")
+    }
+
     fn message(&self) -> String {
         let draft_passed = !self.trusted && self.draft_exam_passed == Some(true);
         let draft = if matches!(self.draft_state, Stage::Disabled) {

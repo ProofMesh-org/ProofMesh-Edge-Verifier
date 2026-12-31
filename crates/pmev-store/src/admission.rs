@@ -140,6 +140,16 @@ pub struct Reservations {
     pub formal_members: HashSet<String>,
 }
 
+pub(crate) fn has_reservation(conn: &Connection, worker_id: &str, now: i64) -> Result<bool> {
+    Ok(enabled(conn)?
+        && conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM admission_reservations INDEXED BY idx_admission_worker
+                 WHERE worker_id = ?1 AND expires_ms > ?2)",
+            )?
+            .query_row(params![worker_id, now], |r| r.get(0))?)
+}
+
 pub(crate) fn reservations(conn: &Connection, now: i64) -> Result<Reservations> {
     let mut held = Reservations::default();
     if enabled(conn)? {

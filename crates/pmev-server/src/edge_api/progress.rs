@@ -1,16 +1,17 @@
 //! Coarse, read-only qualification for the caller. This endpoint never creates
 //! a grant or discloses an assignment, a sample, its type or the expected answer.
-use super::{blocking, canary, protocol::answer, EdgeError, Shared, BODY_WAIT};
+use super::assign::MIN_MEMORY_CAP_MB;
+use super::{blocking, canary, protocol::answer, Edge, EdgeError, Shared, BODY_WAIT};
 use crate::http_util::read_body;
-use crate::internal_api::{heartbeat_budget_mb, ONLINE_WINDOW_MS};
+use crate::internal_api::{heartbeat_budget_mb, ReportedCapacity, ONLINE_WINDOW_MS};
 use crate::now_ms;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use pmev_contract::edge_v2::TrustState;
-use pmev_contract::tier::HOME_SMALL_LEAF_ESTIMATE_MB;
-use pmev_store::QualificationSnapshot;
+use pmev_contract::tier::{MemoryTier, HOME_SMALL_LEAF_ESTIMATE_MB};
+use pmev_store::{QualificationSnapshot, WorkerRecord};
 use serde::Serialize;
 use std::{net::SocketAddr, time::Duration};
 
@@ -25,6 +26,41 @@ enum Stage {
     Pending,
     Ready,
     Blocked,
+}
+
+struct DraftMemoryWait {
+    generation: u64,
+    scope: String,
+    checked_at: u64,
+    last_seen_at_ms: u64,
+    reason: &'static str,
+    budget_mb: u32,
+}
+
+impl DraftMemoryWait {
+    fn idle_home_slot(cap: &ReportedCapacity, worker: &WorkerRecord, read_at: u64) -> bool {
+        !cap.trusted
+            && !cap.central
+            && cap.report.effective_slots == 1
+            && cap.report.available_slots == 1
+            && cap.report.active_slots == 0
+            && worker.profile.memory_tier != MemoryTier::T4_128G
+            && cap
+                .free_ram_mb
+                .is_some_and(|mb| (1..=worker.profile.total_ram_mb).contains(&mb))
+            && (worker.last_seen_at_ms..=read_at).contains(&cap.reported_at_ms())
+    }
+
+    fn current(&self, edge: &Edge, worker: &str) -> bool {
+        edge.metrics.capacity_reports().current_draft_report(
+            worker,
+            &self.scope,
+            self.generation,
+            self.last_seen_at_ms,
+            self.checked_at,
+            edge.minimum_trust_root_version(),
+        )
+    }
 }
 
 pub(super) async fn me(
@@ -59,8 +95,9 @@ pub(super) async fn me(
             .and_then(|lane| listener.formal_scope(&lane.environment));
         let reviewer_ready =
             live_scope.is_some() && listener.ready_for_work(HOME_SMALL_LEAF_ESTIMATE_MB);
-        let scope = reports.draft_scope();
+        let (scope, generation) = reports.draft_context(&worker);
         let read_at = now_ms();
+        let (snapshot, idle) = store.qualification_with_idle_slot(&worker, read_at)?;
         let QualificationSnapshot {
             record,
             pending,
@@ -68,13 +105,13 @@ pub(super) async fn me(
             formal_eligible,
             draft,
             formal,
-        } = store.qualification_snapshot(&worker, read_at)?;
+        } = snapshot;
         let now = read_at.max(now_ms());
         if record
             .as_ref()
             .is_some_and(|w| w.trust_state == TrustState::Quarantined)
         {
-            return Ok((Blocked, Blocked, None, false));
+            return Ok((Blocked, Blocked, None, false, None));
         }
         let draft_ready = |at| {
             record.as_ref().is_some_and(|w| {
@@ -87,8 +124,8 @@ pub(super) async fn me(
                 )
             })
         };
-        let (capacity, drained) = reports.for_claim(&worker, now);
-        let capacity = capacity.filter(|cap| {
+        let (report, drained) = reports.for_claim(&worker, now);
+        let report = report.filter(|cap| {
             !drained
                 && !cap.center_draining
                 && cap.l1_draft
@@ -96,13 +133,19 @@ pub(super) async fn me(
                 && record.as_ref().is_some_and(|r| {
                     now.saturating_sub(r.last_seen_at_ms) <= ONLINE_WINDOW_MS
                         && cap.available(u64::from(active_leases), r.profile.cpu_logical_cores) > 0
-                        && heartbeat_budget_mb(cap, r.profile.total_ram_mb).is_some_and(|mb| {
-                            mb.min(r.profile.sandbox_cap_ram_mb)
-                                .min(r.profile.memory_tier.sandbox_ram_mb())
-                                >= HOME_SMALL_LEAF_ESTIMATE_MB
-                        })
                 })
         });
+        let budget = report.as_ref().zip(record.as_ref()).and_then(|(cap, r)| {
+            let mb = heartbeat_budget_mb(cap, r.profile.total_ram_mb)?;
+            let limit = r
+                .profile
+                .sandbox_cap_ram_mb
+                .min(r.profile.memory_tier.sandbox_ram_mb());
+            Some((mb.min(limit), limit))
+        });
+        let capacity = report
+            .as_ref()
+            .filter(|_| budget.is_some_and(|(mb, _)| mb >= HOME_SMALL_LEAF_ESTIMATE_MB));
         let draft_state = if draft.blocked || draft.cooldown_until_ms > now {
             Blocked
         } else if pending {
@@ -163,12 +206,11 @@ pub(super) async fn me(
         } else {
             draft_state
         };
-        let draft_passed = still_passed
-            && matches!(draft_state, Ready | Waiting)
-            && !id.trusted
-            && record
-                .as_ref()
-                .is_some_and(|w| w.profile.member_id.eq_ignore_ascii_case(&member));
+        let own_record = record
+            .as_ref()
+            .filter(|w| !id.trusted && w.profile.member_id.eq_ignore_ascii_case(&member));
+        let draft_passed =
+            still_passed && matches!(draft_state, Ready | Waiting) && own_record.is_some();
         let formal_passed = draft_passed
             && pilot
             && listener.config.formal_reviewer_worker.as_ref() != Some(&worker)
@@ -195,15 +237,41 @@ pub(super) async fn me(
         } else {
             formal_state
         };
+        // A heartbeat can explain this check only for an idle, single-slot
+        // home worker. These extra checks never affect qualification.
+        let memory_wait = budget.and_then(|(budget_mb, limit)| {
+            let w = own_record?;
+            let cap = report?;
+            if !matches!(draft_state, Waiting)
+                || !idle
+                || !(MIN_MEMORY_CAP_MB..HOME_SMALL_LEAF_ESTIMATE_MB).contains(&budget_mb)
+                || !DraftMemoryWait::idle_home_slot(&cap, w, read_at)
+            {
+                return None;
+            }
+            Some(DraftMemoryWait {
+                generation: generation?,
+                scope: scope?,
+                checked_at,
+                last_seen_at_ms: w.last_seen_at_ms,
+                reason: if limit < HOME_SMALL_LEAF_ESTIMATE_MB {
+                    "sandbox_cap"
+                } else {
+                    "insufficient_memory"
+                },
+                budget_mb,
+            })
+        });
         Ok((
             draft_state,
             formal_state,
             draft_passed.then_some(draft.scope),
             formal_passed,
+            memory_wait,
         ))
     })
     .await?;
-    let (mut draft_state, mut formal_state, passed_scope, formal_passed) = progress;
+    let (mut draft_state, mut formal_state, passed_scope, formal_passed, memory_wait) = progress;
     // A replacement checker invalidates both the earlier pass and any
     // ready status derived from it while this read was in flight.
     let current =
@@ -225,6 +293,15 @@ pub(super) async fn me(
         if formal_passed {
             status["formal_exam_passed"] = true.into();
         }
+    }
+    if let Some(wait) = memory_wait.filter(|wait| {
+        edge.auth.still_confirmed(&caller.token, &id) && wait.current(&edge, &id.worker_id)
+    }) {
+        status["draft_memory_wait"] = serde_json::json!({
+            "reason": wait.reason,
+            "budget_mb": wait.budget_mb,
+            "required_mb": HOME_SMALL_LEAF_ESTIMATE_MB,
+        });
     }
     Ok(answer(
         StatusCode::OK,

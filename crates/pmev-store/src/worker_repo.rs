@@ -205,6 +205,16 @@ fn find_worker(conn: &Connection, worker_id: &str) -> Result<Option<WorkerRecord
     rows.next()?.map(worker_record).transpose()
 }
 
+fn has_held_work(conn: &Connection, worker_id: &str, now: i64) -> Result<bool> {
+    Ok(crate::admission::has_reservation(conn, worker_id, now)?
+        || conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM job_leases INDEXED BY idx_leases_worker_active
+                 WHERE worker_id = ?1 AND released_at_ms IS NULL AND lease_state = 'submitted')",
+            )?
+            .query_row([worker_id], |r| r.get(0))?)
+}
+
 fn trust_state(conn: &Connection, worker_id: &str) -> Result<TrustState> {
     let text: Option<String> = conn
         .prepare_cached("SELECT trust_state FROM workers WHERE worker_id = ?1")?
@@ -224,6 +234,18 @@ impl Store {
         worker_id: &str,
         now_ms: u64,
     ) -> Result<QualificationSnapshot> {
+        self.qualification_with_idle_slot(worker_id, now_ms)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// The extra flag is for diagnostics only. A reservation or a submitted
+    /// lease can still be outstanding when the normal active count is zero.
+    /// On a failed optional lookup keep the qualification and omit the hint.
+    pub fn qualification_with_idle_slot(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> Result<(QualificationSnapshot, bool)> {
         let now = int(now_ms)?;
         self.read(|conn| {
             // A concurrent grant change or completed job must not mix the
@@ -235,14 +257,19 @@ impl Store {
                 }
                 _ => false,
             };
-            Ok(QualificationSnapshot {
+            let snapshot = QualificationSnapshot {
                 record: find_worker(conn, worker_id)?,
                 pending: canary_repo::pending_draft_probe(conn, worker_id)?,
                 draft: DraftProgress::load(conn, worker_id)?,
                 active_leases: active_lease_count(conn, worker_id, now)?,
                 formal_eligible,
                 formal,
-            })
+            };
+            let idle = snapshot.record.is_some()
+                && !snapshot.pending
+                && snapshot.active_leases == 0
+                && matches!(has_held_work(conn, worker_id, now), Ok(false));
+            Ok((snapshot, idle))
         })
     }
 

@@ -28,6 +28,10 @@ pub struct ReportedCapacity {
 }
 
 impl ReportedCapacity {
+    pub(crate) fn reported_at_ms(&self) -> u64 {
+        self.expires_at_ms.saturating_sub(CapacityReports::LEASE_MS)
+    }
+
     pub(crate) fn ceiling(&self, cpu_logical_cores: u16) -> u64 {
         u64::from(
             self.report
@@ -52,13 +56,22 @@ impl ReportedCapacity {
     }
 }
 
+/// Kept beside the offer, never used to admit work or exported in capacity stats.
+#[derive(Default)]
+pub(crate) struct ReportEvidence {
+    generation: u64,
+    pub(crate) heartbeat_slots_free: Option<u16>,
+    pub(crate) trust_root_version: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct CapacityReportsInner {
     // Populated only while an L1 probation checker is attached.
     draft_scope: Option<String>,
     draft_probation: bool,
     audit_unavailable: bool,
-    reports: HashMap<String, ReportedCapacity>,
+    reports: HashMap<String, (ReportedCapacity, ReportEvidence)>,
+    report_generation: u64,
     // Heartbeat and claim progress expire independently.
     formal: HashMap<String, FormalOffer>,
     /// Only a configured central worker reporting the exact L1 toolchain.
@@ -92,7 +105,7 @@ impl CapacityReportsInner {
         } else {
             self.center_draining.remove(worker_id);
         }
-        if let Some(entry) = self.reports.get_mut(worker_id) {
+        if let Some((entry, _)) = self.reports.get_mut(worker_id) {
             entry.center_draining = draining;
         }
     }
@@ -131,11 +144,11 @@ impl CapacityReportsInner {
         probation_member: bool,
         free_ram_mb: Option<u32>,
         now_ms: u64,
-    ) {
+    ) -> &mut ReportEvidence {
         self.clear_reviewer(worker_id);
         // A late heartbeat starts a new offer cycle. An earlier poll cannot
         // re-enable formal capacity after the old report expired.
-        if self.reports.get(worker_id).is_some_and(|old| {
+        if self.reports.get(worker_id).is_some_and(|(old, _)| {
             old.expires_at_ms <= now_ms
                 || old.report.capabilities != report.capabilities
                 || old.report.toolchains != report.toolchains
@@ -144,21 +157,29 @@ impl CapacityReportsInner {
             self.formal.remove(worker_id);
         }
         self.expired_workers.remove(worker_id);
-        self.reports.insert(
-            worker_id.to_owned(),
-            ReportedCapacity {
-                report,
-                effective_kinds,
-                trusted,
-                central,
-                l1_draft,
-                probation_member,
-                free_ram_mb,
-                expires_at_ms: now_ms.saturating_add(CapacityReports::LEASE_MS),
-                center_draining: self.center_draining.contains_key(worker_id),
-                expired: false,
-            },
-        );
+        let capacity = ReportedCapacity {
+            report,
+            effective_kinds,
+            trusted,
+            central,
+            l1_draft,
+            probation_member,
+            free_ram_mb,
+            expires_at_ms: now_ms.saturating_add(CapacityReports::LEASE_MS),
+            center_draining: self.center_draining.contains_key(worker_id),
+            expired: false,
+        };
+        self.report_generation = self.report_generation.wrapping_add(1);
+        let evidence = ReportEvidence {
+            generation: self.report_generation,
+            ..ReportEvidence::default()
+        };
+        &mut self
+            .reports
+            .entry(worker_id.to_owned())
+            .insert_entry((capacity, evidence))
+            .into_mut()
+            .1
     }
 
     pub(crate) fn clear(&mut self, worker_id: &str) {
@@ -194,7 +215,7 @@ impl CapacityReports {
     ) -> Option<u64> {
         let inner = self.lock();
         let offer = inner.reviewer.as_ref()?;
-        let report = inner.reports.get(worker_id)?;
+        let (report, _) = inner.reports.get(worker_id)?;
         (offer.worker_id == worker_id
             && !submitter.is_some_and(|id| id.eq_ignore_ascii_case(&offer.member_id))
             && offer.limit_mb >= required_mb
@@ -226,7 +247,7 @@ impl CapacityReports {
                 && inner
                     .reports
                     .get(worker_id)
-                    .is_some_and(|r| r.expires_at_ms > now_ms)
+                    .is_some_and(|(r, _)| r.expires_at_ms > now_ms)
                 && !inner.center_draining.contains_key(worker_id)
         }) {
             inner.formal.insert(
@@ -269,7 +290,7 @@ impl CapacityReports {
                 offer.limit_mb >= required_mb
                     && offer.permit.expires_at_ms > now_ms
                     && offer.poll_until_ms > now_ms
-                    && inner.reports.get(worker_id).is_some_and(|r| {
+                    && inner.reports.get(worker_id).is_some_and(|(r, _)| {
                         r.expires_at_ms > now_ms
                             && r.probation_member
                             && r.l1_draft
@@ -303,6 +324,42 @@ impl CapacityReports {
 
     pub(crate) fn draft_scope(&self) -> Option<String> {
         self.lock().draft_scope.clone()
+    }
+
+    /// Capture the publication before the database read. Two consecutive
+    /// heartbeats can have identical timestamps and different device limits.
+    pub(crate) fn draft_context(&self, worker_id: &str) -> (Option<String>, Option<u64>) {
+        let inner = self.lock();
+        let generation = inner.reports.get(worker_id).map(|(_, e)| e.generation);
+        (inner.draft_scope.clone(), generation)
+    }
+
+    /// Recheck the hint only. Do not refresh or expire any offers here.
+    pub(crate) fn current_draft_report(
+        &self,
+        worker_id: &str,
+        scope: &str,
+        generation: u64,
+        last_seen: u64,
+        checked_at: u64,
+        min_root: Option<u64>,
+    ) -> bool {
+        let inner = self.lock();
+        let Some((cap, evidence)) = inner.reports.get(worker_id) else {
+            return false;
+        };
+        let now = crate::now_ms();
+        evidence.generation == generation
+            && evidence.heartbeat_slots_free == Some(1)
+            && min_root.is_none_or(|min| evidence.trust_root_version.is_some_and(|v| v >= min))
+            && now >= checked_at
+            && now.saturating_sub(last_seen) <= super::ONLINE_WINDOW_MS
+            && now < cap.expires_at_ms
+            && !cap.expired
+            && !cap.center_draining
+            && inner.draft_scope.as_deref() == Some(scope)
+            && !inner.center_draining.contains_key(worker_id)
+            && !inner.expired_workers.contains(worker_id)
     }
 
     pub(super) const LEASE_MS: u64 = 30_000;
@@ -384,7 +441,7 @@ impl CapacityReports {
         if inner.expired_workers.contains(worker_id) {
             return (None, true);
         }
-        let report = inner.reports.get(worker_id);
+        let report = inner.reports.get(worker_id).map(|(entry, _)| entry);
         if report.is_some_and(|entry| entry.expires_at_ms <= now_ms) {
             inner.expired_workers.insert(worker_id.to_owned());
             return (None, true);
@@ -401,7 +458,7 @@ impl CapacityReports {
             formal,
             ..
         } = &mut *inner;
-        reports.retain(|worker_id, entry| {
+        reports.retain(|worker_id, (entry, _)| {
             // A clock correction cannot revive an already expired report.
             entry.expired = entry.expires_at_ms <= now_ms || expired_workers.contains(worker_id);
             if entry.expired && !expired_workers.contains(worker_id) {
@@ -415,6 +472,9 @@ impl CapacityReports {
                 && offer.permit.expires_at_ms > now_ms
                 && offer.poll_until_ms > now_ms
         });
-        reports.clone()
+        reports
+            .iter()
+            .map(|(id, (entry, _))| (id.clone(), entry.clone()))
+            .collect()
     }
 }
