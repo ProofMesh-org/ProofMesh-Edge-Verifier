@@ -1,10 +1,13 @@
 //! Lean payload and same-host plan admission and initial job scheduling.
 
-use super::{store_error, Lane, LaneState, LOG_TARGET, SMALL_BODY_BYTES};
+use super::{
+    retest, store_error, CapacityReports, Lane, LaneState, LOG_TARGET, RETEST_WAIT,
+    SMALL_BODY_BYTES,
+};
 use crate::http_util::{json, parse_json, read_body, ApiError};
 use crate::now_ms;
 use crate::plans::{read_plan, PlanError};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -16,11 +19,14 @@ use pmev_contract::pm_v1::{
 };
 use pmev_contract::tier::{HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB};
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
-use pmev_store::admission::Admission;
-use pmev_store::{JobSchedule, NewJob, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL};
+use pmev_store::admission::{Admission, AdmissionAttempt};
+use pmev_store::{
+    FormalPermit, HostCapacityWorker, JobSchedule, NewJob, PRIORITY_FAST, PRIORITY_GLUE,
+    PRIORITY_NORMAL,
+};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 const LARGE_BODY_WAIT: Duration = Duration::from_secs(2);
 const LARGE_LEAF_BYTES: usize = 256 * 1024;
@@ -32,6 +38,7 @@ pub(super) async fn admit_lean(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
+    let until = Instant::now() + RETEST_WAIT;
     let pool = lane.pool.as_ref().ok_or(ApiError::NOT_FOUND)?;
     if headers.get_all("x-proofmesh-pool-id").iter().count() != 1
         || headers
@@ -54,6 +61,43 @@ pub(super) async fn admit_lean(
         _ => return Err(ApiError::BUSY),
     };
     let bytes = read_body(body, MAX_LEAN_PAYLOAD_BYTES, lane.body_timeout).await?;
+    let slot = if public_l1 && Instant::now() < until {
+        pool.retest_slot.try_acquire().ok()
+    } else {
+        None
+    };
+    let first = Pass::Initial(slot.as_ref().map(|_| until));
+    match admit_once(&lane, bytes.clone(), public_l1, first).await? {
+        Attempt::Done(response) => return Ok(response),
+        Attempt::Retesting(permit, required_mb) => {
+            // No write gate, transaction or payload lock crosses the wait.
+            if !retest::wait(&lane, &permit, required_mb, until).await {
+                return Err(ApiError::BUSY);
+            }
+        }
+    }
+    match admit_once(&lane, bytes, public_l1, Pass::AfterRetest).await? {
+        Attempt::Done(response) => Ok(response),
+        Attempt::Retesting(..) => Err(ApiError::INTERNAL),
+    }
+}
+
+enum Pass {
+    Initial(Option<Instant>),
+    AfterRetest,
+}
+
+enum Attempt {
+    Done(Response),
+    Retesting(FormalPermit, u32),
+}
+
+async fn admit_once(
+    lane: &Lane,
+    bytes: Bytes,
+    public_l1: bool,
+    pass: Pass,
+) -> Result<Attempt, ApiError> {
     let worker = lane.clone();
     lane.gates
         .writes
@@ -74,52 +118,72 @@ pub(super) async fn admit_lean(
                 payload,
                 schedule,
             };
-            // Replays still resolve while the reviewer is unavailable. Only
-            // new work needs a fresh offer and an operational review service.
+            // Review dispatch may hold its kernel registry while accessing the
+            // store. Check that registry outside the writer on each attempt.
             let reports = worker.metrics.capacity_reports();
             let ready = !public_l1 || pool.review_ready();
             let reviewer = pool.reviewer_worker.clone();
             let review = pool.review.clone();
-            let decision = worker
+            // Replays bypass both callbacks, even during a reviewer outage.
+            let available = move |reports: &CapacityReports, now| {
+                !public_l1
+                    || (ready
+                        && review.as_ref().is_some_and(|r| r.decisions_healthy())
+                        && !reports.audit_unavailable()
+                        && reviewer.as_deref().is_some_and(|id| {
+                            reports
+                                .reviewer_until(id, now, required_mb, submitter.as_deref())
+                                .is_some()
+                        }))
+            };
+            // Closing the lane stops new waits, but a first lookup must still
+            // replay an earlier decision or report a conflicting binding.
+            let stopping = worker.shutdown.has_changed().is_err() || *worker.shutdown.borrow();
+            let until = match pass {
+                Pass::Initial(until) if !stopping && ready => until,
+                Pass::AfterRetest if stopping => return Err(ApiError::BUSY),
+                _ => None,
+            };
+            let retesting = until.map(|until| {
+                let reports = reports.clone();
+                let available = available.clone();
+                move |worker: &HostCapacityWorker, now| {
+                    Instant::now() < until
+                        && available(&reports, now)
+                        && retest::candidate(&reports, worker, now, required_mb)
+                }
+            });
+            let offer = move |worker: &HostCapacityWorker, now| {
+                if !available(&reports, now) {
+                    return None;
+                }
+                super::stats::admission_offer(&reports, worker, now, required_mb, public_l1)
+            };
+            // Once handed to the store, always await the actual decision.
+            let attempt = worker
                 .store
-                .admit_lean(
-                    job,
-                    pool.id.clone(),
-                    public_l1,
-                    now_ms,
-                    move |worker, now| {
-                        if !ready
-                            || (public_l1
-                                && (!review.as_ref()?.decisions_healthy()
-                                    || reports
-                                        .reviewer_until(
-                                            reviewer.as_deref()?,
-                                            now,
-                                            required_mb,
-                                            submitter.as_deref(),
-                                        )
-                                        .is_none()))
-                        {
-                            return None;
-                        }
-                        super::stats::admission_offer(&reports, worker, now, required_mb, public_l1)
-                    },
-                )
+                .admit_lean_or_wait(job, pool.id.clone(), public_l1, now_ms, offer, retesting)
                 .map_err(store_error)?;
+            let decision = match attempt {
+                AdmissionAttempt::Retesting(permit) => {
+                    return Ok(Attempt::Retesting(permit, required_mb))
+                }
+                AdmissionAttempt::Decided(decision) => decision,
+            };
             match decision {
                 Admission::Accepted(ack) => {
                     if ack.status == EnqueueStatus::Enqueued {
                         worker.wake.notify_waiters();
                     }
-                    Ok(json(StatusCode::OK, &ack))
+                    Ok(Attempt::Done(json(StatusCode::OK, &ack)))
                 }
-                Admission::Refused => Ok(json(
+                Admission::Refused => Ok(Attempt::Done(json(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &serde_json::json!({
                         "error":"queue_capacity_exceeded","pool_id":pool.id,"request_id":request_id,
                         "body_sha256":hex::encode(Sha256::digest(&bytes)),"sealed":true,
                     }),
-                )),
+                ))),
             }
         })
         .await

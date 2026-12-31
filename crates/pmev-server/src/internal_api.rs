@@ -6,14 +6,16 @@
 
 mod capacity;
 mod enqueue;
+mod retest;
 mod stats;
 mod status;
 
 pub(crate) use capacity::CapacityReportsInner;
 pub use capacity::ReportedCapacity;
+pub(crate) use stats::heartbeat_budget_mb;
 pub use status::{StatusSubscription, StatusWaiters};
 
-use crate::config::{LaneConfig, PlansConfig};
+use crate::config::{ConnectionLimits, LaneConfig, PlansConfig};
 use crate::http_util::{raw_json, ApiError, BlockingGate, TokenDigest};
 use crate::metrics::Metrics;
 use axum::extract::{Request as HttpRequest, State};
@@ -39,6 +41,8 @@ const LARGE_BODIES: usize = 16;
 pub(crate) const ONLINE_WINDOW_MS: u64 = 120_000;
 /// Cap concurrent `/v1/status` long-polls so `/v1/enqueue-lean` is never starved.
 const MAX_STATUS_LONG_POLLS: usize = 128;
+const WRITE_GATE_WAIT: Duration = Duration::from_secs(5);
+const RETEST_WAIT: Duration = Duration::from_millis(pmev_store::admission::RETEST_GRACE_MS);
 
 /// Blocking slots shared by the lanes. Reads have their own, so a burst of durable
 /// writes cannot delay `/v1/status` and `/v1/stats`.
@@ -52,7 +56,7 @@ impl Default for StoreGates {
     fn default() -> Self {
         Self {
             reads: BlockingGate::new(8, Duration::from_secs(2)),
-            writes: BlockingGate::new(16, Duration::from_secs(5)),
+            writes: BlockingGate::new(16, WRITE_GATE_WAIT),
         }
     }
 }
@@ -90,7 +94,7 @@ pub struct LaneState {
     /// Stable pool ordering used by `/v1/stats` to expose every lane's queue
     /// counts without making the lane selected by the URL special.
     lane_ids: Vec<String>,
-    /// Exits parked `/v1/status` long-polls immediately on server shutdown.
+    /// Interrupts parked status and admission requests on server shutdown.
     shutdown: watch::Receiver<bool>,
 }
 
@@ -101,6 +105,7 @@ struct AdmissionPool {
     l1_environment: Option<String>,
     review: Option<Arc<dyn crate::edge_api::FinalReview>>,
     reviewer_worker: Option<String>,
+    retest_slot: Semaphore,
 }
 
 impl AdmissionPool {
@@ -120,13 +125,22 @@ impl LaneState {
         lanes: &[LaneConfig],
         review: Option<Arc<dyn crate::edge_api::FinalReview>>,
         reviewer_worker: Option<String>,
+        limits: ConnectionLimits,
     ) {
         let l1 = lanes
             .iter()
             .find(|lane| lane.id == "L1" && lane.capability == "lean4:l1");
+        // The handler's deadline includes the body and the first attempt.
+        // Leave another connection free and time for a final write and reply.
+        let can_wait = limits.max_connections > 1
+            && limits
+                .connection_timeout
+                .saturating_sub(limits.header_timeout)
+                >= RETEST_WAIT + WRITE_GATE_WAIT + Duration::from_secs(1);
         self.pool = Some(AdmissionPool {
             id: id.to_owned(),
             reviewer_worker,
+            retest_slot: Semaphore::new(usize::from(can_wait)),
             l1_environment: l1.map(|lane| lane.environment.clone()),
             review: review.filter(|_| l1.is_some_and(|lane| lane.canonical_worker_id.is_some())),
         });

@@ -84,6 +84,19 @@ pub(crate) fn stored(r: &Row<'_>) -> Result<StoredCanary> {
     })
 }
 
+pub(crate) fn pending_draft_probe(conn: &Connection, worker_id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (
+            SELECT 1 FROM job_leases l INDEXED BY idx_leases_worker_active
+            JOIN jobs j USING (job_id)
+            WHERE l.worker_id = ?1 AND l.released_at_ms IS NULL
+              AND l.lease_state IN ('claimed', 'started', 'submitted')
+              AND j.canary_kind = 'draft_probe')",
+        )?
+        .query_row([worker_id], |r| r.get(0))?)
+}
+
 impl Store {
     /// Canaries no worker has been given yet, newest first.
     pub fn ready_canaries(
@@ -281,18 +294,7 @@ impl Store {
     /// Include live offers, running exams and answers awaiting judgement
     /// even while new probes are disabled. Never scan the worker's history.
     pub fn has_pending_draft_probe(&self, worker_id: &str) -> Result<bool> {
-        self.read(|conn| {
-            Ok(conn
-                .prepare_cached(
-                    "SELECT EXISTS (
-                    SELECT 1 FROM job_leases l INDEXED BY idx_leases_worker_active
-                    JOIN jobs j USING (job_id)
-                    WHERE l.worker_id = ?1 AND l.released_at_ms IS NULL
-                      AND l.lease_state IN ('claimed', 'started', 'submitted')
-                      AND j.canary_kind = 'draft_probe')",
-                )?
-                .query_row([worker_id], |r| r.get(0))?)
-        })
+        self.read(|conn| pending_draft_probe(conn, worker_id))
     }
 
     /// One draft exam at a time, including a result in another environment

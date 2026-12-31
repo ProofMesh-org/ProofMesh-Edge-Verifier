@@ -2,11 +2,21 @@
 //! central machine list. Failure here never adds a lane to the ordinary poll.
 use super::{
     blocking, now_ms, Admission, Caller, ClaimFilter, ClaimRequest, Demand, Edge, EdgeError,
-    CLAIM_TTL_MS,
+    Shared, CLAIM_TTL_MS,
 };
-use crate::edge_api::canary::formal_ready;
+use crate::edge_api::{canary::formal_ready, dispatch::Poll};
+use crate::internal_api::heartbeat_budget_mb;
 use pmev_contract::tier::HOME_SMALL_LEAF_ESTIMATE_MB;
-use pmev_store::{ClaimedJob, FormalPermit, FormalPurpose};
+use pmev_store::{ClaimedJob, FormalPermit, FormalPurpose, WorkerProfile};
+use tokio::time::Instant;
+
+pub(super) enum Outcome {
+    Granted(Grant),
+    Waiting(Wait),
+}
+
+/// Only a hint to end the old poll. Never usable as a filter or an offer.
+pub(super) struct Wait(FormalPermit);
 
 pub(super) struct Grant {
     pub permit: FormalPermit,
@@ -46,7 +56,7 @@ pub(super) async fn admit(
     caller: &Caller,
     request: &ClaimRequest,
     admission: &Admission,
-) -> Option<Grant> {
+) -> Option<Outcome> {
     let lane = admission.candidate(edge, request)?;
     let scope = edge.formal_scope(&lane.environment)?;
     let permit = edge
@@ -64,24 +74,101 @@ pub(super) async fn admit(
         return None;
     }
     let store = edge.store.clone();
-    let grant = blocking(&edge.reads, move || {
+    let outcome = blocking(&edge.reads, move || {
         let ready = formal_ready(&store.formal_progress(&permit)?);
         if ready && !store.formal_eligible(&permit, now_ms())? {
-            return Ok(None);
+            return Ok(Outcome::Waiting(Wait(permit)));
         }
-        Ok(Some(Grant { permit, ready }))
+        Ok(Outcome::Granted(Grant { permit, ready }))
     })
     .await
-    .ok()??;
+    .ok()?;
+    let Outcome::Granted(grant) = outcome else {
+        return Some(outcome);
+    };
     // A slow host request may outlive a report or a checker replacement.
     if edge.formal_scope(&lane.environment).as_ref() != Some(&scope)
         || admission.candidate(edge, request).is_none()
         || grant.permit.expires_at_ms <= now_ms()
-        || (grant.ready && !edge.ready_for_work(HOME_SMALL_LEAF_ESTIMATE_MB))
     {
         return None;
     }
-    Some(grant)
+    // The previous hold may already have cleared while the reviewer is
+    // still busy. This is only a re-poll hint, never a formal offer.
+    if grant.ready && !edge.ready_for_work(HOME_SMALL_LEAF_ESTIMATE_MB) {
+        return Some(Outcome::Waiting(Wait(grant.permit)));
+    }
+    Some(Outcome::Granted(grant))
+}
+
+/// A healthy heartbeat may have renewed since admission. Use its current
+/// headroom, without requiring that it match the original report timestamp.
+fn can_repoll(edge: &Edge, permit: &FormalPermit, profile: &WorkerProfile) -> bool {
+    let now = now_ms();
+    let (Some(cap), false) = edge
+        .metrics
+        .capacity_reports()
+        .for_claim(&permit.worker_id, now)
+    else {
+        return false;
+    };
+    permit.expires_at_ms > now
+        && !cap.trusted
+        && !cap.central
+        && cap.probation_member
+        && cap.l1_draft
+        && cap.report.capabilities.contains("lean4:l1")
+        && cap.available(
+            u64::from(cap.report.active_slots),
+            profile.cpu_logical_cores,
+        ) > 0
+        && heartbeat_budget_mb(&cap, profile.total_ram_mb)
+            .is_some_and(|mb| mb >= HOME_SMALL_LEAF_ESTIMATE_MB)
+        && edge.ready_for_work(HOME_SMALL_LEAF_ESTIMATE_MB)
+}
+
+pub(super) async fn released(
+    edge: &Shared,
+    poll: &Poll,
+    waiting: Option<&Wait>,
+    profile: &WorkerProfile,
+    started: Instant,
+    until: Instant,
+) {
+    let Some(Wait(permit)) = waiting else {
+        return std::future::pending().await;
+    };
+    for at in super::recheck_times(&permit.worker_id, started, until) {
+        tokio::time::sleep_until(at).await;
+        if !poll.current() {
+            return;
+        }
+        if permit.expires_at_ms <= now_ms() {
+            break;
+        }
+        let (reader, original, token) = (edge.clone(), permit.clone(), poll.clone());
+        let eligible = edge
+            .reads
+            .try_run(move || {
+                // The review registry may block. Keep it off the async poll
+                // thread and check cancellation again before reading the store.
+                Ok(token.current()
+                    && Instant::now() < until
+                    && reader.formal_scope(&original.environment_id).as_ref()
+                        == Some(&original.scope)
+                    && token.current()
+                    && Instant::now() < until
+                    && reader
+                        .store
+                        .formal_eligible(&original, now_ms())
+                        .unwrap_or(false))
+            })
+            .await;
+        if !poll.current() || (matches!(eligible, Ok(true)) && can_repoll(edge, permit, profile)) {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 pub(super) async fn live(

@@ -18,6 +18,7 @@ const WORKER: &str = "edge-a";
 const MEMBER: &str = "member-a";
 mod acquire_idle;
 mod audits;
+mod retest_flow_tests;
 struct Checker;
 impl TrustedChecker for Checker {
     fn environment_fingerprint(&self) -> String {
@@ -153,32 +154,7 @@ fn qualify_device(desk: &CanaryDesk, worker: &str, member: &str) -> FormalPermit
         .unwrap();
     let current = desk.capacity_reports.draft_scope().unwrap();
     for negative in [true, false].into_iter().cycle().take(8) {
-        let test = (0..64)
-            .find_map(|_| sample::make_for(ENV, &mut Checker, negative, &current, false))
-            .unwrap();
-        let f = ClaimFilter {
-            worker_id: worker.into(),
-            capabilities: vec![DRAFT_CAPABILITY.into()],
-            request_id: Some(test.job.payload.request.request_id.clone()),
-            ..filter()
-        };
-        assert!(store.insert_canary(test, now_ms()).unwrap());
-        let progress = store.draft_progress(worker).unwrap();
-        let lease = store
-            .claim_draft_probe(f, &progress, now_ms())
-            .unwrap()
-            .unwrap()
-            .lease;
-        submit(
-            store,
-            &lease,
-            if negative {
-                rejected()
-            } else {
-                WorkerReport::DraftPassed { detail: None }
-            },
-        );
-        desk.judge_all();
+        pass_draft(desk, worker, &current, negative);
     }
     assert!(store.draft_progress(worker).unwrap().ready);
     let permit = FormalPermit {
@@ -192,6 +168,40 @@ fn qualify_device(desk: &CanaryDesk, worker: &str, member: &str) -> FormalPermit
     };
     assert!(store.record_formal_permit(&permit, now_ms()).unwrap());
     permit
+}
+
+fn pass_draft(desk: &CanaryDesk, worker: &str, current: &str, negative: bool) {
+    submit_draft(desk, worker, current, negative);
+    desk.judge_all();
+}
+
+fn submit_draft(desk: &CanaryDesk, worker: &str, current: &str, negative: bool) {
+    let store = &desk.store;
+    let test = (0..64)
+        .find_map(|_| sample::make_for(ENV, &mut Checker, negative, current, false))
+        .unwrap();
+    let f = ClaimFilter {
+        worker_id: worker.into(),
+        capabilities: vec![DRAFT_CAPABILITY.into()],
+        request_id: Some(test.job.payload.request.request_id.clone()),
+        ..filter()
+    };
+    assert!(store.insert_canary(test, now_ms()).unwrap());
+    let progress = store.draft_progress(worker).unwrap();
+    let lease = store
+        .claim_draft_probe(f, &progress, now_ms())
+        .unwrap()
+        .unwrap()
+        .lease;
+    submit(
+        store,
+        &lease,
+        if negative {
+            rejected()
+        } else {
+            WorkerReport::DraftPassed { detail: None }
+        },
+    );
 }
 
 fn exam(desk: &CanaryDesk, p: &FormalPermit, negative: bool) -> JobLease {

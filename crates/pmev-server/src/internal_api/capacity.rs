@@ -305,7 +305,7 @@ impl CapacityReports {
         self.lock().draft_scope.clone()
     }
 
-    const LEASE_MS: u64 = 30_000;
+    pub(super) const LEASE_MS: u64 = 30_000;
     const RETAIN_EXPIRED_MS: u64 = 5 * 60_000;
 
     fn lock(&self) -> MutexGuard<'_, CapacityReportsInner> {

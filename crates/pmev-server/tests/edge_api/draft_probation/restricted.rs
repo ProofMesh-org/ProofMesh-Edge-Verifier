@@ -1,6 +1,7 @@
 //! HTTP and SQLite integration. The host, kernel and worker are test doubles.
 //! No qualification, reservation or lease is injected into the database.
 mod progress;
+mod release;
 use super::*;
 use pmev_server::config::{CallbackConfig, Secret};
 use pmev_store::admission::{Admission, SlotOffer};
@@ -23,12 +24,18 @@ impl TrustedChecker for Exam {
     }
 }
 
-struct Review(Arc<AtomicBool>);
+type Revocation = Arc<std::sync::Mutex<Option<(pmev_store::Store, FormalPermit)>>>;
+
+struct Review(Arc<AtomicBool>, Revocation);
 
 impl FinalReview for Review {
     fn notify(&self) {}
 
     fn decisions_healthy(&self) -> bool {
+        let revocation = self.1.lock().unwrap().take();
+        if let Some((store, permit)) = revocation {
+            store.revoke_formal_permit(&permit, now_ms()).unwrap();
+        }
         self.0.load(Ordering::SeqCst)
     }
 
@@ -80,6 +87,14 @@ async fn pilot_in(
     healthy: Arc<AtomicBool>,
     enabled: bool,
 ) -> (Rig, Arc<AtomicBool>) {
+    pilot_with_review(dir, Review(healthy, Revocation::default()), enabled).await
+}
+
+async fn pilot_with_review(
+    dir: Arc<TempDir>,
+    review: Review,
+    enabled: bool,
+) -> (Rig, Arc<AtomicBool>) {
     let granted = Arc::new(AtomicBool::new(true));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -91,7 +106,7 @@ async fn pilot_in(
         // The Host gives one immutable deadline to each generation.
         .with_state((granted.clone(), now_ms() / 1000 + 120));
     let mut hooks = EdgeHooks {
-        review: Some(Arc::new(Review(healthy))),
+        review: Some(Arc::new(review)),
         ..Default::default()
     };
     hooks.checkers.insert(ENVIRONMENT.into(), Box::new(Exam));
@@ -190,6 +205,18 @@ fn admit_at(
     accepted: u64,
     reservation_ms: u64,
 ) -> Admission {
+    admit_with_slots(rig, permit, id, owner, accepted, reservation_ms, 1)
+}
+
+fn admit_with_slots(
+    rig: &Rig,
+    permit: &FormalPermit,
+    id: &str,
+    owner: &str,
+    accepted: u64,
+    reservation_ms: u64,
+    free: u64,
+) -> Admission {
     let mut payload = lean_payload(id, "lean4:l1", GOOD);
     payload.submitter_member_id = Some(owner.into());
     let grant = permit.clone();
@@ -208,7 +235,7 @@ fn admit_at(
             move || accepted,
             move |w, now| {
                 (w.worker_id == grant.worker_id).then(|| SlotOffer {
-                    free: 1,
+                    free,
                     expires_ms: now + reservation_ms,
                     permit: Some(grant.clone()),
                 })
@@ -390,14 +417,18 @@ async fn turning_off_the_pilot_drains_a_waiting_order_after_restart() {
     let node = rig.stranger(1, "draft_verifier");
     let permit = qualify_formal(&node).await;
     let id = public_id("stop");
+    // The reservation must already be expired, but normal reviewer fallback
+    // must not be due. A wall-clock correction can outlast a one-second poll.
+    let accepted = now_ms().saturating_sub(2_000);
     assert!(matches!(
-        admit_at(&rig, &permit, &id, "author", now_ms(), 1),
+        admit_at(&rig, &permit, &id, "author", accepted, 1),
         Admission::Accepted(_)
     ));
     let reviewer = rig.stranger(9, "trusted_verifier");
     advertise(&reviewer, &mixed_capacity()).await;
     assert_eq!(reviewer.claim_for(1, "lean4:l1").await.0, 204);
     assert!(rig.store.reservations(now_ms()).unwrap().is_empty());
+    assert!(now_ms().saturating_sub(accepted) < pmev_store::PILOT_FALLBACK_MS);
     rig.shutdown().await;
 
     let (rig, _) = pilot_in(dir, Arc::new(AtomicBool::new(true)), false).await;

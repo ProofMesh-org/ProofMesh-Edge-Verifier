@@ -167,6 +167,29 @@ pub(super) async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError
     Ok(raw_json(StatusCode::OK, bytes))
 }
 
+/// A host-wide heartbeat is an upper bound. The per-slot claim
+/// may narrow it again, especially while other work is running.
+pub(super) fn draft_memory_ceiling_mb(
+    worker: &HostCapacityWorker,
+    cap: &ReportedCapacity,
+) -> Option<u32> {
+    let budget = heartbeat_budget_mb(cap, worker.total_ram_mb)?;
+    Some(
+        budget
+            .min(worker.sandbox_cap_ram_mb)
+            .min(worker.memory_tier.sandbox_ram_mb()),
+    )
+}
+
+pub(crate) fn heartbeat_budget_mb(cap: &ReportedCapacity, total_ram_mb: u32) -> Option<u32> {
+    cap.free_ram_mb.map(|free| {
+        // Match Runner::offer_for. Even dedicated nodes apply the
+        // worker's 15% reserve before constructing the claim.
+        let steady = u32::try_from(u64::from(free) * 85 / 100).unwrap_or(0);
+        home_sandbox_cap_mb(total_ram_mb, steady)
+    })
+}
+
 /// A role, a reputation and a current offer answer different questions.
 /// Compute these once per worker, before sampling details. A dual-purpose
 /// worker offers the same slots for either class of work.
@@ -225,17 +248,7 @@ impl<'a> Offer<'a> {
         }
         let kind = LeanLane::L1Draft.name();
         let p = &worker.draft_progress;
-        // A host-wide heartbeat is an upper bound. The per-slot claim
-        // may narrow it again, especially while other work is running.
-        offer.draft_memory_ceiling_mb = cap.free_ram_mb.map(|free| {
-            // Match Runner::offer_for. Even dedicated nodes apply the
-            // worker's 15% reserve before constructing the claim.
-            let steady = u32::try_from(u64::from(free) * 85 / 100).unwrap_or(0);
-            let budget = home_sandbox_cap_mb(worker.total_ram_mb, steady);
-            budget
-                .min(worker.sandbox_cap_ram_mb)
-                .min(worker.memory_tier.sandbox_ram_mb())
-        });
+        offer.draft_memory_ceiling_mb = draft_memory_ceiling_mb(worker, cap);
         // Even the smallest L1 job needs this much. Advertising another
         // kind (such as DAG_MODULE) cannot lift the shared memory ceiling.
         if !busy

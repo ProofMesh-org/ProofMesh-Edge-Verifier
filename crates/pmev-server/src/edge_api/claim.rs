@@ -189,10 +189,15 @@ pub(super) async fn claim(
     let has_room = active < slots
         && memory_cap_mb >= MIN_MEMORY_CAP_MB
         && (memory_class != Some(MemoryClass::Whole) || admission.idle());
-    let grant = if has_room && poll.current() {
+    let restricted = if has_room && poll.current() {
         restricted::admit(&edge, &caller, &request, &admission).await
     } else {
         None
+    };
+    let (grant, waiting) = match restricted {
+        Some(restricted::Outcome::Granted(grant)) => (Some(grant), None),
+        Some(restricted::Outcome::Waiting(wait)) => (None, Some(wait)),
+        None => (None, None),
     };
     let exam = grant.as_ref().is_some_and(|g| !g.ready);
     let idle_cap_mb = if grant.is_some() {
@@ -260,6 +265,7 @@ pub(super) async fn claim(
             () = stopped(&mut shutdown) => {}
             () = tokio::time::sleep_until(until) => {}
             () = edge.pending_slot(&caller.identity, pending_certs_cap, started, until), if recheck => {}
+            () = restricted::released(&edge, &poll, waiting.as_ref(), profile, started, until) => {}
         }
     };
     if !has_room || (filters.is_empty() && probe.is_none() && assessment.is_none()) {
@@ -483,15 +489,7 @@ impl Edge {
     /// including a cap that may have fallen after a rejection. Keep the original
     /// schedule even if an unusable draft makes the same request wait again.
     async fn pending_slot(&self, identity: &Identity, cap: u32, started: Instant, until: Instant) {
-        let jitter = Duration::from_millis(u64::from(Sha256::digest(&identity.worker_id)[0]));
-        for secs in [1, 3, 7, 15] {
-            let at = started + Duration::from_secs(secs) + jitter;
-            if at >= until {
-                break;
-            }
-            if at <= Instant::now() {
-                continue;
-            }
+        for at in recheck_times(&identity.worker_id, started, until) {
             tokio::time::sleep_until(at).await;
             let (store, member) = (self.store.clone(), identity.member_id.clone());
             let released = self
@@ -507,4 +505,18 @@ impl Edge {
         }
         std::future::pending().await
     }
+}
+
+/// A rejected draft may restart the wait, never the poll's read budget.
+fn recheck_times(
+    worker_id: &str,
+    started: Instant,
+    until: Instant,
+) -> impl Iterator<Item = Instant> {
+    let jitter = Duration::from_millis(u64::from(Sha256::digest(worker_id)[0]));
+    [1, 3, 7, 15]
+        .into_iter()
+        .map(move |secs| started + Duration::from_secs(secs) + jitter)
+        .take_while(move |&at| at < until)
+        .filter(|&at| at > Instant::now())
 }

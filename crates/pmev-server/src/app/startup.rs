@@ -220,6 +220,7 @@ pub async fn start(
                         .edge
                         .as_ref()
                         .and_then(|edge| edge.formal_reviewer_worker.clone()),
+                    config.limits,
                 );
         }
         server

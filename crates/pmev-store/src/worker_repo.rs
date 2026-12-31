@@ -8,10 +8,13 @@ pub(crate) use host_stats::capacity_workers;
 pub(crate) use trust::{check_order, quarantine};
 
 use crate::{
+    canary_repo,
     convert::{int, parse_enum, small, uint},
     db::Store,
     error::{Result, StoreError},
-    job_repo::QueueCounts,
+    formal_repo,
+    job_repo::{active_lease_count, QueueCounts},
+    DraftProgress, FormalPermit, FormalProgress,
 };
 use pmev_contract::{
     edge_v2::{NatType, TrustState},
@@ -53,6 +56,24 @@ pub struct WorkerRecord {
     pub last_seen_at_ms: u64,
     /// Last self-reported worker binary version from `/edge/v2/heartbeat` (e.g. `"0.2.0"`).
     pub client_version: Option<String>,
+}
+
+/// Stored evidence only. Callers still check current scope, restrictions and
+/// live capacity before reporting readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualificationSnapshot {
+    pub record: Option<WorkerRecord>,
+    pub pending: bool,
+    pub active_leases: u32,
+    /// Unexpired reservations on this worker, separate from active leases.
+    pub reserved_slots: u64,
+    /// A public L1 reservation on any device of the registered member.
+    pub member_formal_reserved: bool,
+    /// An unreleased formal lease blocks eligibility. A reservation alone
+    /// does not, so the worker can still claim its reserved job.
+    pub formal_eligible: bool,
+    pub draft: DraftProgress,
+    pub formal: Option<(FormalPermit, FormalProgress)>,
 }
 
 /// Full-window totals for one lane, with a bounded sample of its workers.
@@ -201,6 +222,39 @@ fn trust_state(conn: &Connection, worker_id: &str) -> Result<TrustState> {
 impl Store {
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
         self.read(|conn| find_worker(conn, worker_id))
+    }
+
+    /// Read registration, exams, leases and reservations in one transaction.
+    pub fn qualification_snapshot(
+        &self,
+        worker_id: &str,
+        now_ms: u64,
+    ) -> Result<QualificationSnapshot> {
+        let now = int(now_ms)?;
+        self.read(|conn| {
+            // A reservation converted to a lease must be counted only once.
+            let record = find_worker(conn, worker_id)?;
+            let member_id = record.as_ref().map(|w| w.profile.member_id.as_str());
+            let (reserved_slots, member_formal_reserved) =
+                crate::admission::reservation_usage(conn, worker_id, member_id, now)?;
+            let formal = formal_repo::current_progress(conn, worker_id, now)?;
+            let formal_eligible = match formal.as_ref() {
+                Some((permit, exam)) if exam.negative > 0 => {
+                    formal_repo::eligible(conn, permit, now)?
+                }
+                _ => false,
+            };
+            Ok(QualificationSnapshot {
+                record,
+                pending: canary_repo::pending_draft_probe(conn, worker_id)?,
+                draft: DraftProgress::load(conn, worker_id)?,
+                active_leases: active_lease_count(conn, worker_id, now)?,
+                reserved_slots,
+                member_formal_reserved,
+                formal_eligible,
+                formal,
+            })
+        })
     }
 
     /// Workers seen at or after `seen_since_ms`, most recent first.
