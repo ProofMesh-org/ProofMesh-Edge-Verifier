@@ -53,10 +53,23 @@ async fn idle_only_empty_batches_back_off_without_a_periodic_wake() {
         w.fresh = false;
         rx
     };
-    assert!(d.schedule(false, &mut background, &mut next).await);
-    assert!(background.is_empty());
-    assert_eq!(next, deadline);
+    for _ in 0..512 {
+        assert!(d.schedule(false, &mut background, &mut next).await);
+        assert!(background.is_empty());
+        assert_eq!(next, deadline);
+    }
+    // Cross the gate with no new arrival or business tick. The same
+    // registered poll gets a single batch and spends its member turn.
+    let timer = d.schedule(false, &mut background, &mut next).await;
+    let mut tick = interval_at(Instant::now() + TICK, TICK);
+    next = Instant::now();
+    assert!(!probes::next_timer(&mut tick, &mut background, &mut next, timer).await);
+    assert!(!d.schedule(false, &mut background, &mut next).await);
+    assert_eq!(background.len(), 1);
+    assert!(!d.lock().idle.due("m", now_ms()));
+    background.join_next().await.unwrap().unwrap();
     drop(rx);
+    next = Instant::now() + PROBE_INTERVAL;
     assert!(!d.schedule(false, &mut background, &mut next).await);
 }
 
