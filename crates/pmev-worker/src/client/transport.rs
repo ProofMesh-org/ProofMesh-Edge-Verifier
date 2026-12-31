@@ -79,6 +79,16 @@ impl EdgeClient {
         } else {
             request
         };
+        let pending = if path == PATH_CLAIM {
+            self.claim_ids.begin()
+        } else {
+            None
+        };
+        let request = if let Some(poll) = &pending {
+            request.header(HEADER_CLAIM_ID, poll.id())
+        } else {
+            request
+        };
         let response = request
             .config()
             .timeout_send_request(Some(respond))
@@ -89,8 +99,12 @@ impl EdgeClient {
             .build()
             .send(ureq::SendBody::from_reader(source))
             .map_err(|error| CallError::transient(describe(&error)))?;
+        // 已收到响应头，之后即使读任务正文很慢也不再撤回。
+        drop(pending);
         let at = Instant::now();
         let status = response.status().as_u16();
+        let accepts_claim_withdraw =
+            path == PATH_HEARTBEAT && status == 200 && claim_id::advertised(response.headers());
         let r2_upload = self.r2.is_some()
             && path == PATH_CLAIM
             && status == 200
@@ -129,7 +143,7 @@ impl EdgeClient {
                 if matches!(status, 200 | 204) {
                     return Err(CallError::Protocol("unsupported content-encoding".into()));
                 }
-                return Err(refusal(status, &[], retry_after));
+                return Err(refusal(path, status, &[], retry_after));
             }
         };
         let limit = if matches!(status, 200 | 204) {
@@ -185,13 +199,14 @@ impl EdgeClient {
             return Ok(Reply {
                 body: bytes,
                 status,
+                accepts_claim_withdraw,
                 server_ms,
                 at,
                 r2_upload,
             });
         }
         let err_bytes = bytes.unwrap_or_default();
-        Err(refusal(status, &err_bytes, retry_after))
+        Err(refusal(path, status, &err_bytes, retry_after))
     }
 }
 
@@ -215,12 +230,20 @@ pub(super) fn decode<M: EdgeMessage>(reply: &Reply) -> Result<M, CallError> {
 }
 
 /// 错误码与状态码必须相符，否则可能是中间代理的页面，不能据此丢弃任务。
-pub(super) fn refusal(status: u16, body: &[u8], retry_after: Option<Duration>) -> CallError {
+pub(super) fn refusal(
+    path: &str,
+    status: u16,
+    body: &[u8],
+    retry_after: Option<Duration>,
+) -> CallError {
     use EdgeErrorCode::*;
     let code = serde_json::from_slice::<EdgeErrorBody>(body)
         .ok()
         .map(|body| body.error)
         .filter(|code| {
+            if path == PATH_CLAIM_WITHDRAW && status == 409 {
+                return *code == InvalidRequest;
+            }
             let expected = match code {
                 InvalidRequest => 400,
                 Unauthorized => 401,

@@ -35,6 +35,46 @@ edge_message!(ClaimRequest, 16 * 1024, |m| {
     )
 });
 
+/// Withdraw one pending claim identified by its [`HEADER_CLAIM_ID`].
+/// A 204 confirms withdrawal before delivery. Lease cleanup may still be pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimWithdrawRequest {
+    pub protocol_version: u16,
+    pub worker_id: String,
+    pub poll_id: String,
+}
+
+impl<'de> Deserialize<'de> for ClaimWithdrawRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A derived struct also accepts positional arrays. An untagged struct
+        // variant requires an object and still rejects duplicate fields.
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Body {
+            Object {
+                protocol_version: u16,
+                worker_id: String,
+                poll_id: String,
+            },
+        }
+        let Body::Object {
+            protocol_version,
+            worker_id,
+            poll_id,
+        } = Body::deserialize(deserializer)?;
+        Ok(Self {
+            protocol_version,
+            worker_id,
+            poll_id,
+        })
+    }
+}
+
+edge_message!(ClaimWithdrawRequest, 1024, |m| {
+    check(is_valid_edge_worker_id(&m.worker_id), "invalid worker_id")?;
+    check(is_valid_poll_id(&m.poll_id), "invalid poll_id")
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {

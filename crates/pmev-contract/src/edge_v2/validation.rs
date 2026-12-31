@@ -18,6 +18,11 @@ pub fn is_valid_edge_worker_id(value: &str) -> bool {
         .is_some_and(|id| is_hex(id, 12))
 }
 
+/// A nonzero 16-byte claim ID encoded as lowercase hexadecimal.
+pub fn is_valid_poll_id(value: &str) -> bool {
+    is_hex(value, 32) && value.bytes().any(|b| b != b'0')
+}
+
 pub const JOB_HANDLE_PREFIX: &str = "job-";
 pub const JOB_HANDLE_HEX_LEN: usize = 48;
 

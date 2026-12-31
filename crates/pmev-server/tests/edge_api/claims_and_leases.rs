@@ -1,3 +1,6 @@
+#[path = "claims_and_leases/withdraw.rs"]
+mod claim_withdraw;
+
 #[tokio::test]
 async fn a_lease_works_only_for_its_holder_and_only_while_it_lives() {
     let rig = rig().await;

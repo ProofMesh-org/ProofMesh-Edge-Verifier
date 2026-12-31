@@ -43,7 +43,9 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-pub use claim::{ClaimAssignment, ClaimRequest, DeliveryMode, ExecutionSpec, TargetPayload};
+pub use claim::{
+    ClaimAssignment, ClaimRequest, ClaimWithdrawRequest, DeliveryMode, ExecutionSpec, TargetPayload,
+};
 pub use codec::{EdgeCodecError, EdgeErrorBody, EdgeErrorCode, EdgeMessage};
 pub use dependencies::{DependencyPlan, P2pPeer, PackRef, PrecompiledModule, SourceModule};
 pub use heartbeat::{
@@ -66,7 +68,7 @@ pub use upload::{
 };
 pub use validation::{
     edge_worker_id, is_public_unicast_ip, is_valid_edge_worker_id, is_valid_job_handle,
-    JOB_HANDLE_HEX_LEN, JOB_HANDLE_PREFIX,
+    is_valid_poll_id, JOB_HANDLE_HEX_LEN, JOB_HANDLE_PREFIX,
 };
 
 use crate::kproof_meta::MAX_KPROOF_BYTES;
@@ -79,6 +81,7 @@ pub const EDGE_PROTOCOL_VERSION: u16 = 2;
 
 pub const PATH_HEARTBEAT: &str = "/edge/v2/heartbeat";
 pub const PATH_CLAIM: &str = "/edge/v2/claim";
+pub const PATH_CLAIM_WITHDRAW: &str = "/edge/v2/claim/withdraw";
 pub const PATH_START: &str = "/edge/v2/start";
 pub const PATH_RENEW: &str = "/edge/v2/renew";
 pub const PATH_DECLINE: &str = "/edge/v2/decline";
@@ -119,6 +122,11 @@ impl MemoryClass {
 /// (avoids adding new JSON fields to `HeartbeatResponse`, which uses `deny_unknown_fields`).
 pub const HEADER_ACCEPT_KPROOF_ENCODING: &str = "x-pmev-accept-kproof-encoding";
 pub const ACCEPT_KPROOF_ENCODINGS_VALUE: &str = "identity, zstd, kproof_z2";
+/// A successful heartbeat can opt in to one fresh ID per claim via HTTP headers.
+/// The heartbeat and claim JSON stay compatible with older peers.
+pub const HEADER_ACCEPT_CLAIM_WITHDRAW: &str = "x-pmev-accept-claim-withdraw";
+pub const ACCEPT_CLAIM_WITHDRAW_VALUE: &str = "v1";
+pub const HEADER_CLAIM_ID: &str = "x-pmev-claim-id";
 /// Heartbeat capacity reports are sent in an HTTP header after this opt-in is
 /// advertised. The JSON heartbeat body stays compatible with older nodes.
 pub const HEADER_ACCEPT_CAPACITY_REPORT: &str = "x-pmev-accept-capacity-report";

@@ -2,11 +2,12 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -14,7 +15,11 @@ use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use rustix::process::{kill_process, Pid, Signal};
 
+#[path = "shutdown_late_claim/withdraw.rs"]
+mod withdraw;
+
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const TEST_TOKEN: &str = "local-test";
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
 struct Worker(Child);
@@ -28,7 +33,25 @@ impl Drop for Worker {
 
 const SLOTS: u16 = 8;
 
-fn spawn(root: &Path, center: &TcpListener) -> Worker {
+fn accept(center: &TcpListener, worker: &mut Worker, deadline: Instant) -> Option<TcpStream> {
+    loop {
+        assert!(Instant::now() < deadline, "worker timed out");
+        match center.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if let Some(status) = worker.0.try_wait().unwrap() {
+                    assert!(status.success(), "worker exited with {status}");
+                    assert_eq!(center.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn spawn(root: &Path, center: &TcpListener, stderr: Stdio) -> Worker {
     // Only the version probe should ever run. Use the normal sandbox and toolchain checks.
     let tool = root.join("toolchain");
     fs::create_dir_all(tool.join("bin")).unwrap();
@@ -73,46 +96,102 @@ int main(int argc, char **argv) {
             .args(["start", "--config"])
             .arg(config)
             .env("HOME", root.join("home"))
-            .env("PMEV_WORKER_TOKEN", "local-test")
+            .env("PMEV_WORKER_TOKEN", TEST_TOKEN)
             .env_remove("PMEV_R2_UPLOAD_ENDPOINT")
+            .stderr(stderr)
             .spawn()
             .unwrap(),
     )
 }
 
-fn request(stream: &TcpStream) -> (String, Vec<u8>) {
+struct Request {
+    path: String,
+    body: Vec<u8>,
+    headers: HashMap<String, String>,
+}
+
+fn request(stream: &TcpStream) -> Request {
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     let mut reader = BufReader::new(stream);
     let mut lines = reader.by_ref().lines();
     let line = lines.next().unwrap().unwrap();
-    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+    let mut parts = line.split_whitespace();
+    assert_eq!(parts.next(), Some("POST"));
+    let path = parts.next().unwrap().to_owned();
     let mut len = None;
+    let mut authenticated = false;
+    let mut headers = HashMap::new();
     for header in lines {
         let header = header.unwrap();
         if header.is_empty() {
             break;
         }
         let (name, value) = header.split_once(':').unwrap();
-        if name.eq_ignore_ascii_case("content-length") {
-            len = Some(value.trim().parse::<usize>().unwrap());
+        let name = name.to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-length" => len = Some(value.parse::<usize>().unwrap()),
+            "authorization" => {
+                assert!(!authenticated && value.strip_prefix("Bearer ") == Some(TEST_TOKEN));
+                authenticated = true;
+            }
+            HEADER_CLAIM_ID
+            | HEADER_MEMORY_CLASS
+            | HEADER_PRIVATE_PACKS
+            | HEADER_CAPACITY_REPORT => {
+                assert!(headers.insert(name, value.to_owned()).is_none());
+            }
+            _ => {}
         }
+    }
+    assert!(authenticated);
+    if path != PATH_CLAIM {
+        assert!(!headers.contains_key(HEADER_CLAIM_ID));
     }
     let mut body = vec![0; len.unwrap()];
     reader.read_exact(&mut body).unwrap();
-    (path, body)
+    Request {
+        path,
+        body,
+        headers,
+    }
 }
 
-fn respond(mut stream: TcpStream, body: &[u8]) {
+fn respond(stream: TcpStream, body: &[u8]) {
     let status = if body.is_empty() { 204 } else { 200 };
+    respond_with(stream, status, &[], body);
+}
+
+fn respond_with(mut stream: TcpStream, status: u16, headers: &[(&str, &str)], body: &[u8]) {
+    write!(stream, "HTTP/1.1 {status} OK\r\n").unwrap();
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
+    }
     write!(
         stream,
-        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .unwrap();
     stream.write_all(body).unwrap();
+}
+
+fn heartbeat(next_heartbeat_secs: u16) -> Vec<u8> {
+    HeartbeatResponse {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        drain: false,
+        next_heartbeat_secs,
+        need_profile: false,
+        need_baseline: false,
+        custody_challenge: None,
+        prewarm_packs: vec![],
+        min_trust_root_version: None,
+        trust_root_base_url: None,
+    }
+    .encode()
+    .unwrap()
 }
 
 fn assignment() -> ClaimAssignment {
@@ -158,30 +237,18 @@ fn shutdown(scenario: Scenario) {
     let root = tempfile::tempdir().unwrap();
     let center = TcpListener::bind("127.0.0.1:0").unwrap();
     center.set_nonblocking(true).unwrap();
-    let mut worker = spawn(root.path(), &center);
+    let mut worker = spawn(root.path(), &center, Stdio::inherit());
     let mut deadline = Instant::now() + Duration::from_secs(20);
     let mut assigned = None;
     let mut declined = false;
     let mut stalled = None;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "{scenario:?} timed out, assigned={}",
-            assigned.is_some()
-        );
-        let stream = match center.accept() {
-            Ok((stream, _)) => stream,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if let Some(status) = worker.0.try_wait().unwrap() {
-                    assert!(status.success(), "{scenario:?} exited with {status}");
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            Err(e) => panic!("{e}"),
-        };
-        let (path, body) = request(&stream);
+    while let Some(stream) = accept(&center, &mut worker, deadline) {
+        let Request {
+            path,
+            body,
+            headers,
+        } = request(&stream);
+        assert!(!headers.contains_key(HEADER_CLAIM_ID), "legacy center");
         match path.as_str() {
             PATH_HEARTBEAT => {
                 let hb = HeartbeatRequest::decode(&body).unwrap();
@@ -190,22 +257,7 @@ fn shutdown(scenario: Scenario) {
                     (1..=SLOTS).contains(&hb.sandbox_slots_free),
                     "worker must have capacity after the sandbox probe"
                 );
-                respond(
-                    stream,
-                    &HeartbeatResponse {
-                        protocol_version: EDGE_PROTOCOL_VERSION,
-                        drain: false,
-                        next_heartbeat_secs: 60,
-                        need_profile: false,
-                        need_baseline: false,
-                        custody_challenge: None,
-                        prewarm_packs: vec![],
-                        min_trust_root_version: None,
-                        trust_root_base_url: None,
-                    }
-                    .encode()
-                    .unwrap(),
-                );
+                respond(stream, &heartbeat(60));
             }
             PATH_CLAIM => {
                 assert!(assigned.is_none(), "duplicate claim");
@@ -239,9 +291,11 @@ fn shutdown(scenario: Scenario) {
     drop(stalled);
     assert!(assigned.is_some());
     assert_eq!(declined, scenario != Scenario::StalledClaim);
-    assert_eq!(center.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_no_jobs(root.path());
+}
+
+fn assert_no_jobs(root: &Path) {
     assert!(root
-        .path()
         .join("home/.cache/pmev-worker/jobs")
         .read_dir()
         .unwrap()
