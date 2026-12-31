@@ -22,6 +22,10 @@ const VARIANTS_PER_ORIGIN: usize = 8;
 const ORIGINS: u32 = 64;
 const WAITING_MEMBERS: usize = 64;
 const NEED_TTL: Duration = Duration::from_secs(2 * 3600);
+const IDLE_TTL: Duration = Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS);
+// About one online window of five-second member turns, in addition to
+// the current offer. Bound memory even if polls arrive in a burst.
+const IDLE_HISTORY: usize = 24;
 
 /// Missed substitutions and idle probation polls share one bounded queue.
 /// Hints never reserve a sample, authorize a claim, or change durable debt.
@@ -41,12 +45,12 @@ struct Need {
     requested: Instant,
     checked: bool,
     cursor: Option<(i64, i64)>,
-    previous_idle: Option<IdlePage>,
+    idle_pages: VecDeque<IdlePage>,
+    idle_read: Option<Arc<()>>,
 }
 
-/// Idle turns alternate between devices of one member. Retain one
-/// extra bookmark so a pair cannot keep resetting each other to page 1.
-/// This never enters the offer list or gives the member another turn.
+/// Inactive device configurations keep their progress but never enter
+/// the offer list or give this member another turn.
 #[derive(Clone)]
 struct IdlePage {
     worker: String,
@@ -54,26 +58,22 @@ struct IdlePage {
     cap: u32,
     requested: Instant,
     cursor: Option<(i64, i64)>,
+    read: Option<Arc<()>>,
 }
 
 impl IdlePage {
+    fn fresh(&self) -> bool {
+        self.requested.elapsed() < IDLE_TTL
+    }
+
     fn matches(&self, need: &Need) -> bool {
-        need.idle
-            && self.worker == need.worker
-            && self.class == need.class
-            && self.cap == need.memory_cap_mb
-            && self.requested.elapsed()
-                < Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS)
+        self.worker == need.worker && self.class == need.class && self.cap == need.memory_cap_mb
     }
 }
 
 impl Need {
     fn fresh(&self) -> bool {
-        let ttl = if self.idle {
-            Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS)
-        } else {
-            NEED_TTL
-        };
+        let ttl = if self.idle { IDLE_TTL } else { NEED_TTL };
         self.requested.elapsed() < ttl
             && self
                 .permit
@@ -97,6 +97,30 @@ impl Need {
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    fn switch_idle_device(&mut self, previous: &mut Self) {
+        let pages = &mut previous.idle_pages;
+        // Take a hit out before making room for the outgoing device.
+        if let Some(page) = pages
+            .iter()
+            .position(|p| p.matches(self))
+            .and_then(|i| pages.remove(i))
+        {
+            self.cursor = page.cursor;
+            self.idle_read = page.read;
+        }
+        if pages.len() == IDLE_HISTORY {
+            pages.pop_front();
+        }
+        pages.push_back(IdlePage {
+            worker: std::mem::take(&mut previous.worker),
+            class: previous.class,
+            cap: previous.memory_cap_mb,
+            requested: previous.requested,
+            cursor: previous.cursor,
+            read: previous.idle_read.take(),
+        });
     }
 
     fn offer(&self) -> StockOffer {
@@ -124,22 +148,15 @@ impl FormalNeeds {
         }
         need.member.make_ascii_lowercase();
         if let Some(existing) = queue.iter_mut().find(|n| n.same_slot(&need)) {
+            existing.idle_pages.retain(IdlePage::fresh);
             if existing.same_offer(&need) {
                 need.checked = existing.checked;
                 need.cursor = existing.cursor;
-                need.previous_idle = existing.previous_idle.take();
+                need.idle_read = existing.idle_read.take();
             } else if need.idle {
-                if let Some(previous) = existing.previous_idle.take().filter(|p| p.matches(&need)) {
-                    need.cursor = previous.cursor;
-                }
-                need.previous_idle = Some(IdlePage {
-                    worker: std::mem::take(&mut existing.worker),
-                    class: existing.class,
-                    cap: existing.memory_cap_mb,
-                    requested: existing.requested,
-                    cursor: existing.cursor,
-                });
+                need.switch_idle_device(existing);
             }
+            need.idle_pages = std::mem::take(&mut existing.idle_pages);
             *existing = need;
             return;
         }
@@ -168,7 +185,14 @@ impl FormalNeeds {
         let index = queue.iter().position(|n| !targeted || n.idle)?;
         let mut need = queue.remove(index)?;
         need.checked = true;
-        queue.push_back(need.clone());
+        // The store read runs without the queue lock. A poll may move this
+        // read into history, or evict and recreate the very same offer.
+        need.idle_read = need.idle.then(|| Arc::new(()));
+        let idle_pages = std::mem::take(&mut need.idle_pages);
+        queue.push_back(Need {
+            idle_pages,
+            ..need.clone()
+        });
         Some(need)
     }
 
@@ -183,20 +207,42 @@ impl FormalNeeds {
     }
 
     fn advance(&mut self, lane: &str, need: &Need) {
-        if let Some(current) = self
+        let Some(current) = self
             .0
             .get_mut(lane)
             .into_iter()
             .flatten()
             .find(|n| n.same_slot(need))
-        {
+        else {
+            return;
+        };
+        if !need.idle {
             if current.same_offer(need) {
                 current.cursor = need.cursor;
-            } else if let Some(previous) =
-                current.previous_idle.as_mut().filter(|p| p.matches(need))
-            {
-                previous.cursor = need.cursor;
             }
+            return;
+        }
+        if !need.fresh() || !current.fresh() {
+            return;
+        }
+        let (cursor, read) = if current.same_offer(need) {
+            (&mut current.cursor, &mut current.idle_read)
+        } else if let Some(page) = current
+            .idle_pages
+            .iter_mut()
+            .find(|p| p.matches(need) && p.fresh())
+        {
+            (&mut page.cursor, &mut page.read)
+        } else {
+            return;
+        };
+        if read
+            .as_ref()
+            .zip(need.idle_read.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            *cursor = need.cursor;
+            *read = None;
         }
     }
 }
@@ -255,7 +301,8 @@ impl CanaryDesk {
                 requested: Instant::now(),
                 checked: false,
                 cursor: None,
-                previous_idle: None,
+                idle_pages: VecDeque::new(),
+                idle_read: None,
             },
         );
     }

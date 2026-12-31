@@ -14,7 +14,8 @@ fn business(member: &str) -> Need {
         requested: Instant::now(),
         checked: false,
         cursor: None,
-        previous_idle: None,
+        idle_pages: VecDeque::new(),
+        idle_read: None,
     }
 }
 
@@ -202,6 +203,26 @@ fn alternating_idle_devices_keep_paging_without_buying_an_extra_turn() {
 }
 
 #[test]
+fn three_idle_devices_resume_their_own_pages_in_one_member_slot() {
+    let mut q = FormalNeeds::default();
+    for round in 0..4 {
+        for (worker, job) in [("first", 1), ("second", 2), ("third", 3)] {
+            let mut request = idle("m");
+            request.worker = worker.into();
+            q.record(LANE, request);
+            let offers = q.waiting(LANE);
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].worker, worker);
+            let mut turn = q.next(LANE, true).unwrap();
+            assert_eq!(turn.worker, worker);
+            assert_eq!(turn.cursor, (round > 0).then_some((100 - round, job)));
+            turn.cursor = Some((99 - round, job));
+            q.advance(LANE, &turn);
+        }
+    }
+}
+
+#[test]
 fn a_late_page_only_updates_the_matching_device_until_its_idle_window_expires() {
     let mut q = FormalNeeds::default();
     let original = idle("a");
@@ -211,18 +232,68 @@ fn a_late_page_only_updates_the_matching_device_until_its_idle_window_expires() 
     };
     q.record(LANE, original.clone());
     let mut read = q.next(LANE, true).unwrap();
+    q.record(LANE, idle("a"));
     q.record(LANE, second.clone());
+    q.record(
+        LANE,
+        Need {
+            worker: "third".into(),
+            ..idle("a")
+        },
+    );
     read.cursor = Some((5, 9));
     q.advance(LANE, &read);
     assert_eq!(q.next(LANE, true).unwrap().cursor, None);
     q.record(LANE, original.clone());
-    assert_eq!(q.next(LANE, true).unwrap().cursor, read.cursor);
+    let mut last = q.next(LANE, true).unwrap();
+    assert_eq!(last.cursor, read.cursor);
+    q.record(LANE, second.clone());
+    last.cursor = None;
+    q.advance(LANE, &last);
+    q.record(LANE, original.clone());
+    let mut fresh = q.next(LANE, true).unwrap();
+    assert_eq!(fresh.cursor, None);
+    fresh.cursor = Some((4, 2));
+    q.advance(LANE, &fresh);
     q.record(LANE, second);
     let active = q.0.get_mut(LANE).unwrap().front_mut().unwrap();
-    active.previous_idle.as_mut().unwrap().requested -=
+    active.idle_pages.back_mut().unwrap().requested -=
         Duration::from_millis(crate::internal_api::ONLINE_WINDOW_MS + 1);
     q.record(LANE, original);
     assert_eq!(q.next(LANE, true).unwrap().cursor, None);
+}
+
+#[test]
+fn a_full_idle_history_keeps_hits_but_ignores_reads_from_evicted_devices() {
+    let mut q = FormalNeeds::default();
+    let device = |id: usize| Need {
+        worker: id.to_string(),
+        ..idle("m")
+    };
+    for id in 0..=IDLE_HISTORY {
+        q.record(LANE, device(id));
+        let mut turn = q.next(LANE, true).unwrap();
+        turn.cursor = Some((10, id as i64));
+        q.advance(LANE, &turn);
+    }
+    // Hitting the oldest entry at capacity must not evict its neighbor.
+    q.record(LANE, device(0));
+    let mut late = q.next(LANE, true).unwrap();
+    assert_eq!(late.cursor, Some((10, 0)));
+    for id in 1..=IDLE_HISTORY {
+        q.record(LANE, device(id));
+        assert_eq!(q.next(LANE, true).unwrap().cursor, Some((10, id as i64)));
+    }
+    // One new key evicts only device 0. Its old read cannot skip page one
+    // when that same device joins again before the read completes.
+    q.record(LANE, device(IDLE_HISTORY + 1));
+    q.record(LANE, device(1));
+    assert_eq!(q.next(LANE, true).unwrap().cursor, Some((10, 1)));
+    q.record(LANE, device(0));
+    late.cursor = Some((9, 0));
+    q.advance(LANE, &late);
+    assert_eq!(q.next(LANE, true).unwrap().cursor, None);
+    assert_eq!(q.waiting(LANE).len(), 1);
 }
 
 #[test]
