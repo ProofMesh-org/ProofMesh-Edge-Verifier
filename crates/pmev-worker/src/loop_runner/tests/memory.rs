@@ -321,3 +321,124 @@ fn cumulative_memory_reservation_enforces_60_percent_available_cap() {
         .expect("10_000 + 6_384 == 16_384 fits");
     drop((c, d));
 }
+
+#[test]
+fn single_slot_warns_then_clears_and_submits_the_waiting_draft() {
+    let center = Center::new();
+    let node = NodeProfile {
+        total_ram_mb: 8_033,
+        sandbox_cap_ram_mb: 2_048,
+        memory_tier: MemoryTier::T1_16G,
+        ..profile()
+    };
+    let host = FakeHost {
+        total_mb: AtomicU64::new(node.total_ram_mb.into()),
+        free_mb: AtomicU64::new(3_575),
+        ..FakeHost::default()
+    };
+    center.with(|inner| {
+        inner.advertise_capacity = true;
+        inner.match_offers = Some(node.clone());
+        let mut task = job(1);
+        task.execution_spec.memory_cap_mb = 2_048;
+        inner.jobs.push_back(task);
+    });
+    let engine = FakeEngine::new(|task, _| {
+        assert_eq!(task.execution_spec.memory_cap_mb, 2_048);
+        passed()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("status.json");
+    let hint = || {
+        let status: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        status["onboarding_hint"].as_str().map(str::to_owned)
+    };
+    let settings = Settings {
+        status_file: Some(path.clone()),
+        ..quick()
+    };
+    let shutdown = AtomicBool::new(false);
+    let runner = Runner::new(center.client(), &engine, &host, node, settings, &shutdown);
+    thread::scope(|scope| {
+        scope.spawn(|| runner.run());
+        let _stop = Done(&shutdown);
+        center.wait("first offer", |inner| !inner.claims.is_empty());
+        wait_until("memory gap", PATIENCE, || {
+            hint().is_some_and(|s| s.contains("1822 MiB，额度还差 226 MiB"))
+                && lock(&runner.memory_notices).active()
+        });
+        center.with(|inner| {
+            assert_eq!(
+                center_cap(&runner.profile, inner.claims[0].free_ram_mb),
+                1_822
+            );
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.starts.is_empty());
+        });
+        // 先撤下队中的题，避免“领到任务”掩盖“额度恢复”本身没有解除提醒。
+        let waiting = center.with(|inner| inner.jobs.pop_front().unwrap());
+        host.free_mb.store(4_017, Ordering::SeqCst);
+        center.wait("first sufficient heartbeat", |inner| {
+            inner.heartbeats.iter().any(|h| h.free_ram_mb == 4017)
+        });
+        wait_until("idle without the old warning", PATIENCE, || {
+            hint().is_some_and(|s| !s.contains("额度还差"))
+                && !lock(&runner.memory_notices).active()
+        });
+        center.with(|inner| inner.jobs.push_back(waiting));
+        center.wait("draft submitted", |inner| !inner.submissions.is_empty());
+    });
+    center.with(|inner| {
+        assert_eq!(inner.starts.len(), 1);
+        assert!(inner.declines.is_empty());
+    });
+    assert_eq!(center.results(), [*passed().result]);
+}
+
+#[test]
+fn late_heartbeat_cannot_restore_a_memory_notice_after_a_smaller_job() {
+    let center = Center::new();
+    let engine = FakeEngine::new(|_, _| passed());
+    let host = FakeHost {
+        free_mb: AtomicU64::new(3_575),
+        ..FakeHost::default()
+    };
+    let stop = AtomicBool::new(false);
+    let runner = Runner::new(center.client(), &engine, &host, profile(), quick(), &stop);
+    let active = || lock(&runner.memory_notices).active();
+    let late = Arc::new(AtomicBool::new(false));
+    let fresh = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let (_stop, _late, _fresh) = (Done(&stop), Done(&late), Done(&fresh));
+        scope.spawn(|| runner.run());
+        wait_until("low memory without a status file", PATIENCE, active);
+        let before = center.with(|s| {
+            s.hold_heartbeat = Some(Arc::clone(&late));
+            s.heartbeats.len()
+        });
+        center.wait("low memory reply held", |s| s.heartbeats.len() > before);
+
+        // 额度不足 2048 MiB 仍可完成 1024 MiB 的任务。回包时槽已归还。
+        center.with(|s| {
+            s.hold_heartbeat = Some(Arc::clone(&fresh));
+            s.jobs.push_back(job(1));
+        });
+        center.wait("smaller job submitted", |s| s.submissions.len() == 1);
+        wait_until("slot returned", PATIENCE, || {
+            lock(&runner.running).jobs == 0
+        });
+        assert!(!active());
+        late.store(true, Ordering::SeqCst);
+
+        // 下一次请求已发出，旧回复必已处理，新回复还未返回。
+        center.wait("fresh reply held", |s| s.heartbeats.len() > before + 1);
+        assert!(runner.online.load(Ordering::SeqCst));
+        assert!(!active());
+        fresh.store(true, Ordering::SeqCst);
+        center.wait("fresh sample processed", |s| {
+            s.heartbeats.len() > before + 2
+        });
+        // 刚刚领到小题。同一低额不能跟着每个小题重新刷屏。
+        assert!(!active());
+    });
+}

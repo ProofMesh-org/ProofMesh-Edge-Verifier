@@ -10,6 +10,7 @@ use pmev_cas::local_store::LocalStore;
 use pmev_contract::edge_v2::*;
 
 use super::cache::answer_custody;
+use super::memory_notice::{estimate, Estimate};
 use super::onboarding::{capacity_hint, HeartbeatNotices};
 use super::{lock, CacheReporter, JobEngine, Runner, TICK};
 use crate::client::system_now_ms;
@@ -29,6 +30,7 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut refresh_after = Instant::now();
         let mut refresh = None;
         while !self.stopping() {
+            let memory_epoch = lock(&self.memory_notices).epoch();
             let early = refresh.is_some();
             let capacity = refresh.take().unwrap_or_else(|| self.capacity_report());
             let negotiated = self.client.accepts_capacity_report();
@@ -46,10 +48,11 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
                 running.awaiting_capacity = true;
             }
+            let (free_ram_mb, usable) = self.reported_memory();
             let request = HeartbeatRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),
-                free_ram_mb: self.free_memory_mb(),
+                free_ram_mb,
                 sandbox_slots_free: capacity.available_slots,
                 p2p: self.engine.p2p_status(),
                 cache: cache.next(self.engine.store()),
@@ -96,9 +99,13 @@ impl<E: JobEngine> Runner<'_, E> {
                             call();
                         }
                     }
-                    if let Some(hint) = notices.success(self.write_status(&reply)) {
-                        log!("{hint}");
-                    }
+                    self.write_status(
+                        &reply,
+                        memory_epoch,
+                        &capacity,
+                        usable.then_some(request.free_ram_mb),
+                        &mut notices,
+                    );
                     custody = reply
                         .custody_challenge
                         .map(|challenge| answer_custody(&challenge, self.engine.store()));
@@ -122,6 +129,7 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.note_quarantine(&error);
                     lock(&self.admission).heartbeat_failed = true;
                     self.online.store(false, Ordering::SeqCst);
+                    self.invalidate_memory_notice(false);
                     if let Some(hint) = notices.failure(&error) {
                         log!(
                             "heartbeat failed: {error}; retrying in {}s{hint}",
@@ -227,14 +235,52 @@ impl<E: JobEngine> Runner<'_, E> {
         }
     }
 
-    /// 供 `status` 子命令读取。写失败不影响运行。
-    fn write_status(&self, reply: &HeartbeatResponse) -> Option<&'static str> {
-        let path = self.settings.status_file.as_ref()?;
+    /// 窗口提醒不依赖状态文件。用成功上报的读数计算，回包后核对当前报价是否仍在门槛同侧。
+    fn write_status(
+        &self,
+        reply: &HeartbeatResponse,
+        epoch: u64,
+        reported: &CapacityReport,
+        free_mb: Option<u32>,
+        notices: &mut HeartbeatNotices,
+    ) {
+        let sample = free_mb
+            .and_then(|free| estimate(&self.profile, self.settings.max_memory_mb, reported, free));
+        let path = self.settings.status_file.as_ref();
+        let running = *lock(&self.running);
+        let (capacity, constraint, current_cap) = self.capacity_snapshot(running);
+        let hint = capacity_hint(&capacity.capacity_reason, reply.drain);
+        let confirmed = sample.filter(|s| {
+            capacity.capacity_reason == reported.capacity_reason
+                && s.still_applies(current_cap)
+                && self.check_admission().is_ok()
+                && running.jobs == 0
+        });
+        // 领取和暂停也会撤下提醒。只在提醒锁内排定输出次序，不持此锁探测宿主或写文件。
+        let warning = {
+            let mut state = lock(&self.memory_notices);
+            let current = state.epoch() == epoch;
+            let low = confirmed.filter(|s| current && s.is_low());
+            let changed = state.observe(epoch, confirmed, Instant::now());
+            let announce = reply.drain || (path.is_some() && current && running.jobs == 0);
+            let fallback = notices.success(announce.then_some(hint));
+            if let Some(message) = &changed {
+                log!("{message}");
+            }
+            // 已解释额度、刚刚解除或读数矛盾时，不再报告“有接单余量”。
+            let stale = sample.is_some() && confirmed.is_none();
+            let skip_ok = capacity.capacity_reason == "ok" && (changed.is_some() || stale);
+            if let Some(message) = fallback.filter(|_| low.is_none() && !skip_ok) {
+                log!("{message}");
+            }
+            low.map(Estimate::warning)
+        };
+        let Some(path) = path else {
+            return;
+        };
         let usage = self.engine.store().map(LocalStore::usage);
         let p2p = self.engine.p2p_status();
-        let running = *lock(&self.running);
-        let (capacity, constraint) = self.capacity_snapshot(running);
-        let hint = capacity_hint(&capacity.capacity_reason, reply.drain);
+        let snapshot = warning.as_deref().unwrap_or(hint);
         let trust_root_outdated = lock(&self.admission).trust_root_outdated;
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
@@ -247,7 +293,7 @@ impl<E: JobEngine> Runner<'_, E> {
             "resource_constraint": constraint,
             "sandbox_slots_free": capacity.available_slots,
             "capacity_reason": capacity.capacity_reason,
-            "onboarding_hint": format!("上次心跳时，{hint}当前状态待确认。"),
+            "onboarding_hint": format!("上次心跳时，{snapshot}当前状态待确认。"),
             "slots": self.settings.slots,
             "total_ram_mb": self.profile.total_ram_mb,
             "sandbox_cap_ram_mb": self.profile.sandbox_cap_ram_mb,
@@ -266,7 +312,5 @@ impl<E: JobEngine> Runner<'_, E> {
         });
         let staged = path.with_extension("tmp");
         let _ = fs::write(&staged, status.to_string()).and_then(|()| fs::rename(&staged, path));
-        // 正常工作时，槽位频繁占用、释放，只更新快照。空闲时才提示用户状态变化。
-        (running.jobs == 0 || reply.drain).then_some(hint)
     }
 }

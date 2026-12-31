@@ -17,7 +17,7 @@ pub(super) fn capacity_hint(reason: &str, center_drain: bool) -> &'static str {
         "slots_busy" => "本机暂时没有空位，等待已有任务释放资源。",
         "paused" => "程序更新期间暂停接新任务。",
         "draining" => "本机暂停接新任务。",
-        "ok" => "本机估算有接单余量。心跳无法确认考核进度或业务接单资格。",
+        "ok" => "本机估算有接单余量，具体题目还要看单题内存要求。心跳无法确认考核进度或业务接单资格。",
         _ => "接单状态待确认，请查看矿机运行日志。",
     }
 }
@@ -82,7 +82,7 @@ impl ClaimNotices {
         } else {
             (
                 &mut self.empty,
-                "本轮未派单。中心未说明原因，无法判断是否在等待考核或已有业务接单资格。",
+                "本轮未派单。中心未说明原因，仅凭本机估算无法判断是否在等待考核或已有业务接单资格。可另开窗口，用相同配置运行 pmev-worker progress 查询中心记录。",
             )
         };
         (!std::mem::replace(seen, true)).then_some(message)
@@ -171,7 +171,9 @@ mod tests {
     fn only_explain_the_first_empty_reply_and_first_lease() {
         let mut notices = ClaimNotices::default();
         let empty = notices.note(false).unwrap();
-        assert!(empty.contains("本轮未派单") && empty.contains("无法判断是否在等待考核"));
+        assert!(empty.contains("本轮未派单") && empty.contains("中心未说明原因"));
+        assert!(empty.contains("仅凭本机估算无法判断是否在等待考核"));
+        assert!(empty.contains("相同配置") && empty.contains("pmev-worker progress"));
         let assigned = notices.note(true).unwrap();
         assert!(assigned.contains("本次任务") && assigned.contains("无法证明考核通过"));
         for _ in 0..10 {

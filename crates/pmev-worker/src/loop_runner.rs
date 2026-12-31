@@ -38,6 +38,7 @@ mod capacity;
 mod claim;
 mod execution;
 mod heartbeat;
+mod memory_notice;
 mod onboarding;
 mod prewarm;
 mod submit;
@@ -262,6 +263,7 @@ pub struct Runner<'a, E> {
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
     claiming: Mutex<onboarding::ClaimNotices>,
+    memory_notices: Mutex<memory_notice::MemoryNotices>,
     running: Mutex<Running>,
     /// 中心在心跳里建议空闲时提前预热的资料包列表。
     prewarm_packs: Mutex<Vec<PackRef>>,
@@ -355,6 +357,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             admission: Mutex::default(),
             leave_by: OnceLock::new(),
             claiming: Mutex::default(),
+            memory_notices: Mutex::default(),
             running: Mutex::default(),
             prewarm_packs: Mutex::new(Vec::new()),
             active_prewarm_cancel: Mutex::new(None),
@@ -378,6 +381,18 @@ impl<'a, E: JobEngine> Runner<'a, E> {
         lock(&self.admission).updater_paused = paused;
         if paused {
             self.interrupt_prewarm();
+            self.invalidate_memory_notice(false);
+        }
+    }
+
+    fn invalidate_memory_notice(&self, assigned: bool) {
+        if self.effective_slots() != 1 {
+            return;
+        }
+        // 与心跳按同一顺序更新和输出，防止旧报到在领单后重新挂出提醒。
+        let mut notices = lock(&self.memory_notices);
+        if let Some(hint) = notices.invalidate(assigned) {
+            log!("{hint}");
         }
     }
 
