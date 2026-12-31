@@ -66,7 +66,10 @@ mod quorum_repo;
 mod uptime;
 mod worker_repo;
 
-pub use canary_repo::{DraftProgress, NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
+pub use canary_repo::{
+    DraftProgress, NewCanary, ReportedCanary, RescindOutcome, StockOffer, StockPurpose,
+    StoredCanary,
+};
 pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};

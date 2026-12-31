@@ -3,7 +3,19 @@
 //! observations go through a read-only connection.
 use super::*;
 
-async fn seed(rig: &RealChain, worker: &Process, numbers: impl IntoIterator<Item = u32>) {
+async fn center() -> RealChain {
+    real_chain_configured(false, false, &identity_host().await, |vars| {
+        vars.insert("PM_VERIFY_EDGE_IDLE_FORMAL_PROBATION".into(), "1".into());
+    })
+    .await
+}
+
+async fn seed(
+    rig: &RealChain,
+    worker: &Process,
+    numbers: impl IntoIterator<Item = u32>,
+    submitter: Option<&str>,
+) {
     for n in numbers {
         let tail = format!("{n:02x}").repeat(15) + "af";
         let mut j = job(
@@ -15,6 +27,9 @@ async fn seed(rig: &RealChain, worker: &Process, numbers: impl IntoIterator<Item
         );
         j["request"]["work_id"] = json!(format!("work-{n}"));
         j["request"]["delivery_id"] = json!(format!("vj_{tail}"));
+        if let Some(member) = submitter {
+            j["submitter_member_id"] = json!(member);
+        }
         let (code, view) = rig.host.enqueue(&j).await;
         assert_eq!(code, 200, "{view:?}");
         let result = until(150, "no signed seed", [&rig.server, worker], async || {
@@ -123,6 +138,18 @@ fn second(rig: &RealChain) -> (tempfile::TempDir, Process) {
     (home, worker)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs sandboxed pmev-worker, PMEV_TEST_LEAN, PMEV_KPROOF_EXPORT and PMEV_REPLAY"]
+async fn no_business_after_join() {
+    let rig = center().await;
+    let seed_worker = start_worker(rig.home.path(), &rig.config);
+    let ids = [41, 43, 44, 46, 47, 48];
+    seed(&rig, &seed_worker, ids, None).await;
+    drop(seed_worker);
+    let (_home, examinee) = second(&rig);
+    qualify(&rig, &examinee, OTHER_TOKEN, &ids).await;
+}
+
 fn stock_ids(db: &rusqlite::Connection) -> BTreeSet<String> {
     db.prepare(
         "SELECT c.canary_id FROM canaries c JOIN jobs j USING(job_id)
@@ -164,7 +191,7 @@ async fn sixteen_ready_questions_across_an_opt_in_restart() {
     let db = probe_db(&rig);
     let first = start_worker(rig.home.path(), &rig.config);
     let ids: Vec<u32> = (1..=32).collect();
-    seed(&rig, &first, ids.iter().copied()).await;
+    seed(&rig, &first, ids.iter().copied(), None).await;
     full_stock(&rig, &first, &db).await;
     drop(first);
     let old = stock_ids(&db);
@@ -238,4 +265,60 @@ async fn sixteen_ready_questions_across_an_opt_in_restart() {
         .unwrap();
     assert_eq!((total, signed), (32, 32));
     println!("opted in: first from original stock, initial samples used={}, total signed origins={signed}",used.intersection(&old).count());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs full_chain tools and natural stock rounds (several minutes)"]
+async fn full_seen_stock_rotates_without_orders() {
+    let rig = center().await;
+    let db = probe_db(&rig);
+    let first = start_worker(rig.home.path(), &rig.config);
+    // B submitted the original work and A checked it. Thus neither member
+    // can take any of the first sixteen samples, even on another device.
+    let digest = hex::encode(Sha256::digest(OTHER_TOKEN));
+    let member_b = format!("member-{}", &digest[..12]);
+    seed(&rig, &first, 1..=32, Some(&member_b)).await;
+    full_stock(&rig, &first, &db).await;
+    let old = stock_ids(&db);
+    assert_eq!(old.len(), 16);
+    assert_eq!(score(&db, WORKER_TOKEN), Some(("probation".into(), 0, 0)));
+    drop(first);
+    let ids = [41, 43, 44, 46, 47, 48];
+    let (_home, other) = second(&rig);
+    seed(&rig, &other, ids, None).await;
+    drop(other);
+    // A's last poll may have left a live replenishment hint. In that
+    // case rotation is allowed as soon as B's first signature arrives.
+    assert_eq!(score(&db, OTHER_TOKEN), Some(("probation".into(), 0, 0)));
+    let current = stock_ids(&db);
+    assert_eq!(current.len(), 16);
+    let new: Vec<_> = current.difference(&old).collect();
+    assert!(new.len() <= 1, "one uncovered member needs one replacement");
+    for sample in &new {
+        let work: String = db
+            .query_row(
+                "SELECT work_id FROM jobs JOIN canaries USING(job_id) WHERE canary_id=?1",
+                [sample],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ids.iter().any(|n| work == format!("work-{n}")));
+    }
+    println!(
+        "six independent signed sources, early replacements={}",
+        new.len()
+    );
+    let returning = start_worker(rig.home.path(), &rig.config);
+    qualify(&rig, &returning, WORKER_TOKEN, &ids).await;
+    assert!(stock(&db) <= 16);
+    let assigned_old: u32 = db
+        .query_row(
+            "SELECT COUNT(*) FROM canaries JOIN jobs USING(job_id)
+         WHERE worker_id IS NOT NULL AND CAST(substr(work_id,6) AS INTEGER) <= 32",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(assigned_old, 0);
+    assert_ne!(stock_ids(&db), old);
 }

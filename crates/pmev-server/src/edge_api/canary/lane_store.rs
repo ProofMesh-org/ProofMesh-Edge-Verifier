@@ -50,6 +50,7 @@ impl LaneCanaries<'_> {
         &self,
         record: &CanaryRecord,
         replace: Option<&str>,
+        waiting: &[pmev_store::StockOffer],
     ) -> Result<bool, StoreError> {
         // Limits must be those of the original, or they would give the canary away.
         let Some(origin) = self.store.job(self.lane_id, &record.origin_request_id)? else {
@@ -87,8 +88,13 @@ impl LaneCanaries<'_> {
                 },
             },
         };
-        self.store
-            .stock_formal_canary(new, &record.origin_request_id, replace, now_ms())
+        self.store.stock_formal_canary_for(
+            new,
+            &record.origin_request_id,
+            replace,
+            waiting,
+            now_ms(),
+        )
     }
 }
 
@@ -96,7 +102,7 @@ impl CanaryStore for LaneCanaries<'_> {
     type Error = StoreError;
 
     fn insert(&mut self, record: &CanaryRecord) -> Result<bool, StoreError> {
-        self.stock_formal(record, None)
+        self.stock_formal(record, None, &[])
     }
 
     fn ready(

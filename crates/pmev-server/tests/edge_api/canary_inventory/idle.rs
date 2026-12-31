@@ -90,6 +90,38 @@ async fn idle_formal_progresses_without_orders_and_stops_at_active() {
     assert_eq!(rig.metrics.canaries_caught.get(), 4);
 }
 
+#[tokio::test]
+async fn idle_formal_rotates_full_seen_stock_only_after_new_independent_sources() {
+    let rig = idle_rig().await;
+    let sign = signer(&rig.dir);
+    common::register(&rig.store, "1");
+    for n in 1..=40 {
+        seed_signed(&rig, &sign, distinct_job(n), "1");
+    }
+    stock(&rig, 16).await;
+    let old = ready(&rig);
+    assert_eq!(old.len(), 16);
+    let node = rig.node(1).await;
+    assert_eq!(node.claim_for(2, "lean4:l1").await.0, 204);
+    inventory(&rig, "ready", 16).await;
+    assert_eq!(ready(&rig), old);
+
+    common::register(&rig.store, "independent");
+    let six = [41, 43, 44, 46, 47, 48];
+    for n in six {
+        seed_signed(&rig, &sign, distinct_job(n), "independent");
+    }
+    // No artificial stock poke. The next idle poll requests targeted
+    // replenishment and the ordinary business queue remains empty.
+    let mut used = std::collections::BTreeSet::new();
+    for n in 1..=4 {
+        let work = catch(&rig, &node, n).await;
+        assert!(six.iter().any(|i| format!("work-{i}") == work));
+        assert!(used.insert(work));
+        assert!(ready(&rig).len() <= 16);
+    }
+}
+
 async fn seeded_rig() -> Rig {
     let rig = idle_rig().await;
     common::register(&rig.store, "independent");

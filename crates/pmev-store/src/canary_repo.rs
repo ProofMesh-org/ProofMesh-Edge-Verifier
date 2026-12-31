@@ -23,6 +23,7 @@ pub use draft::DraftProgress;
 pub(crate) use draft::{defer_probe, ensure_draft_storage};
 pub(crate) use formal::draft_allows_formal;
 pub(crate) use inventory::memory_predicate;
+pub use inventory::{StockOffer, StockPurpose};
 
 use crate::{error::Result, job_repo::NewJob};
 use pmev_contract::{
