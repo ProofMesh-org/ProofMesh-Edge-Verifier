@@ -102,6 +102,7 @@ pub struct CanaryDesk {
     metrics: Arc<Metrics>,
     capacity_reports: CapacityReports,
     stock_poke: Arc<Notify>,
+    idle_miss: Notify,
     formal_needs: Mutex<stock::FormalNeeds>,
     judge_poke: Arc<Notify>,
     judge_cursor: AtomicU64,
@@ -165,6 +166,7 @@ impl CanaryDesk {
             metrics,
             capacity_reports,
             stock_poke: Arc::new(Notify::new()),
+            idle_miss: Notify::new(),
             formal_needs: Mutex::default(),
             judge_poke,
             judge_cursor: AtomicU64::new(0),
@@ -293,49 +295,75 @@ impl CanaryDesk {
     }
 }
 
-async fn repeat(
-    desk: Arc<CanaryDesk>,
+// Stop waiting even if a slow checker has already entered a kernel run.
+async fn background_round(
+    gate: &BlockingGate,
+    desk: &Arc<CanaryDesk>,
     round: fn(&CanaryDesk),
-    interval: Duration,
-    poke: Arc<Notify>,
-    mut shutdown: watch::Receiver<bool>,
-) {
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let worker = desk.clone();
+    let work = gate.run(move || {
+        round(&worker);
+        Ok(())
+    });
+    let done: Result<(), ApiError> = tokio::select! {
+        () = stopped(shutdown) => return false,
+        done = work => done,
+    };
+    if done.is_err() {
+        tracing::error!("a canary task failed");
+    }
+    true
+}
+
+pub async fn run_stock(desk: Arc<CanaryDesk>, mut shutdown: watch::Receiver<bool>) {
+    use tokio::time::{sleep_until, Instant};
+    // One checker loop for both tasks. Repeated empty polls can only ask
+    // for a bounded targeted pass, never advance ordinary warm-up or delay
+    // the normal stock deadline.
     let gate = BlockingGate::new(1, Duration::from_secs(5));
+    let mut full = Instant::now();
+    let mut targeted = full;
     loop {
-        let worker = desk.clone();
-        let work = gate.run(move || {
-            round(&worker);
-            Ok(())
-        });
-        // A kernel run may be long. What it was for is not worth waiting at shutdown.
-        let done: Result<(), ApiError> = tokio::select! {
+        let ordinary = tokio::select! {
+            biased;
             () = stopped(&mut shutdown) => return,
-            done = work => done,
+            () = desk.stock_poke.notified() => true,
+            () = sleep_until(full) => true,
+            () = async {
+                sleep_until(targeted).await;
+                desk.idle_miss.notified().await;
+            } => false,
         };
-        if done.is_err() {
-            tracing::error!("a canary task failed");
+        let round = if ordinary {
+            CanaryDesk::restock_all
+        } else {
+            CanaryDesk::restock_waiting
+        };
+        if !background_round(&gate, &desk, round, &mut shutdown).await {
+            return;
         }
-        tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            () = poke.notified() => {}
-            () = tokio::time::sleep(interval) => {}
+        if ordinary {
+            full = Instant::now() + STOCK_INTERVAL;
+        } else {
+            targeted = Instant::now() + Duration::from_secs(5);
         }
     }
 }
 
-pub async fn run_stock(desk: Arc<CanaryDesk>, shutdown: watch::Receiver<bool>) {
-    let poke = desk.stock_poke.clone();
-    repeat(
-        desk,
-        CanaryDesk::restock_all,
-        STOCK_INTERVAL,
-        poke,
-        shutdown,
-    )
-    .await;
-}
-
 /// Judges now and again whenever `poke` fires.
-pub async fn run_judge(desk: Arc<CanaryDesk>, poke: Arc<Notify>, shutdown: watch::Receiver<bool>) {
-    repeat(desk, CanaryDesk::judge_all, JUDGE_INTERVAL, poke, shutdown).await;
+pub async fn run_judge(
+    desk: Arc<CanaryDesk>,
+    poke: Arc<Notify>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let gate = BlockingGate::new(1, Duration::from_secs(5));
+    while background_round(&gate, &desk, CanaryDesk::judge_all, &mut shutdown).await {
+        tokio::select! {
+            () = stopped(&mut shutdown) => return,
+            () = poke.notified() => {}
+            () = tokio::time::sleep(JUDGE_INTERVAL) => {}
+        }
+    }
 }

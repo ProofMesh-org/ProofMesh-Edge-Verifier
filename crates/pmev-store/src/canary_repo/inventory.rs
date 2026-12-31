@@ -16,15 +16,26 @@ use pmev_contract::pm_v1::{is_valid_identifier, LeanPayload, DRAFT_CAPABILITY};
 use pmev_contract::tier::HOME_LEAF_ESTIMATE_MB;
 use rusqlite::{params, OptionalExtension};
 
+mod coverage;
+use coverage::Coverage;
+
 /// The record repeats the source, so allow for it and some metadata.
 const MAX_RECORD_BYTES: usize = 2 * MAX_PAYLOAD_BYTES;
 
+/// Informational only. A valid grant and a fresh claim are still mandatory.
 #[derive(Clone, Copy)]
-struct Target<'a> {
-    worker: &'a str,
-    cap: u32,
-    restricted: bool,
-    class: Option<pmev_contract::edge_v2::MemoryClass>,
+pub enum StockPurpose {
+    Business,
+    Probation,
+    PublicAudit,
+}
+
+#[derive(Clone)]
+pub struct StockOffer {
+    pub worker: String,
+    pub cap: u32,
+    pub purpose: StockPurpose,
+    pub class: Option<MemoryClass>,
 }
 
 pub(crate) fn memory_predicate(class: Option<MemoryClass>) -> String {
@@ -95,7 +106,7 @@ impl Store {
     /// Add a confirmed canary. Returns false, storing nothing, if its canary ID or
     /// content digest is in use anywhere, or its request ID in its lane.
     pub fn insert_canary(&self, new: NewCanary, now_ms: u64) -> Result<bool> {
-        self.save_canary(new, now_ms, None)
+        self.save_canary(new, now_ms, None, &[])
     }
 
     /// Save a freshly confirmed formal sample. If the lane is full, replace
@@ -108,11 +119,24 @@ impl Store {
         replace: Option<&str>,
         now_ms: u64,
     ) -> Result<bool> {
+        self.stock_formal_canary_for(new, origin_request_id, replace, &[], now_ms)
+    }
+
+    /// Forging can take long enough for another assignment to change
+    /// coverage. Re-evaluate the latest waiting snapshot in the writer.
+    pub fn stock_formal_canary_for(
+        &self,
+        new: NewCanary,
+        origin_request_id: &str,
+        replace: Option<&str>,
+        waiting: &[StockOffer],
+        now_ms: u64,
+    ) -> Result<bool> {
         check(
             new.job.payload.request.capability != DRAFT_CAPABILITY,
             "not a formal canary",
         )?;
-        self.save_canary(new, now_ms, Some((origin_request_id, replace)))
+        self.save_canary(new, now_ms, Some((origin_request_id, replace)), waiting)
     }
 
     fn save_canary(
@@ -120,6 +144,7 @@ impl Store {
         new: NewCanary,
         now_ms: u64,
         formal: Option<(&str, Option<&str>)>,
+        waiting: &[StockOffer],
     ) -> Result<bool> {
         let formal = formal.map(|(source, old)| (source.to_owned(), old.map(str::to_owned)));
         let NewCanary {
@@ -136,6 +161,21 @@ impl Store {
         let now = int(now_ms)?;
         let submitter = job.payload.submitter_member_id.clone();
         let (job, bytes) = prepare_job(job)?;
+        let recheck = match &formal {
+            Some((_, Some(old))) if !waiting.is_empty() => {
+                let alternatives = self.read(|conn| {
+                    Coverage::alternatives(
+                        conn,
+                        &job.lane_id,
+                        &job.request.capability,
+                        &job.request.environment_id,
+                        old,
+                    )
+                })?;
+                Some((Coverage::new(waiting)?, alternatives))
+            }
+            _ => None,
+        };
         let _held = self.inner.payloads.hold_one(&job.sha256);
         self.inner.payloads.put(&job.sha256, &bytes)?;
         self.write(Durability::Normal, move |conn, ctx| {
@@ -188,7 +228,7 @@ impl Store {
                         .prepare_cached(
                             "SELECT j.job_id FROM canaries c JOIN jobs j USING (job_id)
                          WHERE c.canary_id = ?1 AND c.worker_id IS NULL AND j.state = 'queued'
-                           AND j.canary_kind <> 'formal_probe'
+                           AND j.canary_kind NOT IN ('formal_probe','draft_probe')
                            AND j.lane_id = ?2 AND j.capability = ?3 AND j.environment_id = ?4",
                         )?
                         .query_row(
@@ -199,6 +239,18 @@ impl Store {
                     let Some(job_id) = unused else {
                         return Ok(false);
                     };
+                    if let Some((coverage, alternatives)) = recheck {
+                        if coverage.last_choice(
+                            conn,
+                            &job.lane_id,
+                            &request.capability,
+                            &request.environment_id,
+                            job_id,
+                            &alternatives,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
                     end_canary(conn, job_id, now)?;
                 }
             }
@@ -248,40 +300,32 @@ impl Store {
         environment_id: &str,
         waiting: &[(String, u32)],
     ) -> Result<Option<String>> {
+        let offers: Vec<_> = waiting
+            .iter()
+            .map(|(worker, cap)| StockOffer {
+                worker: worker.clone(),
+                cap: *cap,
+                class: None,
+                purpose: StockPurpose::Business,
+            })
+            .collect();
+        self.formal_replacement(lane_id, capability, environment_id, &offers)
+    }
+
+    /// A probationer needs independent work even between business draws.
+    /// Do not remove the only usable sample of another waiting member.
+    pub fn formal_replacement(
+        &self,
+        lane_id: &str,
+        capability: &str,
+        environment_id: &str,
+        waiting: &[StockOffer],
+    ) -> Result<Option<String>> {
         if capability == DRAFT_CAPABILITY {
             return Ok(None);
         }
-        let waiting = serde_json::to_string(waiting)
-            .map_err(|_| StoreError::Invalid("invalid canary demand"))?;
-        self.read(|conn| {
-            let mut stmt = conn.prepare_cached(&format!(
-                "WITH stock AS MATERIALIZED (
-                     SELECT c.canary_id, j.job_id, j.project_id, j.work_id,
-                            j.min_memory_tier, j.est_peak_ram_mb
-                     FROM canaries c JOIN jobs j USING (job_id)
-                     WHERE c.worker_id IS NULL AND j.state = 'queued' AND j.lane_id = ?1
-                       AND j.canary_kind <> 'formal_probe'
-                       AND j.capability = ?2 AND j.environment_id = ?3
-                 ), coverage AS (
-                     SELECT j.job_id, count(*) OVER (PARTITION BY w.worker_id) AS choices
-                     FROM stock j CROSS JOIN json_each(?4) offer
-                     JOIN workers w ON w.worker_id = json_extract(offer.value, '$[0]')
-                     WHERE w.canary_due AND w.trust_state <> 'quarantined'
-                       AND j.min_memory_tier <= w.memory_tier
-                       AND j.est_peak_ram_mb <= json_extract(offer.value, '$[1]')
-                       AND NOT {MEMBER_SAW_WORK}
-                 )
-                 SELECT s.canary_id FROM stock s LEFT JOIN coverage USING (job_id)
-                 GROUP BY s.job_id
-                 ORDER BY count(*) FILTER (WHERE choices = 1), count(choices), s.job_id LIMIT 1"
-            ))?;
-            Ok(stmt
-                .query_row(
-                    params![lane_id, capability, environment_id, waiting],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })
+        let coverage = Coverage::new(waiting)?;
+        self.read(|conn| coverage.nominate(conn, lane_id, capability, environment_id))
     }
 
     /// Only for a worker still due, with no pending assignment or suitable
@@ -303,11 +347,37 @@ impl Store {
             capability,
             environment_id,
             limit,
-            Some(Target {
-                worker: worker_and_cap_mb.0,
+            Some(StockOffer {
+                worker: worker_and_cap_mb.0.into(),
                 cap: worker_and_cap_mb.1,
-                restricted: false,
+                purpose: StockPurpose::Business,
                 class: None,
+            }),
+            cursor,
+        )
+    }
+
+    /// A probation exam can be due independently of the random business
+    /// audit draw. Never change that draw just to request a replacement.
+    pub fn idle_canary_origins(
+        &self,
+        lane_id: &str,
+        capability: &str,
+        environment_id: &str,
+        limit: u32,
+        offer: (&str, u32, Option<pmev_contract::edge_v2::MemoryClass>),
+        cursor: &mut Option<(i64, i64)>,
+    ) -> Result<(Vec<LeanPayload>, usize)> {
+        self.formal_sources(
+            lane_id,
+            capability,
+            environment_id,
+            limit,
+            Some(StockOffer {
+                worker: offer.0.into(),
+                cap: offer.1,
+                purpose: StockPurpose::Probation,
+                class: offer.2,
             }),
             cursor,
         )
@@ -336,10 +406,10 @@ impl Store {
             "lean4:l1",
             &permit.environment_id,
             limit,
-            Some(Target {
-                worker: &permit.worker_id,
+            Some(StockOffer {
+                worker: permit.worker_id.clone(),
                 cap,
-                restricted: true,
+                purpose: StockPurpose::PublicAudit,
                 class,
             }),
             cursor,
@@ -352,7 +422,7 @@ impl Store {
         capability: &str,
         environment_id: &str,
         limit: u32,
-        target: Option<Target<'_>>,
+        target: Option<StockOffer>,
         cursor: &mut Option<(i64, i64)>,
     ) -> Result<(Vec<LeanPayload>, usize)> {
         let before = cursor.take().unwrap_or((i64::MAX, i64::MAX));
@@ -363,16 +433,13 @@ impl Store {
         // Keeps `prune_settled` from removing the files in between.
         let _held = self.inner.payloads.hold_all();
         let digests: Vec<String> = self.read(|conn| {
-            use pmev_contract::{edge_v2::MemoryClass, tier::HOME_LEAF_ESTIMATE_MB};
-            let restricted = target.is_some_and(|t| t.restricted);
-            let class=match target.and_then(|t|t.class) {
-                Some(MemoryClass::Split)=>format!("j.est_peak_ram_mb <= {HOME_LEAF_ESTIMATE_MB} AND j.infra_oom_escalations=0"),
-                Some(MemoryClass::Whole)=>format!("(j.est_peak_ram_mb > {HOME_LEAF_ESTIMATE_MB} OR j.infra_oom_escalations>0)"),
-                None=>"1".into(),
-            };
+            let target = target.as_ref();
+            let restricted = target.is_some_and(|t| matches!(t.purpose,StockPurpose::PublicAudit));
+            let idle = target.is_some_and(|t| matches!(t.purpose,StockPurpose::Probation));
+            let class = memory_predicate(target.and_then(|t|t.class));
             let tier=if restricted {"j.min_memory_tier=1"} else {"j.min_memory_tier <= w.memory_tier"};
             let fits = format!(
-                "{tier} AND {class} AND j.est_peak_ram_mb <= ?5
+                "{tier} AND {class} AND j.est_peak_ram_mb <= min(?5,w.sandbox_cap_ram_mb)
                  AND j.submitter_member_id IS NOT NULL AND NOT {MEMBER_SAW_WORK}"
             );
             let (due, public_origin, public_sample) = if restricted {
@@ -382,14 +449,18 @@ impl Store {
                  "EXISTS (SELECT 1 FROM admission_orders a WHERE a.job_id=j.job_id AND a.public_l1=1)",
                  "EXISTS (SELECT 1 FROM admission_orders a WHERE a.public_l1=1 AND a.lane_id=j.lane_id
                     AND a.request_id=CASE WHEN json_valid(c.record) THEN json_extract(c.record,'$.origin_request_id') END)")
+            } else if idle {
+                ("w.trust_state='probation'", "1", "NOT j.trusted_only AND NOT j.center_only AND NOT j.isolated AND j.authoritative_attempts<j.max_attempts")
             } else { ("w.canary_due","1","1") };
-            if let Some(Target{worker:worker_id,cap,..}) = target {
+            if let Some(StockOffer{worker:worker_id,cap,..}) = target {
                 let needs: bool = conn.prepare_cached(&format!(
                     "SELECT EXISTS (SELECT 1 FROM workers w
                      WHERE w.worker_id = ?4 AND {due} AND w.trust_state <> 'quarantined'
                        AND NOT EXISTS (
-                         SELECT 1 FROM canaries c JOIN jobs j USING (job_id)
-                         WHERE j.lane_id = ?1 AND j.capability = ?2 AND j.environment_id = ?3
+                         SELECT 1 FROM canaries c INDEXED BY idx_canaries_worker
+                         CROSS JOIN jobs j USING (job_id)
+                         WHERE (c.worker_id IS NULL OR c.worker_id = w.worker_id)
+                           AND j.lane_id = ?1 AND j.capability = ?2 AND j.environment_id = ?3
                            AND j.canary_kind <> 'formal_probe'
                            AND {public_sample}
                            AND ((c.worker_id = w.worker_id AND j.state NOT IN ('completed', 'exhausted'))
@@ -401,7 +472,7 @@ impl Store {
                 }
             }
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT j.payload_sha256, j.updated_at_ms, j.job_id FROM jobs j WHERE {SIGNED_PASS}
+                "SELECT j.payload_sha256, j.updated_at_ms, j.job_id FROM jobs j INDEXED BY idx_jobs_settled WHERE {SIGNED_PASS}
                    AND {public_origin}
                    AND j.lane_id = ?1 AND j.capability = ?2 AND j.environment_id = ?3
                    AND (j.updated_at_ms, j.job_id) < (?7, ?8)
@@ -410,7 +481,7 @@ impl Store {
                  ORDER BY j.updated_at_ms DESC, j.job_id DESC LIMIT ?6"
             ))?;
             let mut rows = stmt.query(params![
-                lane_id, capability, environment_id, target.map(|t| t.worker),
+                lane_id, capability, environment_id, target.map(|t| &t.worker),
                 target.map(|t| t.cap), limit + 1, before.0, before.1,
             ])?;
             let mut page = Vec::new();

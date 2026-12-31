@@ -118,6 +118,7 @@ impl CanaryDesk {
             }
             // A full lane of seen work is a miss. No claim executes Lean.
             self.metrics.idle_formal_no_sample.add(1);
+            self.need_idle_sample(&lane.id, &w, demand.memory_cap_mb, demand.memory_class);
         }
         Ok(Attempt::Wait)
     }
