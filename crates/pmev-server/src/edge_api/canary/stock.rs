@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 /// Unused canaries kept per lane.
 const STOCK: usize = 16;
 /// Forged in one round, so that a lane does not starve the others.
@@ -22,7 +25,8 @@ const NEED_TTL: Duration = Duration::from_secs(2 * 3600);
 
 /// Missed substitutions and idle probation polls share one bounded queue.
 /// Hints never reserve a sample, authorize a claim, or change durable debt.
-/// Keep at most one per member, even across devices. No kernel work on claim.
+/// Each member gets at most one hint per purpose across all devices.
+/// The 64-member limit therefore bounds this queue at 192 hints per lane.
 #[derive(Default)]
 pub(super) struct FormalNeeds(BTreeMap<String, VecDeque<Need>>);
 
@@ -47,14 +51,28 @@ impl Need {
             NEED_TTL
         };
         self.requested.elapsed() < ttl
+            && self
+                .permit
+                .as_ref()
+                .is_none_or(|p| p.expires_at_ms > now_ms())
+    }
+
+    fn same_slot(&self, other: &Self) -> bool {
+        self.member == other.member
+            && self.idle == other.idle
+            && self.permit.is_some() == other.permit.is_some()
     }
 
     fn same_offer(&self, other: &Self) -> bool {
-        self.worker == other.worker
+        self.same_slot(other)
+            && self.worker == other.worker
             && self.class == other.class
             && self.memory_cap_mb == other.memory_cap_mb
-            && self.idle == other.idle
-            && self.permit.is_some() == other.permit.is_some()
+            && match (&self.permit, &other.permit) {
+                (Some(a), Some(b)) => a.same_grant(b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     fn offer(&self) -> StockOffer {
@@ -74,40 +92,47 @@ impl Need {
 }
 
 impl FormalNeeds {
-    fn record(&mut self, lane: &str, need: Need) {
+    fn record(&mut self, lane: &str, mut need: Need) {
         let queue = self.0.entry(lane.to_owned()).or_default();
-        if let Some(existing) = queue
-            .iter_mut()
-            .find(|n| n.member.eq_ignore_ascii_case(&need.member))
-        {
-            *existing = Need {
-                checked: existing.checked,
-                cursor: if existing.same_offer(&need) {
-                    existing.cursor
-                } else {
-                    None
-                },
-                ..need
-            };
+        queue.retain(Need::fresh);
+        if !need.fresh() {
             return;
         }
-        // On overflow reclaim a retry slot, never displace a member still
-        // waiting for a first look. A later missed pick can refresh the hint.
+        need.member.make_ascii_lowercase();
+        if let Some(existing) = queue.iter_mut().find(|n| n.same_slot(&need)) {
+            if existing.same_offer(&need) {
+                need.checked = existing.checked;
+                need.cursor = existing.cursor;
+            }
+            *existing = need;
+            return;
+        }
+        // Reclaim one member only if every live purpose already had a turn.
         if queue.len() >= WAITING_MEMBERS {
-            let Some(retry) = queue.iter().position(|n| n.checked || !n.fresh()) else {
-                return;
-            };
-            queue.remove(retry);
+            let mut checked = BTreeMap::new();
+            for n in queue.iter() {
+                *checked.entry(&n.member).or_insert(true) &= n.checked;
+            }
+            if checked.len() >= WAITING_MEMBERS && !checked.contains_key(&need.member) {
+                let Some(retry) = queue.iter().find(|n| checked[&n.member]) else {
+                    return;
+                };
+                let member = retry.member.clone();
+                queue.retain(|n| n.member != member);
+            }
         }
         queue.push_back(need);
     }
 
-    fn next(&mut self, lane: &str) -> Option<Need> {
+    fn next(&mut self, lane: &str, targeted: bool) -> Option<Need> {
         let queue = self.0.get_mut(lane)?;
         queue.retain(Need::fresh);
-        queue.front_mut()?.checked = true;
-        let need = queue.front()?.clone();
-        queue.rotate_left(1);
+        // Recheck after waiting for the checker. An expired idle request
+        // must not turn an extra round into an ordinary stock rotation.
+        let index = queue.iter().position(|n| !targeted || n.idle)?;
+        let mut need = queue.remove(index)?;
+        need.checked = true;
+        queue.push_back(need.clone());
         Some(need)
     }
 
@@ -127,11 +152,9 @@ impl FormalNeeds {
             .get_mut(lane)
             .into_iter()
             .flatten()
-            .find(|n| n.member.eq_ignore_ascii_case(&need.member))
+            .find(|n| n.same_offer(need))
         {
-            if current.same_offer(need) {
-                current.cursor = need.cursor;
-            }
+            current.cursor = need.cursor;
         }
     }
 }
@@ -322,7 +345,7 @@ impl CanaryDesk {
         }
         // Rotate even when this member has no eligible source. Extra rounds
         // only consider independent sources and share the same stock cap.
-        let need = lock(&self.formal_needs).next(&lane.id);
+        let need = lock(&self.formal_needs).next(&lane.id, targeted);
         let mut batch = match need {
             Some(mut need) => {
                 let batch = if let Some(p) = &need.permit {
@@ -356,6 +379,7 @@ impl CanaryDesk {
                 lock(&self.formal_needs).advance(&lane.id, &need);
                 batch
             }
+            None if targeted => return Ok(None),
             None => (Vec::new(), 0),
         };
         let mut supplement = !targeted && ready < STOCK && !batch.0.is_empty();

@@ -150,6 +150,66 @@ fn probation_offer(worker: &str) -> StockOffer {
 }
 
 #[test]
+fn a_second_device_with_other_capacity_cannot_hide_an_idle_offers_only_sample() {
+    let f = Fixture::new();
+    seed(&f, "small", 2048);
+    seed(&f, "large", 4096);
+    signed_source(&f, "fresh", "b", "Author", 4096);
+    let mut device = profile("also-a", MemoryTier::T1_16G);
+    device.member_id = f
+        .store
+        .worker("a")
+        .unwrap()
+        .unwrap()
+        .profile
+        .member_id
+        .to_ascii_uppercase();
+    f.store.register_worker(device, T0).unwrap();
+    f.store
+        .update_trust("also-a", |t| t.canary_due = true)
+        .unwrap();
+    let idle = StockOffer {
+        cap: 2048,
+        class: Some(MemoryClass::Split),
+        ..probation_offer("a")
+    };
+    let business = StockOffer {
+        purpose: StockPurpose::Business,
+        ..probation_offer("also-a")
+    };
+    let replace = |old, waiting: &[StockOffer]| {
+        let mut new = canary("fresh");
+        new.record = r#"{"origin_request_id":"fresh"}"#.into();
+        new.job.schedule.est_peak_ram_mb = 4096;
+        f.store
+            .stock_formal_canary_for(new, "fresh", Some(old), waiting, T0)
+            .unwrap()
+    };
+    // A new offer arrived while the old nomination was being forged.
+    let waiting = [idle.clone(), business.clone(), idle];
+    assert!(!replace("small", &waiting));
+    let mut before = ready(&f);
+    before.sort();
+    assert_eq!(before, ["large", "small"]);
+    let rotate = |offers: &[StockOffer]| {
+        f.store
+            .formal_replacement(LANE, FORMAL, "lean436", offers)
+            .unwrap()
+    };
+    assert_eq!(rotate(&waiting).as_deref(), Some("large"));
+    let whole = StockOffer {
+        class: Some(MemoryClass::Whole),
+        ..business
+    };
+    assert_eq!(rotate(&[waiting[0].clone(), whole.clone()]), None);
+    assert!(!replace("large", &[waiting[0].clone(), whole]));
+    assert!(replace("large", &waiting));
+    let mut after = ready(&f);
+    after.sort();
+    assert_eq!(after, ["fresh", "small"]);
+}
+
+#[test]
 fn every_one_of_sixteen_samples_can_be_someones_last_choice() {
     let f = Fixture::new();
     for n in 0..16 {
