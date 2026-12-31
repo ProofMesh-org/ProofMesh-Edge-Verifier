@@ -31,6 +31,7 @@ operation=安装
 step=检查参数
 service_mode=none
 show_start=yes
+on_wsl=no
 
 # 命令和重定向的错误可能含路径、代理或凭据。只把脚本自己的提示送到原输出流。
 output_failure=0
@@ -188,10 +189,103 @@ missing() {
   warn "预检未通过：$*"
 }
 
+# Linux 启动以来的百分秒，不受系统校时影响。
+wsl_uptime() {
+  local -n result=$1
+  local stamp
+  stamp=$(</proc/uptime) || return 1
+  [[ ${stamp%% *} =~ ^([0-9]{1,10})\.([0-9]{2})$ ]] || return 1
+  result=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]}))
+}
+
+wsl_user_bus() {
+  [[ ! -L $1 && -d $1 && -O $1 && ! -L $1/bus && -S $1/bus && -O $1/bus ]]
+}
+
+# WSL 冷启动时用户管理器和控制器可能先后出现。只接受同一轮、截止前的结果。
+check_wsl_user_session() {
+  local runtime="/run/user/$EUID" controller_file=$1 controllers
+  local xdg_dir=${XDG_RUNTIME_DIR:-} bus=${DBUS_SESSION_BUS_ADDRESS:-} bus_mode=standard
+  local now deadline attempt status=1 session_ready=no delegation=unknown
+  if ! command -v systemctl >/dev/null || ! command -v timeout >/dev/null || ! wsl_uptime now; then
+    missing "无法确认 WSL 用户服务和资源委派。请检查 systemctl、timeout 和 /proc/uptime"
+    return
+  fi
+  deadline=$((now + 1000))
+  # WSL 的默认 XDG_RUNTIME_DIR 也可能带尾斜线。只在比较时忽略它。
+  if [[ ( -n $xdg_dir && ${xdg_dir%/} != "$runtime" ) ||
+        ( -n $bus && $bus != "unix:path=$runtime/bus" ) ]]; then
+    bus_mode=custom
+    # 混用标准和自定义地址时保留原值，但不能因私有通道可用而跳过标准总线检查。
+    if [[ ${xdg_dir%/} == "$runtime" || $bus == "unix:path=$runtime/bus" ]]; then
+      bus_mode=mixed
+    fi
+  fi
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    # 仅为本次安装补齐本用户确实存在的标准地址，尊重调用者已有的设置。
+    session_ready=no
+    if [[ $bus_mode == custom ]]; then
+      session_ready=yes
+    elif wsl_user_bus "$runtime"; then
+      session_ready=yes
+      [[ -n ${XDG_RUNTIME_DIR:-} ]] || export XDG_RUNTIME_DIR="$runtime"
+      [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+    fi
+    status=0
+    timeout -s KILL 1s systemctl --user show-environment \
+      >/dev/null 2>&1 {report_out}>&- {report_err}>&- || status=$?
+    delegation=unknown
+    if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
+      delegation=no_cgroup
+    elif controllers=$(cat "$controller_file" 2>/dev/null); then
+      if [[ " $controllers " == *" memory "* && " $controllers " == *" pids "* ]]; then
+        delegation=ready
+      else
+        delegation=missing
+      fi
+    fi
+    # systemctl 可能经用户管理器的私有通道成功。标准总线在探测前后都须存在。
+    if ((status != 0)) || { [[ $bus_mode != custom ]] && ! wsl_user_bus "$runtime"; }; then
+      session_ready=no
+    fi
+    if ! wsl_uptime now || ((now >= deadline)); then
+      missing "无法确认 WSL 用户服务和资源委派。预检超时或无法计时"
+      return
+    fi
+    if [[ $session_ready == yes && $delegation == ready ]]; then return 0; fi
+    # 余量须容得下等待和下一次完整探测。另设轮数上限以防时钟异常。
+    ((deadline - now >= 150 && attempt < 19)) || break
+    if ! sleep 0.5 || ! wsl_uptime now || ((deadline - now < 100)); then break; fi
+  done
+
+  if [[ $session_ready != yes ]]; then
+    if ((status == 1)) && [[ $bus_mode == standard && -x /run/user/ && ! -L $runtime &&
+          ( ! -e $runtime || ( -d $runtime && -O $runtime && -x $runtime &&
+            ! -e $runtime/bus && ! -L $runtime/bus ) ) ]]; then
+      missing "WSL 用户会话尚未就绪，标准用户总线缺失。请确认发行版已启用 systemd"
+      warn '保持该发行版打开。若已另行取得可信的恢复脚本，请在其所在目录用 Windows PowerShell 检查（将 <名称> 换为该发行版名）：' \
+        '  .\Repair-PmevWslSession.ps1 -Distribution <名称>' \
+        '如需临时恢复，确认后将以发行版内 root 启动用户管理器，可能同时启动已启用的用户服务（含旧矿机）：' \
+        '  .\Repair-PmevWslSession.ps1 -Distribution <名称> -StartUserManager' \
+        '恢复后请用原普通用户重试原安装命令。下次冷启动可能仍需恢复。'
+    else
+      missing "无法确认 WSL 用户服务。请检查 systemd 用户实例、当前会话的总线设置和响应时间"
+    fi
+  fi
+  if [[ $delegation == no_cgroup ]]; then
+    missing "无法读取 cgroup v2 控制器列表"
+  elif [[ $session_ready == yes && $delegation == missing ]]; then
+    missing "用户服务已可用，但当前用户缺少 memory 或 pids 控制器的委派"
+  elif [[ $delegation != ready ]]; then
+    missing "无法确认当前用户已获 memory 和 pids 控制器的委派"
+  fi
+}
+
 # 沙箱要用到的系统能力。这里只检查并说明原因，不改任何系统设置。
 check_capabilities() {
   capabilities_ok=yes
-  local release controllers pressure
+  local release kernel controllers pressure
+  local controller_file="/sys/fs/cgroup/user.slice/user-$EUID.slice/user@$EUID.service/cgroup.controllers"
   if [[ -n $1 ]]; then
     check_glibc "$1"
   fi
@@ -201,15 +295,24 @@ check_capabilities() {
     missing "需要 Linux 内核 5.14 或更高版本"
   fi
 
-  if ! have_user_systemd; then
-    missing "用户服务不可用。请确认 systemd 用户实例和资源委派可用，WSL2 也需要 systemd"
-  fi
-  if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
-    missing "无法读取 cgroup v2 控制器列表"
+  kernel=$release
+  if [[ -r /proc/version ]]; then kernel+=" $(</proc/version)"; fi
+  # 构建者、构建主机名和编译器信息不表示本机运行在 WSL。
+  kernel=${kernel%%"("*}
+  if [[ ${kernel,,} == *microsoft* || ${kernel,,} == *wsl* ]]; then
+    on_wsl=yes
+    check_wsl_user_session "$controller_file"
   else
-    controllers=$(cat "/sys/fs/cgroup/user.slice/user-$EUID.slice/user@$EUID.service/cgroup.controllers" 2>/dev/null || true)
-    if [[ " $controllers " != *" memory "* || " $controllers " != *" pids "* ]]; then
-      missing "无法确认当前用户已获 memory 和 pids 控制器的委派"
+    if ! have_user_systemd; then
+      missing "用户服务不可用。请确认 systemd 用户实例和资源委派可用，WSL2 也需要 systemd"
+    fi
+    if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]]; then
+      missing "无法读取 cgroup v2 控制器列表"
+    else
+      controllers=$(cat "$controller_file" 2>/dev/null || true)
+      if [[ " $controllers " != *" memory "* || " $controllers " != *" pids "* ]]; then
+        missing "无法确认当前用户已获 memory 和 pids 控制器的委派"
+      fi
     fi
   fi
 
@@ -669,7 +772,7 @@ main() {
     systemctl --user try-restart "$SERVICE"
     service_mode=enabled
     say '只对原本在运行的服务尝试重启，未运行的服务不会因此启动。'
-    if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+    if [[ $on_wsl == yes ]]; then
       say 'WSL2 需要保持发行版运行，休眠后节点会离线。'
     fi
   else

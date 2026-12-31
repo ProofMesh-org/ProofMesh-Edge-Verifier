@@ -105,6 +105,8 @@ rel merge --in root.a --in root.b --out root1.json
 
    脚本没有签名，用户对它的信任来自下载它的 HTTPS 站点。
 
+   如本次提供 WSL2 恢复工具，把同一源码版本的 `deploy/scripts/Repair-PmevWslSession.ps1` 单独列入预发布附件，保留 UTF-8 BOM。用 `sha256sum deploy/scripts/Repair-PmevWslSession.ps1` 计算实际交付文件的 SHA-256，在可信发布页给出完整摘要和[检查步骤](../../docs/worker/wsl-session.md)。发布前用 Windows PowerShell 5.1 和 pwsh 分别运行 `crates/pmev-worker/tests/repair_wsl_session.ps1`，并复核下载文件摘要。此附件不进自动更新源，安装器不会下载或自动执行它。
+
 ## 随附的 kproof-export
 
 正式档任务需要 `tools/kproof-export` 构建出的导出程序（约 120 MB）。它与 worker 写在同一份签名清单里，
