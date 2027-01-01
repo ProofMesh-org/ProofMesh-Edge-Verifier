@@ -310,6 +310,11 @@ impl Store {
         self.read(|conn| DraftProgress::load(conn, worker_id))
     }
 
+    /// A newly authenticated token may not have registered a worker yet.
+    pub fn draft_member_blocked(&self, member_id: &str) -> Result<bool> {
+        self.read(|conn| DraftProgress::member_blocked(conn, member_id))
+    }
+
     /// Refresh long-poll offers in a single snapshot before planning.
     /// Claim and delivery still recheck the effective block independently.
     pub fn draft_blocked_workers(&self, workers: &[&str]) -> Result<HashSet<String>> {

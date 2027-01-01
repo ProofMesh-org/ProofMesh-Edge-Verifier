@@ -53,6 +53,18 @@ pub async fn start(
             u64::try_from(edge.max_unstarted.as_millis()).unwrap_or(options.max_unstarted_ms);
     }
     let store = Store::open(&config.state_dir.join("store"), options).map_err(StartError::Store)?;
+    if let Some(id) = &config.admit_pool_id {
+        store.bind_pool(id).map_err(StartError::Store)?;
+    }
+    if let Some(reviewer) = config
+        .edge
+        .as_ref()
+        .and_then(|edge| edge.formal_reviewer_worker.as_deref())
+    {
+        store
+            .reconcile_reviewer(reviewer, now_ms())
+            .map_err(StartError::Store)?;
+    }
     {
         let store = store.clone();
         let active = config.dag.as_ref().map(|lane| lane.id.clone());
@@ -87,6 +99,7 @@ pub async fn start(
         })
         .map_err(|error| StartError::Signer("of the central review".into(), error))?;
         central.attach_status_waiters(status_waiters.clone());
+        central.attach_formal_callback(callback.clone());
         // The driver persists internal jobs in its own lane. Offer only the module
         // capability there, never the aggregate or the DAG listener's submission API.
         let mut edge_lanes = config.lanes.clone();
@@ -180,7 +193,7 @@ pub async fn start(
     };
 
     for lane in &config.lanes {
-        let state = LaneState::for_pool(
+        let mut state = LaneState::for_pool(
             lane,
             &config.lanes,
             store.clone(),
@@ -192,6 +205,23 @@ pub async fn start(
             status_waiters.clone(),
             shutdown.clone(),
         );
+        if let Some(id) = &config.admit_pool_id {
+            let review = edge_ready.as_ref().and_then(|(edge, _, central, ..)| {
+                (edge.formal_compute && edge.formal_reviewer_worker.is_some())
+                    .then(|| central.clone() as Arc<dyn edge_api::FinalReview>)
+            });
+            Arc::get_mut(&mut state)
+                .expect("new lane")
+                .enable_admission(
+                    id,
+                    &config.lanes,
+                    review,
+                    config
+                        .edge
+                        .as_ref()
+                        .and_then(|edge| edge.formal_reviewer_worker.clone()),
+                );
+        }
         server
             .listen(
                 &lane.id,

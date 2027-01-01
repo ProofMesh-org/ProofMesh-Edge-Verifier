@@ -63,5 +63,5 @@ pub(crate) fn reclaim_blocked_drafts(
             end_canary(conn, job_id, at)?;
         }
     }
-    Ok(())
+    crate::formal_repo::reclaim_blocked(conn, member, now)
 }

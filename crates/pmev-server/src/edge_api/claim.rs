@@ -1,9 +1,10 @@
 //! Claim eligibility, member limits and long polling for an offer.
 
 mod admission;
+mod restricted;
 
 use super::assign::{memory_cap_mb, MIN_MEMORY_CAP_MB};
-use super::dispatch::Demand;
+use super::dispatch::{Demand, PilotReviewer};
 use super::prepare::Prepared;
 use super::protocol::{answer, no_content};
 use super::{blocking, Caller, Edge, EdgeError, Identity, Shared, LOG_TARGET, TROUBLE_PAUSE_MS};
@@ -108,6 +109,11 @@ pub(super) async fn claim(
         .receive(&caller, body, |m: &ClaimRequest| &m.worker_id)
         .await?;
     let poll = edge.dispatcher.begin_poll(&request.worker_id);
+    let reports = edge.metrics.capacity_reports();
+    if edge.config.formal_compute {
+        edge.dispatcher
+            .publish(&poll, || reports.formal_offer(&request.worker_id, None));
+    }
     if caller.identity.trusted {
         edge.metrics
             .node_toolchains(&caller.identity.worker_id, Some(&request.toolchains));
@@ -190,9 +196,23 @@ pub(super) async fn claim(
             .into_iter()
             .find(|class| value == class.header())
     });
+    let has_room = active < slots
+        && memory_cap_mb >= MIN_MEMORY_CAP_MB
+        && (memory_class != Some(MemoryClass::Whole) || admission.idle());
+    let grant = if has_room && poll.current() {
+        restricted::admit(&edge, &caller, &request, &admission).await
+    } else {
+        None
+    };
+    let exam = grant.as_ref().is_some_and(|g| !g.ready);
+    let idle_cap_mb = if grant.is_some() {
+        idle_cap_mb.min(profile.total_ram_mb / 2)
+    } else {
+        idle_cap_mb
+    };
     // A whole-only probe follows a short split poll or a drain. Do not leave
     // the node idle for a full long poll if the queue contains only light work.
-    let until = if memory_class == Some(MemoryClass::Whole) {
+    let until = if exam || memory_class == Some(MemoryClass::Whole) {
         until.min(Instant::now() + Duration::from_secs(1))
     } else if admission.awaiting_report() {
         // The first heartbeat negotiates the extension. Ask for a fresh
@@ -222,9 +242,26 @@ pub(super) async fn claim(
                 admission.idle(),
             )
         });
-    let has_room = active < slots
-        && memory_cap_mb >= MIN_MEMORY_CAP_MB
-        && (memory_class != Some(MemoryClass::Whole) || admission.idle());
+    let mut assessment = None;
+    if let Some(g) = &grant {
+        let filter = g.filter(&caller, memory_cap_mb);
+        if g.ready {
+            edge.dispatcher.publish(&poll, || {
+                reports.formal_offer(&request.worker_id, Some((g.permit.clone(), memory_cap_mb)));
+            });
+            if let Some(l1) = filters.iter_mut().find(|f| f.lane_id == "L1") {
+                l1.capabilities.extend(filter.capabilities);
+            } else {
+                filters.push(filter);
+            }
+        } else if memory_class != Some(MemoryClass::Whole) {
+            // One exam attempt per poll, even with a continuous draft backlog.
+            assessment = edge
+                .dispatcher
+                .formal_probe(poll.clone(), filter, g.permit.clone(), slots)
+                .await;
+        }
+    }
     let recheck = has_room && eligible && pending_limit && formal_lane;
     let end_wait = || async {
         let mut shutdown = edge.shutdown.clone();
@@ -235,12 +272,25 @@ pub(super) async fn claim(
             () = edge.pending_slot(&caller.identity, pending_certs_cap, started, until), if recheck => {}
         }
     };
-    if !has_room || (filters.is_empty() && probe.is_none()) {
+    if !has_room || (filters.is_empty() && probe.is_none() && assessment.is_none()) {
         // A formal-only poll at the cap has no place in the dispatch queue.
         end_wait().await;
         return Ok(no_content());
     }
     let demand = Arc::new(Demand {
+        pilot_reviewer: edge
+            .config
+            .formal_reviewer_worker
+            .as_ref()
+            .filter(|_| {
+                edge.config.formal_callback.is_some()
+                    && (grant.is_some() || central && caller.identity.trusted)
+            })
+            .map(|worker_id| PilotReviewer {
+                worker_id: worker_id.clone(),
+                stopped: !edge.config.formal_compute,
+            }),
+        restricted: grant.map(|g| g.permit),
         memory_class,
         trusted: central,
         worker_id: caller.identity.worker_id.clone(),
@@ -250,27 +300,39 @@ pub(super) async fn claim(
         active_leases: active,
         slots,
     });
-    while let Some(offer) = edge
-        .dispatcher
-        .wait(
-            &poll,
-            &edge.metrics,
-            demand.clone(),
-            probe.clone(),
-            end_wait(),
-        )
-        .await
-    {
+    loop {
+        let offer = if let Some(assessment) = assessment.take() {
+            assessment
+        } else if let Some(offer) = edge
+            .dispatcher
+            .wait(
+                &poll,
+                &edge.metrics,
+                demand.clone(),
+                probe.clone(),
+                end_wait(),
+            )
+            .await
+        {
+            offer
+        } else {
+            return Ok(no_content());
+        };
         // The wait may have been long. This applies to every job alike, so the check
         // reveals nothing about the job. An early return gives the lease back.
         let identity = edge
-            .auth
-            .verify_within(&caller.token, DISPATCH_IDENTITY_AGE)
+            .confirm_identity(&caller.token, DISPATCH_IDENTITY_AGE)
             .await?;
         if identity != caller.identity || !poll.current() {
             return Ok(no_content());
         }
-        let prepared = edge.prepare(&offer, profile.clone(), memory_cap_mb).await;
+        let limited = !identity.trusted && offer.claimed.job.request.capability != DRAFT_CAPABILITY;
+        if limited && demand.restricted.is_none() {
+            return Ok(no_content());
+        }
+        let prepared = edge
+            .prepare(&offer, profile.clone(), memory_cap_mb, limited)
+            .await;
         match prepared {
             // The center is busy, whatever the job.
             Err(error) => {
@@ -291,6 +353,28 @@ pub(super) async fn claim(
                 } else {
                     Phase::Delivery
                 };
+                edge.fresh_identity(&caller).await?;
+                if limited {
+                    edge.dispatcher
+                        .publish(&poll, || reports.formal_offer(&request.worker_id, None));
+                    if !restricted::live(&edge, &caller, &demand, &offer.claimed).await? {
+                        return Ok(no_content());
+                    }
+                } else if !draft
+                    && demand.pilot_reviewer.is_some()
+                    && !edge
+                        .scheduler
+                        .reviewer_ready(demand.reviewer_id(), job.schedule.est_peak_ram_mb)
+                {
+                    // The designated reviewer may still take ordinary work
+                    // without the extension. Pilot reruns require fresh proof
+                    // of its capability even after a long wait.
+                    let store = edge.store.clone();
+                    let id = offer.claimed.lease.lease_id.clone();
+                    if blocking(&edge.reads, move || Ok(store.is_pilot(&id)?)).await? {
+                        return Ok(no_content());
+                    }
+                }
                 let current = Admission::read(&edge, &identity, draft, phase).await?;
                 if !current.allows_delivery(&edge, &admission, &request, &demand, &offer.claimed)
                     || !edge.dispatcher.deliver(&poll, offer)
@@ -311,10 +395,14 @@ pub(super) async fn claim(
                 );
                 return Ok(response);
             }
+            Ok(Prepared::Refused(_)) if limited => {
+                // A compute grant cannot be used to settle a rejected proof.
+                offer.postpone(TROUBLE_PAUSE_MS);
+                return Ok(no_content());
+            }
             Ok(Prepared::Refused(refusal)) => edge.refuse(offer, refusal).await?,
         }
     }
-    Ok(no_content())
 }
 
 impl Edge {

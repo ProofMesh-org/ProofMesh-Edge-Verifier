@@ -11,7 +11,7 @@ mod status;
 mod validation;
 
 pub use lean::{needs_mathlib, plan_file_name, LeanPayload, LeanPlan};
-pub use receipt::{FailureClass, Outcome, Receipt, SignedReceipt};
+pub use receipt::{decision_detail, FailureClass, Outcome, Receipt, SignedReceipt};
 pub use request::{ExecutionLease, Request};
 pub use status::{
     DraftResult, EnqueueAck, EnqueueStatus, InternalJobState, JobState, StatusRequest, StatusView,

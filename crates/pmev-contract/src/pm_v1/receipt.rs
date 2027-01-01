@@ -23,6 +23,25 @@ pub enum FailureClass {
     Environment,
 }
 
+/// Bind the Host's formal decision to the existing signed field. An ID must
+/// occupy exactly the first line. Never let diagnostics displace that line.
+pub fn decision_detail(id: &str, diagnostic: Option<&str>) -> Option<String> {
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit() && !b.is_ascii_uppercase(),
+        })
+    {
+        return None;
+    }
+    let mut detail = format!("pmev-decision-v1 {id}");
+    if let Some(text) = diagnostic {
+        detail.push('\n');
+        detail.push_str(text);
+    }
+    super::sanitize_detail(&detail)
+}
+
 /// Verification receipt bound to all request fields plus execution lease metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

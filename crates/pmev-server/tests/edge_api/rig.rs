@@ -93,6 +93,9 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
+        formal_compute: false,
+        formal_reviewer_worker: None,
+        formal_callback: None,
         draft_probation: false,
         draft_probation_percent: 100,
         r2: None,

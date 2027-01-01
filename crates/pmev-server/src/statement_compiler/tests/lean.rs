@@ -148,6 +148,25 @@ fn meaning(proof: &KProof) -> BTreeSet<String> {
 
 #[test]
 #[ignore = "needs PMEV_LEAN_TOOLCHAIN and PMEV_KPROOF_EXPORT, copies about 600 MB"]
+fn restricted_rebuild_checks_the_body_even_when_the_statement_matches() {
+    let lab = Lab::new(&[("Lib.A", "theorem a : True := trivial\n")], |_| {});
+    let goal = "theorem goal : 1 = 1";
+    let valid = guarded(&format!("{goal} := by rfl\n"), goal);
+    let invalid = guarded(&format!("{goal} := by exact missingProof\n"), goal);
+    let frozen = invalid.frozen_statement().unwrap();
+    assert_eq!(valid.frozen_statement().unwrap(), frozen);
+    let central = lab.compile(frozen).unwrap();
+    let lock = Frozen::from_kproof(central.bytes(), &frozen.targets).unwrap();
+    let certificate = lab.compiler.compile_submission("env", &valid).unwrap();
+    // This certificate would pass a statement-only check for either payload.
+    lock.lock(certificate.bytes()).unwrap();
+    assert!(lab.compiler.compile_submission("env", &invalid).is_err());
+    let rebuilt = lab.compiler.compile_submission("env", &valid).unwrap();
+    assert_eq!(certificate.sha256(), rebuilt.sha256());
+}
+
+#[test]
+#[ignore = "needs PMEV_LEAN_TOOLCHAIN and PMEV_KPROOF_EXPORT, copies about 600 MB"]
 fn the_center_gives_a_statement_its_own_meaning() {
     let lab = Lab::new(
         &[

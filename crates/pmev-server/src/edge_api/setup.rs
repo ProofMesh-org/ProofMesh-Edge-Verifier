@@ -58,7 +58,12 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
     let settler = Settler::new(store.clone(), state_dir, lanes)
-        .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
+        .map(|s| {
+            Arc::new(
+                s.with_status_waiters(hooks.status_waiters.clone())
+                    .with_formal_callback(config.formal_callback.clone()),
+            )
+        })
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
     let private_pack = |pack: &PackRef| {
@@ -130,6 +135,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             judge.clone(),
         )
         .with_p2p(p2p.clone())
+        .with_review(hooks.review.clone())
         .with_draft_probation(config.draft_probation),
     );
     let packs = config
@@ -248,7 +254,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let recover = Box::pin(settler.clone().recover(shutdown.clone()));
     let mut tasks: Vec<Task> = vec![
         Box::pin(dispatcher.run(shutdown.clone())),
-        Box::pin(settler.run(settle, shutdown.clone())),
+        Box::pin(settler.clone().run(settle.clone(), shutdown.clone())),
         Box::pin(sweep_files(
             store.clone(),
             vault.clone(),
@@ -261,6 +267,14 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
         Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
+    if edge.config.formal_callback.is_some() {
+        tasks.push(Box::pin(settler.run_decisions(
+            settle,
+            edge.review.clone(),
+            wake.clone(),
+            shutdown.clone(),
+        )));
+    }
     // Every task is supervised as essential. A missing L1 lane must not
     // register a stock task that returns immediately and stops the server.
     if desk.draft_enabled() {

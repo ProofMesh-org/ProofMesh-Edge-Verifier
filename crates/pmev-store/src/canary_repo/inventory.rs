@@ -17,6 +17,14 @@ use rusqlite::{params, OptionalExtension};
 /// The record repeats the source, so allow for it and some metadata.
 const MAX_RECORD_BYTES: usize = 2 * MAX_PAYLOAD_BYTES;
 
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    worker: &'a str,
+    cap: u32,
+    restricted: bool,
+    class: Option<pmev_contract::edge_v2::MemoryClass>,
+}
+
 const SIGNED_PASS: &str = "j.state IN ('completed', 'exhausted') AND j.state = 'completed'
      AND j.outcome = 'passed' AND j.canary_kind IS NULL AND j.trusted
      AND j.submitter_member_id IS NOT NULL
@@ -166,6 +174,7 @@ impl Store {
                         .prepare_cached(
                             "SELECT j.job_id FROM canaries c JOIN jobs j USING (job_id)
                          WHERE c.canary_id = ?1 AND c.worker_id IS NULL AND j.state = 'queued'
+                           AND j.canary_kind <> 'formal_probe'
                            AND j.lane_id = ?2 AND j.capability = ?3 AND j.environment_id = ?4",
                         )?
                         .query_row(
@@ -237,6 +246,7 @@ impl Store {
                             j.min_memory_tier, j.est_peak_ram_mb
                      FROM canaries c JOIN jobs j USING (job_id)
                      WHERE c.worker_id IS NULL AND j.state = 'queued' AND j.lane_id = ?1
+                       AND j.canary_kind <> 'formal_probe'
                        AND j.capability = ?2 AND j.environment_id = ?3
                  ), coverage AS (
                      SELECT j.job_id, count(*) OVER (PARTITION BY w.worker_id) AS choices
@@ -279,7 +289,46 @@ impl Store {
             capability,
             environment_id,
             limit,
-            Some(worker_and_cap_mb),
+            Some(Target {
+                worker: worker_and_cap_mb.0,
+                cap: worker_and_cap_mb.1,
+                restricted: false,
+                class: None,
+            }),
+            cursor,
+        )
+    }
+
+    /// Same rotation and cursor as ordinary audits. Restricted demand is
+    /// charged to its active permit and only public L1 origins can fill it.
+    pub fn restricted_canary_origins(
+        &self,
+        permit: &crate::FormalPermit,
+        cap: u32,
+        class: Option<pmev_contract::edge_v2::MemoryClass>,
+        limit: u32,
+        cursor: &mut Option<(i64, i64)>,
+        now_ms: u64,
+    ) -> Result<(Vec<LeanPayload>, usize)> {
+        if !self
+            .formal_permit(&permit.worker_id, now_ms)?
+            .is_some_and(|p| p.same_grant(permit))
+            || self.draft_member_blocked(&permit.member_id)?
+            || !self.formal_progress(permit)?.audit_due
+        {
+            return Ok((Vec::new(), 0));
+        }
+        self.formal_sources(
+            "L1",
+            "lean4:l1",
+            &permit.environment_id,
+            limit,
+            Some(Target {
+                worker: &permit.worker_id,
+                cap,
+                restricted: true,
+                class,
+            }),
             cursor,
         )
     }
@@ -290,7 +339,7 @@ impl Store {
         capability: &str,
         environment_id: &str,
         limit: u32,
-        target: Option<(&str, u32)>,
+        target: Option<Target<'_>>,
         cursor: &mut Option<(i64, i64)>,
     ) -> Result<(Vec<LeanPayload>, usize)> {
         let before = cursor.take().unwrap_or((i64::MAX, i64::MAX));
@@ -301,17 +350,35 @@ impl Store {
         // Keeps `prune_settled` from removing the files in between.
         let _held = self.inner.payloads.hold_all();
         let digests: Vec<String> = self.read(|conn| {
+            use pmev_contract::{edge_v2::MemoryClass, tier::HOME_LEAF_ESTIMATE_MB};
+            let restricted = target.is_some_and(|t| t.restricted);
+            let class=match target.and_then(|t|t.class) {
+                Some(MemoryClass::Split)=>format!("j.est_peak_ram_mb <= {HOME_LEAF_ESTIMATE_MB} AND j.infra_oom_escalations=0"),
+                Some(MemoryClass::Whole)=>format!("(j.est_peak_ram_mb > {HOME_LEAF_ESTIMATE_MB} OR j.infra_oom_escalations>0)"),
+                None=>"1".into(),
+            };
+            let tier=if restricted {"j.min_memory_tier=1"} else {"j.min_memory_tier <= w.memory_tier"};
             let fits = format!(
-                "j.min_memory_tier <= w.memory_tier AND j.est_peak_ram_mb <= ?5
+                "{tier} AND {class} AND j.est_peak_ram_mb <= ?5
                  AND j.submitter_member_id IS NOT NULL AND NOT {MEMBER_SAW_WORK}"
             );
-            if let Some((worker_id, cap)) = target {
+            let (due, public_origin, public_sample) = if restricted {
+                if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='admission_orders' AND type='table')",
+                    [], |r| r.get::<_,bool>(0))? {return Ok(Vec::new())}
+                ("1",
+                 "EXISTS (SELECT 1 FROM admission_orders a WHERE a.job_id=j.job_id AND a.public_l1=1)",
+                 "EXISTS (SELECT 1 FROM admission_orders a WHERE a.public_l1=1 AND a.lane_id=j.lane_id
+                    AND a.request_id=CASE WHEN json_valid(c.record) THEN json_extract(c.record,'$.origin_request_id') END)")
+            } else { ("w.canary_due","1","1") };
+            if let Some(Target{worker:worker_id,cap,..}) = target {
                 let needs: bool = conn.prepare_cached(&format!(
                     "SELECT EXISTS (SELECT 1 FROM workers w
-                     WHERE w.worker_id = ?4 AND w.canary_due AND w.trust_state <> 'quarantined'
+                     WHERE w.worker_id = ?4 AND {due} AND w.trust_state <> 'quarantined'
                        AND NOT EXISTS (
                          SELECT 1 FROM canaries c JOIN jobs j USING (job_id)
                          WHERE j.lane_id = ?1 AND j.capability = ?2 AND j.environment_id = ?3
+                           AND j.canary_kind <> 'formal_probe'
+                           AND {public_sample}
                            AND ((c.worker_id = w.worker_id AND j.state NOT IN ('completed', 'exhausted'))
                              OR (c.worker_id IS NULL AND j.state = 'queued' AND {fits}))))"
                 ))?.query_row(params![lane_id, capability, environment_id, worker_id, cap],
@@ -322,6 +389,7 @@ impl Store {
             }
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT j.payload_sha256, j.updated_at_ms, j.job_id FROM jobs j WHERE {SIGNED_PASS}
+                   AND {public_origin}
                    AND j.lane_id = ?1 AND j.capability = ?2 AND j.environment_id = ?3
                    AND (j.updated_at_ms, j.job_id) < (?7, ?8)
                    AND (?4 IS NULL OR EXISTS (
@@ -329,8 +397,8 @@ impl Store {
                  ORDER BY j.updated_at_ms DESC, j.job_id DESC LIMIT ?6"
             ))?;
             let mut rows = stmt.query(params![
-                lane_id, capability, environment_id, target.map(|t| t.0),
-                target.map(|t| t.1), limit + 1, before.0, before.1,
+                lane_id, capability, environment_id, target.map(|t| t.worker),
+                target.map(|t| t.cap), limit + 1, before.0, before.1,
             ])?;
             let mut page = Vec::new();
             while let Some(row) = rows.next()? {

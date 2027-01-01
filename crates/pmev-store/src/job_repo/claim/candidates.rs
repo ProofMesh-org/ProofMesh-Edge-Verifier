@@ -15,6 +15,11 @@ use rusqlite::{named_params, Connection};
 const MAX_CAPABILITIES: usize = 16;
 const MAX_ENVIRONMENTS: usize = 256;
 
+pub(super) enum Probe<'a> {
+    Draft(&'a DraftProgress),
+    Formal,
+}
+
 pub(super) fn find_candidates(
     conn: &Connection,
     filter: &ClaimFilter,
@@ -22,14 +27,14 @@ pub(super) fn find_candidates(
     policy: crate::db::ResourcePolicy,
     now: i64,
     limit: u32,
-    probe: Option<&DraftProgress>,
+    probe: Option<Probe<'_>>,
 ) -> Result<Vec<JobCandidate>> {
     let profile = who.resource_profile(policy);
     let mut found = Vec::new();
     let environments = serde_json::to_string(&filter.environment_ids)
         .map_err(|_| StoreError::Invalid("invalid environment_ids"))?;
     let sql = if probe.is_some() {
-        probe_sql()
+        probe_sql(matches!(probe, Some(Probe::Formal)))
     } else {
         candidate_sql(filter.request_id.is_some())
     };
@@ -65,7 +70,16 @@ pub(super) fn find_candidates(
             while let Some(r) = rows.next()? {
                 if r.get::<_, bool>(12)?
                     && (filter.trusted
-                        || !probe_claim_allowed(conn, r.get(8)?, &filter.worker_id, probe, now)?)
+                        || !probe_claim_allowed(
+                            conn,
+                            r.get(8)?,
+                            &filter.worker_id,
+                            match probe {
+                                Some(Probe::Draft(p)) => Some(p),
+                                _ => None,
+                            },
+                            now,
+                        )?)
                 {
                     continue;
                 }

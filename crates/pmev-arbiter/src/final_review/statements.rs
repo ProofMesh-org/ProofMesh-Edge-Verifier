@@ -10,6 +10,14 @@ use std::sync::Arc;
 
 /// The locks of D16. Private, so that no caller can replace them by something weaker.
 pub(super) trait StatementGate: Send + Sync {
+    fn rebuild(
+        &self,
+        _environment: &str,
+        _source: &super::GuardedSource,
+    ) -> Result<KProof, String> {
+        Err("full submission compilation unavailable".into())
+    }
+
     fn lock(
         &self,
         payload: &LeanPayload,
@@ -23,6 +31,10 @@ pub(super) trait StatementGate: Send + Sync {
 pub(super) struct CompiledStatements(pub(super) Arc<dyn StatementCompiler>);
 
 impl StatementGate for CompiledStatements {
+    fn rebuild(&self, environment: &str, source: &super::GuardedSource) -> Result<KProof, String> {
+        self.0.compile_submission(environment, source)
+    }
+
     fn lock(
         &self,
         payload: &LeanPayload,

@@ -136,6 +136,13 @@ fn validate_schema(conn: &Connection, legacy: bool) -> Result<Extensions> {
     if conn.table_exists(None, "uptime_cursor")? {
         crate::uptime::initialize(&mut expected, 0)?;
     }
+    let formal = conn.table_exists(None, "formal_permits")?;
+    if formal {
+        crate::formal_repo::ensure_storage(&expected)?;
+    }
+    if conn.table_exists(None, "admission_orders")? {
+        crate::admission::ensure_storage(&expected)?;
+    }
     let current = conn.table_exists(None, "draft_restrictions")?;
     let upgrade_draft = !current && conn.table_exists(None, "draft_progress")?;
     if upgrade_draft {
@@ -159,16 +166,23 @@ fn validate_schema(conn: &Connection, legacy: bool) -> Result<Extensions> {
     if schema(conn)? != schema(&expected)? {
         return Err(unrecognized());
     }
-    let marker = |db: &Connection| {
-        db.query_row(
-            "SELECT value FROM meta WHERE key = 'draft_extension_version'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
+    let marker = |db: &Connection, key: &str| {
+        db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+            r.get::<_, i64>(0)
+        })
         .optional()
     };
-    if marker(conn)? != marker(&expected)? {
-        return Err(unrecognized());
+    for key in [
+        "draft_extension_version",
+        "admission_extension_version",
+        "formal_extension_version",
+    ] {
+        if marker(conn, key)? != marker(&expected, key)? {
+            return Err(unrecognized());
+        }
+    }
+    if formal {
+        crate::formal_repo::validate(conn)?;
     }
     validate_draft_records(conn, current, upgrade_draft, archived)?;
     if legacy

@@ -17,6 +17,7 @@ use url::{Host, Url};
 use crate::config::Token;
 
 mod control;
+pub(crate) mod device;
 mod r2;
 mod transport;
 mod upload;
@@ -216,7 +217,22 @@ impl fmt::Debug for EdgeClient {
 }
 
 impl EdgeClient {
-    pub fn new(server_url: &str, token: &Token) -> Result<Self, String> {
+    /// 已有 enroll 文件和显式环境令牌沿用旧行为。login 写入的身份还要核对站点。
+    pub(crate) fn from_config(
+        server_url: &str,
+        from_env: Option<String>,
+        file: &std::path::Path,
+    ) -> Result<Self, String> {
+        let (base, _) = Self::endpoint(server_url)?;
+        let local = from_env.is_none();
+        let token = Token::load(from_env, file).map_err(|error| error.to_string())?;
+        if local {
+            token.check_site(file, &base)?;
+        }
+        Self::new(&base, &token)
+    }
+
+    fn endpoint(server_url: &str) -> Result<(String, bool), String> {
         let url = Url::parse(server_url).map_err(|_| "server_url is not an absolute URL")?;
         let loopback = match url.host() {
             Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -233,35 +249,41 @@ impl EdgeClient {
         {
             return Err("server_url must be a plain origin or path prefix".into());
         }
-        let make_agent = || {
-            #[allow(deprecated)]
-            let provider = rustls::crypto::ring::default_provider();
-            let tls = ureq::tls::TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(provider))
-                .build();
-            let mut builder = ureq::Agent::config_builder()
-                .tls_config(tls)
-                .https_only(!loopback)
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                .max_idle_connections(8)
-                .max_idle_connections_per_host(4)
-                .no_delay(true)
-                .timeout_connect(Some(Duration::from_secs(10)))
-                .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
-            if loopback {
-                builder = builder.proxy(None);
-            }
-            builder.build().new_agent()
-        };
+        Ok((url.as_str().trim_end_matches('/').to_owned(), loopback))
+    }
+
+    fn agent(loopback: bool) -> ureq::Agent {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(Arc::new(provider))
+            .build();
+        let mut builder = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .https_only(!loopback)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .no_delay(true)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
+        if loopback {
+            builder = builder.proxy(None);
+        }
+        builder.build().new_agent()
+    }
+
+    pub fn new(server_url: &str, token: &Token) -> Result<Self, String> {
+        let (base, loopback) = Self::endpoint(server_url)?;
         Ok(Self {
-            control_agent: make_agent(),
-            data_agent: make_agent(),
+            control_agent: Self::agent(loopback),
+            data_agent: Self::agent(loopback),
             r2: None,
             accepts_kproof_z2: Arc::new(AtomicBool::new(false)),
             accepts_capacity_report: Arc::new(AtomicBool::new(false)),
-            base: url.as_str().trim_end_matches('/').to_owned(),
+            base,
             authorization: format!("Bearer {}", token.expose()),
             worker_id: edge_worker_id(token.expose()),
         })

@@ -22,6 +22,12 @@ const MAX_ENVIRONMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
     pub bind: SocketAddr,
+    /// Candidate computation only. Never upgrades a member to trusted verifier.
+    pub formal_compute: bool,
+    /// Exact Host-configured device for independent pilot reruns.
+    pub formal_reviewer_worker: Option<String>,
+    /// Keep the original callback available to recover already frozen decisions.
+    pub formal_callback: Option<crate::config::CallbackConfig>,
     /// Independent, centrally checked L1 draft admission. Never grants a Host role.
     pub draft_probation: bool,
     /// Stable account cohorts. Only used while draft probation is enabled.
@@ -91,6 +97,15 @@ impl EdgeConfig {
             return Ok(None);
         };
         let file = env.required("PM_VERIFY_EDGE_ENVIRONMENTS")?;
+        let formal_reviewer_worker = env.optional("PM_VERIFY_FORMAL_REVIEWER_WORKER")?;
+        if formal_reviewer_worker
+            .as_deref()
+            .is_some_and(|worker| !pmev_contract::edge_v2::is_valid_edge_worker_id(worker))
+        {
+            return Err(ConfigError::new(
+                "PM_VERIFY_FORMAL_REVIEWER_WORKER must be a PMEV device id",
+            ));
+        }
         let trusted_proxies = env
             .list("PM_VERIFY_EDGE_TRUSTED_PROXIES")?
             .iter()
@@ -175,6 +190,9 @@ impl EdgeConfig {
         }
         Ok(Some(Self {
             bind,
+            formal_compute: env.flag("PM_VERIFY_EDGE_FORMAL_COMPUTE")?,
+            formal_reviewer_worker,
+            formal_callback: None,
             draft_probation: env.flag("PM_VERIFY_EDGE_DRAFT_PROBATION")?,
             draft_probation_percent: number("PM_VERIFY_EDGE_DRAFT_PROBATION_PERCENT", 0..=100, 100)?
                 as u8,

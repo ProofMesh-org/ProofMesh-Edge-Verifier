@@ -191,6 +191,9 @@ impl Store {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
             if outcome == Outcome::InfraFault && held.lease_state == LeaseState::Submitted {
                 Held::with_certificate(conn, &lease, &worker_id)?;
+                if crate::formal_repo::frozen(conn, &held)? {
+                    return Err(StoreError::VerdictNotPermitted("formal decision pending"));
+                }
             } else {
                 held.running(now)?;
             }
@@ -217,6 +220,12 @@ impl Store {
             if held.lease_state == LeaseState::Claimed {
                 // A receipt needs an attempt number of at least one.
                 charge_start(conn, ctx, &mut held, NEVER, now)?;
+            }
+            if outcome == Outcome::Failed
+                && !held.trusted
+                && crate::formal_repo::is_pilot(conn, held.job_id)?
+            {
+                return super::submit::retry_at_center(conn, &held, Some(&detail), now);
             }
             let reported = Reported {
                 outcome: Some(outcome),

@@ -67,6 +67,7 @@ async fn eight_newcomers_finish_admission_while_formal_work_continues() {
     }))
     .await;
 
+    let mut negatives = [0u32; 8];
     for round in 1..=8 {
         let formal = async {
             if matches!(round, 1 | 4 | 8) {
@@ -75,13 +76,33 @@ async fn eight_newcomers_finish_admission_while_formal_work_continues() {
                 submit_formal(&established, &established.claim().await, &id).await;
             }
         };
-        tokio::join!(join_all(nodes.iter().map(complete_probe)), formal);
-        for node in &nodes {
+        let probes = join_all(nodes.iter().map(|node| async move {
+            let (lease, negative) = next(node).await;
+            let result = if negative {
+                failed("type mismatch")
+            } else {
+                pass()
+            };
+            answer(node, &lease, result).await;
+            negative
+        }));
+        let (answers, ()) = tokio::join!(probes, formal);
+        for (i, (node, negative)) in nodes.iter().zip(answers).enumerate() {
+            negatives[i] += u32::from(negative);
             let p = rig.store.draft_progress(&node.worker_id).unwrap();
-            assert_eq!(p.passed + p.positive, round);
-            assert_eq!(p.ready, round == 8);
+            assert_eq!(
+                (p.passed, p.positive),
+                (negatives[i], round - negatives[i]),
+                "worker {} round {round}",
+                node.worker_id
+            );
+            assert_eq!(
+                (p.failed, p.missed, p.blocked, p.ready),
+                (0, 0, false, round == 8)
+            );
         }
     }
+    assert_eq!(negatives, [4; 8]);
     assert_eq!(rig.store.pending_certificates("member-9"), Ok(3));
     for i in 1..=8 {
         rig.enqueue_as(

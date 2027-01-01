@@ -30,6 +30,32 @@ pub(super) fn pending_verifications_sql() -> String {
 }
 
 impl Store {
+    /// At most one unresolved decision per callback. Advance the cursor even
+    /// on transport failure so a broken order cannot starve the next one.
+    pub fn next_formal_decision(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Option<(String, super::JobLease, Option<String>)>> {
+        self.read(|conn| {
+            if !crate::formal_repo::enabled(conn)? {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {LEASE_COLUMNS}, j.lane_id, d.digest
+                 FROM formal_decisions d JOIN job_leases l USING(lease_id)
+                 JOIN jobs j USING(job_id)
+                 WHERE d.decision_id IS NULL AND NOT d.denied
+                   AND d.lease_id > ?1 AND l.released_at_ms IS NULL
+                   AND l.lease_state = 'submitted' AND j.state = 'verifying_central'
+                 ORDER BY d.lease_id LIMIT 1"
+            ))?;
+            let mut rows = stmt.query([after.unwrap_or("")])?;
+            rows.next()?
+                .map(|r| Ok((r.get(7)?, lease_from_row(r)?, r.get(8)?)))
+                .transpose()
+        })
+    }
+
     /// Call right before each check of a submitted certificate, when the kernel is ready
     /// to take it. Counted before the work, so a certificate that brings the center down
     /// is counted too. After `max_central_attempts` the answer is `GaveUp` and nothing
@@ -45,6 +71,13 @@ impl Store {
         let (lease, worker_id) = (lease.clone(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            // Recovery of an uncertain Host decision is not a fresh attempt.
+            // Re-run proof checks before completing the identical decision.
+            if crate::formal_repo::frozen(conn, &held)? {
+                return Ok(CentralAttempt::Begun {
+                    number: held.central_attempts.max(1),
+                });
+            }
             if held.central_attempts >= ctx.max_central_attempts {
                 return Ok(CentralAttempt::GaveUp);
             }
@@ -72,6 +105,9 @@ impl Store {
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            if crate::formal_repo::frozen(conn, &held)? {
+                return Ok(None);
+            }
             held.set_central_attempts(conn, held.central_attempts.saturating_sub(1))?;
             if held.give_up_at_ms.is_none_or(|at| now < at) {
                 return Ok(None);
@@ -170,7 +206,8 @@ impl Store {
     /// Real jobs in `verifying_central` by ascending lease ID, after the one given. Go
     /// through all pages, or certificates still being checked hide verdicts that only
     /// lack a signature. These jobs wait as long as it takes; nothing needs extending.
-    /// Whether any unsettled non-canary submitted lease still references `sha256`.
+    /// A formal admission exam requires the same immutable certificate until
+    /// judgement. It never enters the business signing queue.
     pub fn certificate_is_needed(&self, sha256: &str) -> Result<bool> {
         check(is_valid_sha256_hex(sha256), "invalid kproof digest")?;
         let sha256 = sha256.to_owned();
@@ -181,7 +218,8 @@ impl Store {
                          SELECT 1 FROM job_leases l JOIN jobs j USING (job_id)
                          WHERE l.released_at_ms IS NULL AND l.lease_state = 'submitted'
                            AND l.reported_outcome IS NOT NULL
-                           AND j.canary_kind IS NULL AND l.kproof_sha256 = ?1
+                           AND (j.canary_kind IS NULL OR j.canary_kind = 'formal_probe')
+                           AND l.kproof_sha256 = ?1
                      )",
                 )?
                 .query_row([&sha256], |r| r.get(0))?;

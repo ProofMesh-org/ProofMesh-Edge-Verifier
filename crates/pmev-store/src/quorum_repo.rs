@@ -80,6 +80,7 @@ impl Store {
         self.write(Durability::Full, move |conn, _| {
             let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
             if held.is_draft()
+                || crate::formal_repo::is_pilot(conn, held.job_id)?
                 || !held.escalation_allowed
                 || held.reported_outcome != Some(Outcome::Passed)
             {

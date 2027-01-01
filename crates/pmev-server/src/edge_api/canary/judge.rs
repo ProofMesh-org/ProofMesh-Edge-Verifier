@@ -128,6 +128,11 @@ impl CanaryDesk {
         if reported.is_draft_probe {
             return self.judge_probe(reported, fingerprint);
         }
+        if reported.is_formal_probe {
+            return self
+                .judge_formal_probe(reported, fingerprint)
+                .map(|()| Disposition::Finished);
+        }
         let ReportedCanary {
             canary_id,
             record,
@@ -190,7 +195,7 @@ impl CanaryDesk {
     }
 }
 
-fn order(violation: &CanaryViolation) -> QuarantineOrder {
+pub(super) fn order(violation: &CanaryViolation) -> QuarantineOrder {
     QuarantineOrder {
         worker_id: violation.worker_id().to_owned(),
         reason: CanaryViolation::REASON.to_owned(),

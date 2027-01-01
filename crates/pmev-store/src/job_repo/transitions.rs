@@ -56,6 +56,7 @@ pub(crate) fn release_lease(
     reported: &Reported<'_>,
     now: i64,
 ) -> Result<()> {
+    crate::formal_repo::ensure_unfrozen(conn, held)?;
     let (mut worker_retry_at, member_retry_at) = match bar {
         Bar::Nobody => (0, 0),
         Bar::Worker(at) => (at, 0),
@@ -215,6 +216,7 @@ pub(super) fn hand_to_center(
     kproof: Option<(&str, i64)>,
     now: i64,
 ) -> Result<()> {
+    crate::formal_repo::ensure_unfrozen(conn, held)?;
     conn.prepare_cached(
         "UPDATE job_leases SET lease_state = 'submitted', expires_at_ms = ?2, reported_outcome = ?3,
                 reported_failure_class = ?4, reported_detail = ?5, kproof_sha256 = ?6,

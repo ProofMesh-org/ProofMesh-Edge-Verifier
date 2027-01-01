@@ -22,12 +22,15 @@ fn desk(store: &Store) -> CanaryDesk {
 fn deferred_page_advances_without_self_waking_then_drains_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), Default::default()).unwrap();
-    for i in 0..256 {
-        submit_probe(&store, &format!("old-{i}"), ENV);
-    }
+    // The page cursor orders by submission time. Keep the last answer on
+    // the second page even if the system clock changes while building the batch.
+    let last = (0..256)
+        .map(|i| submit_probe(&store, &format!("old-{i}"), ENV))
+        .max()
+        .unwrap();
     let current = scope(ENV, "checker-v2");
     let probe = sample::make(ENV, &mut Checker("checker-v2"), false, &current).unwrap();
-    submit_sample(&store, "new", probe);
+    submit_sample(&store, "new", probe, last + 1);
     let desk = desk(&store);
     let pending = store.reported_canaries(300).unwrap();
     assert_eq!(pending.len(), 257);
@@ -79,7 +82,7 @@ fn damaged_report_does_not_wait_for_the_original_checker() {
     let original = scope(ENV, "checker-v1");
     let mut probe = sample::make(ENV, &mut Checker("checker-v1"), false, &original).unwrap();
     probe.record = probe.record.replace(&original, &scope(ENV, "other"));
-    submit_sample(&store, "damaged", probe);
+    submit_sample(&store, "damaged", probe, 0);
     submit_probe(&store, "intact", ENV);
     let desk = desk(&store);
     desk.judge_all();

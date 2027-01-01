@@ -138,6 +138,8 @@ impl Default for ConnectionLimits {
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub state_dir: PathBuf,
+    /// Absent by default. All lanes of a store must use the same stable ID.
+    pub admit_pool_id: Option<String>,
     pub lanes: Vec<LaneConfig>,
     /// A separate listener and signing domain, never part of the Host lane pool.
     pub dag: Option<LaneConfig>,
@@ -242,7 +244,15 @@ impl ServerConfig {
         let deliver_quarantine = !env.flag("PM_VERIFY_HOLD_QUARANTINE_NOTICES")?;
         let job_limit = env.number("PM_VERIFY_JOB_LIMIT_SECS", 3_600..=2_592_000, 86_400)?;
 
-        let edge = EdgeConfig::load(&env)?;
+        let mut edge = EdgeConfig::load(&env)?;
+        if let Some(listener) = &mut edge {
+            listener.formal_callback = callback.clone();
+            if listener.formal_compute && !listener.draft_probation {
+                return err(
+                    "PM_VERIFY_EDGE_FORMAL_COMPUTE requires PM_VERIFY_EDGE_DRAFT_PROBATION",
+                );
+            }
+        }
         if edge.is_some() && callback.is_none() {
             // Access tokens of nodes are confirmed by the Host.
             return err("PM_VERIFY_EDGE_BIND requires PM_VERIFY_HOST_URL");
@@ -267,8 +277,16 @@ impl ServerConfig {
         } else {
             None
         };
+        let admit_pool_id = env.optional("PMEV_ADMIT_POOL_ID")?;
+        if admit_pool_id
+            .as_deref()
+            .is_some_and(|id| !pmev_contract::pm_v1::is_valid_identifier(id))
+        {
+            return err("PMEV_ADMIT_POOL_ID must be a valid identifier");
+        }
         let config = Self {
             state_dir,
+            admit_pool_id,
             lanes,
             dag,
             callback,

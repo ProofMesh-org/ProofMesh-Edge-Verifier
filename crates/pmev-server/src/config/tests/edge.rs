@@ -1,4 +1,33 @@
 #[test]
+fn formal_compute_is_separate_and_requires_draft_probation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vars, _) = edge_fixture(&dir);
+    let key = "PM_VERIFY_EDGE_FORMAL_COMPUTE";
+    assert!(!load(&vars).unwrap().edge.unwrap().formal_compute);
+    vars.insert(key.into(), "yes".into());
+    rejects(&vars, "0 or 1");
+    vars.insert(key.into(), "1".into());
+    rejects(&vars, "requires PM_VERIFY_EDGE_DRAFT_PROBATION");
+    vars.insert("PM_VERIFY_EDGE_DRAFT_PROBATION".into(), "1".into());
+    let edge = load(&vars).unwrap().edge.unwrap();
+    assert!(edge.formal_compute && edge.formal_callback.is_some());
+    assert!(edge.formal_reviewer_worker.is_none());
+    let reviewer = "PM_VERIFY_FORMAL_REVIEWER_WORKER";
+    vars.insert(reviewer.into(), "other".into());
+    rejects(&vars, "must be a PMEV device id");
+    vars.insert(reviewer.into(), "draft-abcdef123456".into());
+    assert_eq!(
+        load(&vars)
+            .unwrap()
+            .edge
+            .unwrap()
+            .formal_reviewer_worker
+            .as_deref(),
+        Some("draft-abcdef123456")
+    );
+}
+
+#[test]
 fn draft_probation_is_explicit() {
     let dir = tempfile::tempdir().unwrap();
     let (mut vars, _) = edge_fixture(&dir);

@@ -32,6 +32,12 @@ impl fmt::Debug for AccessToken {
 }
 
 impl AccessToken {
+    pub(super) fn worker_header(&self) -> Result<header::HeaderValue, AuthError> {
+        let mut header = header::HeaderValue::from_str(&self.0).map_err(|_| AuthError::Denied)?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
     /// Requires exactly one `Authorization: Bearer pmt_...` header.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
@@ -60,8 +66,7 @@ impl AccessToken {
 pub struct Identity {
     pub worker_id: String,
     pub member_id: String,
-    /// Only trusted verifiers receive formal jobs. The Host removes this role when
-    /// it demotes a node, so the answer must be fresh whenever it matters.
+    /// The established verifier role. A limited compute permit never sets this.
     pub trusted: bool,
 }
 
@@ -79,17 +84,36 @@ struct Cached {
 }
 
 pub struct HostAuth {
-    client: reqwest::Client,
+    pub(super) client: reqwest::Client,
     health_url: String,
-    slots: Semaphore,
+    pub(super) slots: Semaphore,
+    /// Serialize Host checks for one token. Otherwise a late, older positive
+    /// reply could recreate a cached identity after a fresh denial.
+    checks: [tokio::sync::Mutex<()>; 256],
     ttl: Duration,
     cache: Mutex<HashMap<[u8; 32], Cached>>,
 }
 
 impl HostAuth {
-    /// `origin` is a validated origin without a trailing slash.
-    pub fn new(origin: &str, ttl: Duration) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
+    /// Use while holding the token's ordering guard after unrelated I/O.
+    /// A slow heartbeat must not publish capacity over an intervening denial.
+    pub(super) fn still_confirmed(&self, token: &AccessToken, identity: &Identity) -> bool {
+        self.lock()
+            .get(&token.key())
+            .is_some_and(|cached| &cached.identity == identity)
+    }
+
+    pub(super) async fn ordered(
+        &self,
+        token: &AccessToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AuthError> {
+        timeout(SLOT_WAIT, self.checks[usize::from(token.key()[0])].lock())
+            .await
+            .map_err(|_| AuthError::Unavailable)
+    }
+
+    pub(super) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .tcp_nodelay(true)
@@ -97,11 +121,16 @@ impl HostAuth {
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(16)
             .timeout(HOST_TIMEOUT)
-            .build()?;
+            .build()
+    }
+
+    /// `origin` is a validated origin without a trailing slash.
+    pub fn new(origin: &str, ttl: Duration) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client,
+            client: Self::http_client()?,
             health_url: format!("{origin}/api/health"),
             slots: Semaphore::new(MAX_HOST_CALLS),
+            checks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             ttl,
             cache: Mutex::new(HashMap::new()),
         })
@@ -115,6 +144,7 @@ impl HostAuth {
         max_age: Duration,
     ) -> Result<Identity, AuthError> {
         let key = token.key();
+        let _check = self.ordered(token).await?;
         if let Some(hit) = self.lock().get(&key) {
             if hit.checked.elapsed() < max_age {
                 return Ok(hit.identity.clone());
@@ -141,10 +171,9 @@ impl HostAuth {
                     },
                 );
             }
-            Err(AuthError::Denied) => {
+            Err(_) => {
                 cache.remove(&key);
             }
-            Err(AuthError::Unavailable) => {}
         }
         answer
     }
@@ -200,8 +229,14 @@ struct Health {
     member_id: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_roles")]
     roles: Option<Vec<String>>,
+}
+
+// Legacy Hosts omit roles. A malformed current array, including null, cannot
+// promote a member by falling back to a stale primary role.
+fn present_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
 }
 
 /// Member and whether it may run formal jobs.
@@ -215,11 +250,10 @@ fn parse_health(body: &[u8]) -> Result<(String, bool), AuthError> {
     if !health.ok || member.is_empty() || member.len() > 64 {
         return Err(AuthError::Denied);
     }
+    let roles = health.roles.as_deref().unwrap_or(health.role.as_slice());
     let has = |wanted: &str| {
-        health
-            .role
+        roles
             .iter()
-            .chain(health.roles.iter().flatten())
             .any(|role| role.trim().eq_ignore_ascii_case(wanted))
     };
     let trusted = has("trusted_verifier");
@@ -275,7 +309,15 @@ mod tests {
             parse(r#"{"ok":true,"member_id":"m1","roles":["member","draft_verifier"]}"#),
             Ok(("m1".into(), false))
         );
+        assert_eq!(
+            parse(
+                r#"{"ok":true,"member_id":"m1","role":"trusted_verifier","roles":["draft_verifier"]}"#
+            ),
+            Ok(("m1".into(), false))
+        );
         for denied in [
+            r#"{"ok":true,"member_id":"m1","role":"trusted_verifier","roles":[]}"#,
+            r#"{"ok":true,"member_id":"m1","role":"verifier","roles":["prover"]}"#,
             r#"{"ok":false,"member_id":"m1","role":"verifier"}"#,
             r#"{"ok":true,"role":"verifier"}"#,
             r#"{"ok":true,"member_id":" ","role":"verifier"}"#,
@@ -285,5 +327,9 @@ mod tests {
             assert_eq!(parse(denied), Err(AuthError::Denied), "{denied}");
         }
         assert_eq!(parse("<html>"), Err(AuthError::Unavailable));
+        assert_eq!(
+            parse(r#"{"ok":true,"member_id":"m1","role":"trusted_verifier","roles":null}"#),
+            Err(AuthError::Unavailable)
+        );
     }
 }

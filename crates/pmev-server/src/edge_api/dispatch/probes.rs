@@ -1,6 +1,6 @@
 //! A single batch may queue for a writer permit. Tokio's FIFO semaphore
 //! gives it a turn even under load, without delaying the business loop.
-use super::{now_ms, Demand, Dispatcher, StoreError, PROBE_INTERVAL};
+use super::{now_ms, rotation, Demand, Dispatcher, StoreError, PROBE_INTERVAL};
 use crate::edge_api::canary::draft::Attempt;
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -102,7 +102,7 @@ impl Dispatcher {
             return;
         }
         let worker = &demand.worker_id;
-        let now = now_ms();
+        let now = rotation::turn_ms();
         if let Some(offer) = offer {
             drop(waiter.reply.send(offer));
             return;

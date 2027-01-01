@@ -174,6 +174,9 @@ pub(super) async fn ticket(
     let shared = edge.clone();
     let request = blocking(&edge.reads, move || {
         let lease = shared.resolve(&request.lease)?;
+        if shared.store.formal_lease(&lease.lease_id)?.is_some() {
+            return Err(EdgeError::UNAUTHORIZED);
+        }
         let payload = shared
             .store
             .leased_payload(&lease, &request.worker_id, now_ms())?;
@@ -249,6 +252,15 @@ pub(super) async fn complete(
         Checked::Known(reply) => return submit_response(reply),
         Checked::New(submission) => submission,
     };
+    let store = edge.store.clone();
+    let lease_id = submission.lease.lease_id.clone();
+    if blocking(&edge.reads, move || {
+        Ok(store.formal_lease(&lease_id)?.is_some())
+    })
+    .await?
+    {
+        return Err(EdgeError::UNAUTHORIZED);
+    }
     let _slot = UploadSlot::take(&edge, &caller.identity).ok_or_else(|| EdgeError::busy(5))?;
     let lease_id = &submission.lease.lease_id;
     let _permit = match edge.uploads.try_acquire() {

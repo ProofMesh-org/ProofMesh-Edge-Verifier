@@ -48,19 +48,59 @@ fn legacy_cross_environment_reservations_can_drain_oldest_first() {
 }
 
 #[test]
+fn explicit_center_delay_and_worker_decline_still_gate_draft_retries() {
+    let f = Fixture::new();
+    give_probe(&f, "held", "a");
+    let take = |now| claim(&f, "held", "a", now);
+    let first = take(T0).unwrap();
+    f.store
+        .give_back(&first.lease_ref(), "a", 5_000, T0)
+        .unwrap();
+    assert_eq!(f.store.draft_progress("a"), Ok(DraftProgress::default()));
+    let due = T0 + 5_000;
+    assert!(take(due - 1).is_none());
+    let second = take(due).unwrap();
+    f.store
+        .decline(&second.lease_ref(), "a", Some(0), due)
+        .unwrap();
+    assert_eq!(
+        f.store.draft_progress("a").unwrap().cooldown_until_ms,
+        due + 30_000
+    );
+    assert!(take(due + 29_999).is_none());
+    assert!(take(due + 30_000).is_some());
+}
+
+#[test]
+fn zero_delay_exemption_does_not_extend_to_other_draft_canaries() {
+    let f = Fixture::new();
+    let mut other = probe("other");
+    other.job.schedule.canary_kind = Some("other".into());
+    assert!(f.store.insert_canary(other, T0).unwrap());
+    assert!(f.store.assign_canary("other", "a", T0).unwrap());
+    let take = |now| claim(&f, "other", "a", now);
+    let first = take(T0).unwrap();
+    f.store
+        .give_back(&first.lease_ref(), "a", 0, T0 + 2_000)
+        .unwrap();
+    assert!(take(T0 + 1_000).is_none());
+    assert!(take(T0 + 2_000).is_some());
+}
+
+#[test]
 fn draft_reservation_and_lease_are_atomic_across_environments() {
     let f = Fixture::new();
     let mut other = probe("other");
     other.job.payload.request.environment_id = "other".into();
     assert!(f.store.insert_canary(other, T0).unwrap());
     assert!(f.store.insert_canary(probe("one"), T0).unwrap());
-    let stale = DraftProgress {
+    let stale_progress = DraftProgress {
         positive: 1,
         ..DraftProgress::default()
     };
     assert_eq!(
         f.store
-            .claim_draft_probe(named_probe("one", "a"), &stale, T0),
+            .claim_draft_probe(named_probe("one", "a"), &stale_progress, T0),
         Ok(None)
     );
     assert!(f.store.outstanding_draft_probe("a").unwrap().is_none());
@@ -90,11 +130,17 @@ fn draft_reservation_and_lease_are_atomic_across_environments() {
         .store
         .withdraw_queued_probe(&winner.canary_id, T0)
         .unwrap());
-    f.store.give_back(&lease.lease_ref(), "a", 0, T0).unwrap();
+    // A center return with no delay stays immediately retryable after a rollback.
+    f.store
+        .give_back(&lease.lease_ref(), "a", 0, T0 + 2_000)
+        .unwrap();
     assert!(!f.store.has_pending_draft_probe("a").unwrap());
     assert!(take(spare).is_none());
     let retry = take(&winner.canary_id).unwrap().lease;
     assert_eq!(retry.epoch, lease.epoch + 1);
+    assert_eq!(retry.attempt, lease.attempt);
+    assert_eq!(retry.acquired_at_ms, T0);
+    stale(f.store.start(&lease.lease_ref(), "a", TTL, T0));
     f.store.start(&retry.lease_ref(), "a", TTL, T0).unwrap();
     assert!(f.store.has_pending_draft_probe("a").unwrap());
     f.submit(&retry, passed(), T0).unwrap();

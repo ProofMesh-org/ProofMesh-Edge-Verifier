@@ -4,6 +4,7 @@ use super::*;
 
 mod admission;
 mod regressions;
+mod restricted;
 mod retests;
 
 struct Checker(&'static str);
@@ -17,18 +18,22 @@ impl TrustedChecker for Checker {
         if self.0 == "busy" {
             return CheckVerdict::Inconclusive;
         }
-        let line = task.source.trim();
-        let valid = if let Some((goal, proof)) = line.split_once(" := by exact Eq.refl ") {
-            goal.ends_with(&format!(" = {proof}"))
-        } else {
-            line.ends_with(": p := h.1") || line.ends_with(": q := h.2")
-        };
-        if valid {
-            CheckVerdict::Accepted
-        } else {
-            CheckVerdict::Rejected {
-                errors: vec!["type mismatch".into()],
-            }
+        check_sample(task)
+    }
+}
+
+fn check_sample(task: &EdgeTask) -> CheckVerdict {
+    let line = task.source.trim();
+    let valid = if let Some((goal, proof)) = line.split_once(" := by exact Eq.refl ") {
+        goal.ends_with(&format!(" = {proof}"))
+    } else {
+        line.ends_with(": p := h.1") || line.ends_with(": q := h.2")
+    };
+    if valid {
+        CheckVerdict::Accepted
+    } else {
+        CheckVerdict::Rejected {
+            errors: vec!["type mismatch".into()],
         }
     }
 }

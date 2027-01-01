@@ -4,6 +4,7 @@
 //! A reported pass is never settled here. It stays in `verifying_central` until the
 //! central review decides. Canaries are not among the pending verdicts.
 
+mod decision;
 mod verdict;
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(1);
 const RECOVERY_ROUNDS: u32 = 10;
 
 pub(crate) struct LaneKeys {
+    pub pilot: bool,
     pub signer: ReceiptSigner,
     pub canonical_worker: Option<String>,
     pub environment: String,
@@ -43,6 +45,7 @@ pub(crate) fn lane_keys(
 ) -> Result<HashMap<String, LaneKeys>, SignerError> {
     let load = |lane: &LaneConfig| {
         let keys = LaneKeys {
+            pilot: lane.capability == "lean4:l1",
             signer: lane_signer(state_dir, lane)?,
             canonical_worker: lane.canonical_worker_id.clone(),
             environment: lane.environment.clone(),
@@ -58,6 +61,7 @@ pub(crate) fn is_dag(request: &Request) -> bool {
 }
 
 pub struct Settler {
+    callback: Option<crate::config::CallbackConfig>,
     store: Store,
     lanes: HashMap<String, Arc<LaneKeys>>,
     status_waiters: Option<Arc<StatusWaiters>>,
@@ -66,6 +70,7 @@ pub struct Settler {
 impl Settler {
     pub fn new(store: Store, state_dir: &Path, lanes: &[LaneConfig]) -> Result<Self, SignerError> {
         Ok(Self {
+            callback: None,
             store,
             lanes: lane_keys(state_dir, lanes)?
                 .into_iter()
@@ -77,6 +82,14 @@ impl Settler {
 
     pub fn with_status_waiters(mut self, waiters: Option<Arc<StatusWaiters>>) -> Self {
         self.status_waiters = waiters;
+        self
+    }
+
+    pub(super) fn with_formal_callback(
+        mut self,
+        callback: Option<crate::config::CallbackConfig>,
+    ) -> Self {
+        self.callback = callback;
         self
     }
 

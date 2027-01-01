@@ -27,6 +27,10 @@ pub(super) struct FormalNeeds(BTreeMap<String, VecDeque<Need>>);
 
 #[derive(Clone)]
 struct Need {
+    permit: Option<(
+        pmev_store::FormalPermit,
+        Option<pmev_contract::edge_v2::MemoryClass>,
+    )>,
     member: String,
     worker: String,
     memory_cap_mb: u32,
@@ -96,9 +100,33 @@ impl FormalNeeds {
 
 impl CanaryDesk {
     pub(super) fn need_formal_sample(&self, lane: &str, worker: &WorkerRecord, memory_cap_mb: u32) {
+        self.record_need(lane, worker, memory_cap_mb, None);
+    }
+
+    pub(super) fn need_restricted_sample(
+        &self,
+        permit: &pmev_store::FormalPermit,
+        worker: &WorkerRecord,
+        memory_cap_mb: u32,
+        class: Option<pmev_contract::edge_v2::MemoryClass>,
+    ) {
+        self.record_need("L1", worker, memory_cap_mb, Some((permit.clone(), class)));
+    }
+
+    fn record_need(
+        &self,
+        lane: &str,
+        worker: &WorkerRecord,
+        memory_cap_mb: u32,
+        permit: Option<(
+            pmev_store::FormalPermit,
+            Option<pmev_contract::edge_v2::MemoryClass>,
+        )>,
+    ) {
         lock(&self.formal_needs).record(
             lane,
             Need {
+                permit,
                 member: worker.profile.member_id.clone(),
                 worker: worker.profile.worker_id.clone(),
                 memory_cap_mb,
@@ -132,10 +160,35 @@ impl CanaryDesk {
                 continue;
             };
             let mut checker = lock(&slot);
-            let status = self.restock(lane, checker.as_mut()).unwrap_or_else(|_| {
+            let mut checker_fault = false;
+            let status = self.restock(lane, checker.as_mut(), &mut checker_fault).unwrap_or_else(|_| {
                 tracing::warn!(target: LOG_TARGET, lane = %lane.id, "cannot refill the canary stock");
                 CanaryStock::StoreError
             });
+            // Empty or full stock can skip the kernel entirely. After a fault,
+            // confirm a fresh local baseline before restoring restricted offers.
+            // Do not publish this control as a worker exercise or hold entries
+            // while invoking Lean.
+            if lane.id == "L1"
+                && !checker_fault
+                && self.review.is_some()
+                && self.capacity_reports.audit_unavailable()
+                && !matches!(
+                    status,
+                    CanaryStock::StoreError | CanaryStock::RandomUnavailable
+                )
+            {
+                if let Some(scope) = self.capacity_reports.draft_scope() {
+                    checker_fault = super::draft::sample::make_for(
+                        &lane.environment,
+                        checker.as_mut(),
+                        false,
+                        &super::formal_scope(&scope),
+                        true,
+                    )
+                    .is_none();
+                }
+            }
             // A replacement checker must validate this inventory against its own
             // fingerprint before "ready" is published again.
             let entries = lock(&self.entries);
@@ -144,6 +197,17 @@ impl CanaryDesk {
                 .is_some_and(|entry| Arc::ptr_eq(&entry.slot, &slot))
             {
                 self.metrics.canary_stock(&lane.id, status);
+                if lane.id == "L1" {
+                    let unavailable = matches!(
+                        status,
+                        CanaryStock::CheckerUnavailable
+                            | CanaryStock::BaselineUnconfirmed
+                            | CanaryStock::RandomUnavailable
+                            | CanaryStock::StoreError
+                    );
+                    self.capacity_reports
+                        .set_audit_unavailable(unavailable || checker_fault);
+                }
             }
         }
     }
@@ -154,8 +218,10 @@ impl CanaryDesk {
         &self,
         lane: &Lane,
         checker: &mut dyn TrustedChecker,
+        checker_fault: &mut bool,
     ) -> Result<CanaryStock, StoreError> {
         let mut canaries = LaneCanaries {
+            restricted: None,
             store: &self.store,
             lane_id: &lane.id,
             memory_cap_mb: u32::MAX,
@@ -181,20 +247,34 @@ impl CanaryDesk {
         let need = lock(&self.formal_needs).next(&lane.id);
         let mut batch = match need {
             Some(mut need) => {
-                let batch = self.store.canary_origins_for_worker(
-                    &lane.id,
-                    &lane.capability,
-                    &lane.environment,
-                    ORIGINS,
-                    (&need.worker, need.memory_cap_mb),
-                    &mut need.cursor,
-                )?;
+                let batch = if let Some((p, class)) = &need.permit {
+                    self.store.restricted_canary_origins(
+                        p,
+                        need.memory_cap_mb,
+                        *class,
+                        ORIGINS,
+                        &mut need.cursor,
+                        now_ms(),
+                    )?
+                } else {
+                    self.store.canary_origins_for_worker(
+                        &lane.id,
+                        &lane.capability,
+                        &lane.environment,
+                        ORIGINS,
+                        (&need.worker, need.memory_cap_mb),
+                        &mut need.cursor,
+                    )?
+                };
                 lock(&self.formal_needs).advance(&lane.id, &need);
                 batch
             }
             None => (Vec::new(), 0),
         };
         let mut supplement = ready < STOCK && !batch.0.is_empty();
+        // An empty targeted page may still contain unreadable origins.
+        // Preserve that failure even when falling back to general stock.
+        *checker_fault |= batch.1 > 0;
         if batch.0.is_empty() {
             if ready >= STOCK {
                 return Ok(CanaryStock::Ready(ready as u64));
@@ -207,6 +287,7 @@ impl CanaryDesk {
             )?;
         }
         let (mut origins, unreadable) = batch;
+        *checker_fault |= unreadable > 0;
         let replace = if ready >= STOCK {
             let waiting = lock(&self.formal_needs).waiting(&lane.id);
             let Some(unused) = self.store.formal_canary_to_rotate(
@@ -240,12 +321,14 @@ impl CanaryDesk {
             // warm-up for everyone else. Share the same checker and stock caps.
             if supplement && (origins.is_empty() || checked + 1 == FORGED_PER_ROUND) {
                 supplement = false;
-                origins = self.store.canary_origins(
+                let (extra, damaged) = self.store.canary_origin_batch(
                     &lane.id,
                     &lane.capability,
                     &lane.environment,
                     ORIGINS,
                 )?;
+                *checker_fault |= damaged > 0;
+                origins = extra;
                 origins.retain(|origin| {
                     origin.required_modules.is_empty()
                         && !tried.contains(&origin.request.request_id)
@@ -261,6 +344,7 @@ impl CanaryDesk {
             }
             let mut fresh = FreshVariantChecker {
                 checker,
+                checker_fault,
                 store: &self.store,
                 original: &origin.task.request.content_sha256,
                 ran: false,
@@ -280,6 +364,7 @@ impl CanaryDesk {
                 return Err(error);
             }
             if random.broken {
+                *checker_fault = true;
                 tracing::error!(target: LOG_TARGET, "the system has no random numbers; no canaries are forged");
                 empty = CanaryStock::RandomUnavailable;
                 break;
@@ -322,6 +407,7 @@ impl CanaryDesk {
 /// exists. Only the central checker can accept the baseline or reject a variant.
 struct FreshVariantChecker<'a> {
     checker: &'a mut dyn TrustedChecker,
+    checker_fault: &'a mut bool,
     store: &'a Store,
     original: &'a str,
     ran: bool,
@@ -355,7 +441,9 @@ impl TrustedChecker for FreshVariantChecker<'_> {
             }
         }
         self.ran = true;
-        self.checker.check(task)
+        let result = self.checker.check(task);
+        *self.checker_fault |= matches!(result, CheckVerdict::Inconclusive);
+        result
     }
 }
 

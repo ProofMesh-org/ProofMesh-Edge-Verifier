@@ -178,6 +178,174 @@ fn a_busy_single_slot_draft_worker_keeps_its_qualification() {
     assert_eq!((idle.max, idle.free), (1, 1));
 }
 
+impl LaneState {
+    // Exercise both admission and reporting on the same SQLite worker snapshot.
+    pub(crate) fn assert_member_pool(
+        &self,
+        permit: &pmev_store::FormalPermit,
+        review: &dyn crate::edge_api::FinalReview,
+        eligible: bool,
+    ) {
+        let now = now_ms();
+        let reports = self.metrics.capacity_reports();
+        let id = permit.worker_id.as_str();
+        let limit = HOME_SMALL_LEAF_ESTIMATE_MB;
+        assert_eq!(reports.permit(id, now, limit).as_ref(), Some(permit));
+        let stored = self.store.formal_permit(id, now).unwrap();
+        assert_eq!(stored.as_ref(), Some(permit));
+        assert_eq!(self.store.formal_eligible(permit, now).unwrap(), eligible);
+        let online = now.saturating_sub(ONLINE_WINDOW_MS);
+        let stats = self
+            .store
+            .host_stats(&self.id, &self.idle_lane, now, 0, online, 10)
+            .unwrap();
+        let worker = stats
+            .capacity_workers
+            .iter()
+            .find(|w| w.worker_id == id)
+            .unwrap();
+        assert_eq!(worker.draft_progress.blocked, !eligible);
+        assert_eq!(stats.eligible_formal.get(id), eligible.then_some(permit));
+        for public in [false, true] {
+            let slot = admission_offer(&reports, worker, now, limit, public);
+            assert_eq!(slot.map(|s| s.free), eligible.then_some(2));
+        }
+        let pool = pool::Totals::for_pool(
+            "test",
+            Some(&self.environment),
+            Some("review"),
+            || review.formal_ready(&self.environment) && review.decisions_healthy(),
+            &reports,
+            now,
+        );
+        let answer = stats_answer(self, stats, now, vec![], Some(pool)).unwrap();
+        let members = u64::from(eligible);
+        assert_eq!(answer.draft_workers, members);
+        assert_eq!(answer.available_l1_draft_slots, Some(2 * members));
+        let pool = serde_json::to_value(answer.pool_v2.unwrap()).unwrap();
+        assert_eq!(pool["review_ready"], true);
+        assert_eq!(pool["shared_free"], 2 * members);
+        assert_eq!(pool["l1"]["members"], members);
+        assert_eq!(pool["l1"]["free"], 2 * members);
+        assert_eq!(pool["formal_compute"]["members"], members);
+        assert_eq!(pool["formal_compute"]["free"], members);
+    }
+}
+
+#[test]
+fn formal_offer_needs_a_live_poll_and_fresh_heartbeat_with_enough_memory() {
+    let (mut worker, mut cap) = newcomer();
+    worker.active_lease_count = 0;
+    worker.draft_progress.retest_due_ms = 90_000;
+    cap.report.capabilities.insert("lean4:l1".into());
+    let reports = crate::internal_api::CapacityReports::default();
+    reports.set_draft_scope("l1-v1".into());
+    let heartbeat = |now| {
+        reports
+            .after_trust_check("worker", None)
+            .unwrap()
+            .report_for_worker(
+                "worker",
+                cap.report.clone(),
+                cap.effective_kinds.clone(),
+                false,
+                false,
+                true,
+                true,
+                Some(16_384),
+                now,
+            );
+    };
+    let publish = |now| {
+        reports.formal_offer_at(
+            "worker",
+            Some((
+                pmev_store::FormalPermit {
+                    permit_id: "test".into(),
+                    generation: 1,
+                    member_id: "member".into(),
+                    worker_id: "worker".into(),
+                    scope: "test".into(),
+                    environment_id: "env".into(),
+                    expires_at_ms: 80_000,
+                },
+                2_048,
+            )),
+            now,
+        );
+    };
+    heartbeat(1_000);
+    assert!(admission_offer(&reports, &worker, 1_001, 2_048, true).is_none());
+    assert!(admission_offer(&reports, &worker, 1_001, 2_048, false).is_some());
+    publish(1_001);
+    assert!(admission_offer(&reports, &worker, 1_002, 2_048, true).is_some());
+    reports.set_audit_unavailable(true);
+    assert!(admission_offer(&reports, &worker, 1_002, 2_048, true).is_none());
+    assert!(admission_offer(&reports, &worker, 1_002, 2_048, false).is_some());
+    reports.set_audit_unavailable(false);
+    assert!(admission_offer(&reports, &worker, 1_002, 2_049, true).is_none());
+    assert!(admission_offer(&reports, &worker, 31_000, 2_048, true).is_none());
+    heartbeat(31_001);
+    assert!(admission_offer(&reports, &worker, 31_001, 2_048, true).is_none());
+    publish(31_001);
+    heartbeat(46_001);
+    let offer = admission_offer(&reports, &worker, 61_000, 2_048, true).unwrap();
+    assert_eq!(offer.expires_ms, 61_001);
+    assert!(admission_offer(&reports, &worker, 61_001, 2_048, true).is_none());
+    assert!(admission_offer(&reports, &worker, 61_001, 2_048, false).is_some());
+    publish(61_002);
+    assert!(admission_offer(&reports, &worker, 61_002, 2_048, true).is_some());
+    reports.set_center_draining("worker", true);
+    assert!(admission_offer(&reports, &worker, 61_003, 2_048, false).is_none());
+    reports.lift_center_draining("worker");
+    assert!(admission_offer(&reports, &worker, 61_003, 2_048, true).is_none());
+}
+
+#[test]
+fn reviewer_must_be_the_configured_online_central_machine() {
+    let reports = crate::internal_api::CapacityReports::default();
+    let (_, mut cap) = newcomer();
+    cap.report.capabilities.insert("lean4:l1".into());
+    let publish = |trusted, central, confirmed| {
+        let mut current = reports.after_trust_check("review", None).unwrap();
+        current.report_for_worker(
+            "review",
+            cap.report.clone(),
+            vec!["L1".into()],
+            trusted,
+            central,
+            false,
+            false,
+            Some(16_384),
+            1_000,
+        );
+        if confirmed {
+            current.reviewer_offer("review", "Carol".into(), 4096);
+        }
+    };
+    for (trusted, central, confirmed) in [
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        publish(trusted, central, confirmed);
+        assert!(!reports.reviewer_ready("review", 1_001, 2048));
+    }
+    publish(true, true, true);
+    assert!(!reports.reviewer_ready("another", 1_001, 2048));
+    assert!(reports.reviewer_ready("review", 1_001, 4096));
+    assert!(reports
+        .reviewer_until("review", 1_001, 4096, Some("CAROL"))
+        .is_none());
+    assert!(reports
+        .reviewer_until("review", 1_001, 4096, Some("Alice"))
+        .is_some());
+    assert!(!reports.reviewer_ready("review", 1_001, 4097));
+    assert!(!reports.reviewer_ready("review", 31_000, 2048));
+    reports.set_center_draining("review", true);
+    assert!(!reports.reviewer_ready("review", 1_002, 2048));
+}
+
 mod member_block {
     use super::*;
 

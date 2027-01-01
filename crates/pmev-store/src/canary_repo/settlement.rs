@@ -41,6 +41,7 @@ fn locate(conn: &Connection, canary_id: &str) -> Result<(i64, InternalJobState, 
 
 pub(super) enum Assessment {
     Formal,
+    FormalProbe,
     DraftProbe,
 }
 
@@ -61,7 +62,16 @@ pub(super) fn finish_report(
         .filter(|_| state == InternalJobState::VerifyingCentral)
         .ok_or(StoreError::VerdictNotPermitted("canary has no result yet"))?;
     let matches = match assessment {
-        Assessment::Formal => !held.is_draft() && held.capability != DRAFT_CAPABILITY,
+        Assessment::Formal | Assessment::FormalProbe => {
+            !held.is_draft()
+                && held.capability != DRAFT_CAPABILITY
+                && conn
+                    .prepare_cached(
+                        "SELECT canary_kind = 'formal_probe' FROM jobs WHERE job_id = ?1",
+                    )?
+                    .query_row([held.job_id], |r| r.get::<_, bool>(0))?
+                    == matches!(assessment, Assessment::FormalProbe)
+        }
         Assessment::DraftProbe => {
             held.is_draft()
                 && held.capability == DRAFT_CAPABILITY
@@ -166,7 +176,8 @@ impl Store {
                 "WITH pending AS (
                     SELECT l.lease_id, j.updated_at_ms,
                            row_number() OVER (
-                               PARTITION BY j.environment_id, j.canary_kind = 'draft_probe'
+                               PARTITION BY j.environment_id, CASE j.canary_kind
+                                  WHEN 'draft_probe' THEN 1 WHEN 'formal_probe' THEN 2 ELSE 0 END
                                ORDER BY j.updated_at_ms, l.lease_id
                            ) AS turn
                     FROM job_leases l INDEXED BY idx_leases_one_active
@@ -188,7 +199,8 @@ impl Store {
                  SELECT c.canary_id, c.record, l.worker_id, l.member_id, j.lane_id, l.lease_id,
                         j.request_id, l.epoch, l.attempt_no, l.reported_outcome,
                         j.environment_id, j.canary_kind = 'draft_probe', j.updated_at_ms,
-                        l.acquired_at_ms
+                        l.acquired_at_ms, j.canary_kind = 'formal_probe',
+                        l.kproof_sha256, l.kproof_size_bytes
                  FROM page JOIN job_leases l USING (lease_id)
                  JOIN jobs j USING (job_id) JOIN canaries c USING (job_id)
                  ORDER BY page.wrapped, page.pos",
@@ -213,6 +225,9 @@ impl Store {
                     is_draft_probe: r.get(11)?,
                     submitted_at_ms: uint(r.get(12)?),
                     lease_issued_at_ms: uint(r.get(13)?),
+                    is_formal_probe: r.get(14)?,
+                    kproof_sha256: r.get(15)?,
+                    kproof_size_bytes: r.get::<_, Option<i64>>(16)?.map(uint),
                 });
             }
             Ok(out)
@@ -237,6 +252,14 @@ impl Store {
                 return Ok(false);
             };
             let before = WorkerTrust::load(conn, &held.worker_id)?;
+            if held.reported_outcome == Some(Outcome::Failed)
+                && crate::formal_repo::binding(conn, &held.lease.lease_id)?.is_some()
+            {
+                // Scoped audits charge only the original lease generation.
+                // No positive global trust evidence or account promotion.
+                crate::formal_repo::formal_caught(conn, &held)?;
+                return Ok(true);
+            }
             let mut after = before.clone();
             let Some(order) = judge(&mut after) else {
                 after.save(conn, &held.worker_id, &before)?;

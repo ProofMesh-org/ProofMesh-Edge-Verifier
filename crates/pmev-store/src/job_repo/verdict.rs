@@ -62,9 +62,22 @@ fn record_verdict(
     ctx: &mut WriterCtx,
     held: &Held,
     signed: &SignedReceipt,
+    decision_id: Option<&str>,
     now: i64,
 ) -> Result<CompletionStatus> {
     let receipt = check_receipt(held, signed)?;
+    if let Some(id) = decision_id {
+        let diagnostic: Option<String> = conn
+            .prepare_cached("SELECT reported_detail FROM job_leases WHERE lease_id = ?1")?
+            .query_row([&held.lease.lease_id], |row| row.get(0))?;
+        let expected = pmev_contract::pm_v1::decision_detail(id, diagnostic.as_deref());
+        if expected.is_none()
+            || receipt.detail != expected
+            || Some(receipt.outcome) != held.reported_outcome
+        {
+            return Err(StoreError::VerdictNotPermitted("wrong formal decision"));
+        }
+    }
     let result = DraftResult {
         outcome: receipt.outcome,
         failure_class: receipt.failure_class,
@@ -148,7 +161,30 @@ impl Store {
                 return replay_completion(conn, &held, &signed);
             }
             held.check_awaiting_verdict()?;
-            let status = record_verdict(conn, ctx, &held, &signed, now)?;
+            let decision = if crate::formal_repo::is_pilot(conn, held.job_id)? {
+                // No generic completion of a pilot pass. A rejection must be
+                // from a new center run with its own Host-approved lease.
+                match held.reported_outcome {
+                    Some(Outcome::Failed) if held.trusted => {
+                        let id = crate::formal_repo::approve_certificate(conn, &held, None)?;
+                        Some(id.ok_or(StoreError::VerdictNotPermitted("missing formal decision"))?)
+                    }
+                    Some(Outcome::InfraFault)
+                        if !crate::formal_repo::frozen(conn, &held)?
+                            && check_receipt(&held, &signed)?.outcome == Outcome::InfraFault =>
+                    {
+                        None
+                    }
+                    _ => {
+                        return Err(StoreError::VerdictNotPermitted(
+                            "pilot verdict needs review",
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+            let status = record_verdict(conn, ctx, &held, &signed, decision.as_deref(), now)?;
             persist(&signed)?;
             Ok(status)
         })
@@ -193,9 +229,15 @@ impl Store {
             if !matches {
                 return Err(StoreError::StaleLease("certificate does not match"));
             }
+            let decision = if crate::formal_repo::is_pilot(conn, held.job_id)? {
+                let id = crate::formal_repo::approve_certificate(conn, &held, Some(&digest))?;
+                Some(id.ok_or(StoreError::VerdictNotPermitted("missing formal decision"))?)
+            } else {
+                None
+            };
             let signed = issue()?;
             check_signed(&signed)?;
-            record_verdict(conn, ctx, &held, &signed, now)
+            record_verdict(conn, ctx, &held, &signed, decision.as_deref(), now)
         })
     }
 
@@ -237,6 +279,16 @@ impl Store {
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, ctx| {
             let held = Held::with_certificate(conn, &lease, &worker_id)?;
+            if crate::formal_repo::is_pilot(conn, held.job_id)? {
+                if crate::formal_repo::frozen(conn, &held)? {
+                    return Err(StoreError::VerdictNotPermitted("formal decision pending"));
+                }
+                if !held.trusted {
+                    return super::submit::retry_at_center(conn, &held, Some(&detail), now);
+                }
+                conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
+                    .execute([held.job_id])?;
+            }
             conn.prepare_cached("UPDATE job_leases SET disputed = 1 WHERE lease_id = ?1")?
                 .execute([&held.lease.lease_id])?;
             let others: bool = conn
@@ -303,6 +355,10 @@ impl Store {
         let (lease, worker_id, detail) = (lease.clone(), worker_id.to_owned(), detail.to_owned());
         self.write(Durability::Full, move |conn, _| {
             let held = Held::awaiting_verdict(conn, &lease, &worker_id)?;
+            let pilot = crate::formal_repo::is_pilot(conn, held.job_id)?;
+            if pilot && crate::formal_repo::frozen(conn, &held)? {
+                return Err(StoreError::VerdictNotPermitted("formal decision pending"));
+            }
             let reported = Reported {
                 outcome: Some(Outcome::InfraFault),
                 failure_class: Some(FailureClass::Environment),
@@ -326,7 +382,7 @@ impl Store {
                 "UPDATE job_leases SET evidence_rejected_at_ms = ?2 WHERE lease_id = ?1",
             )?
             .execute(params![held.lease.lease_id, now])?;
-            if for_center {
+            if for_center || pilot {
                 conn.prepare_cached("UPDATE jobs SET center_only = 1 WHERE job_id = ?1")?
                     .execute([held.job_id])?;
             }

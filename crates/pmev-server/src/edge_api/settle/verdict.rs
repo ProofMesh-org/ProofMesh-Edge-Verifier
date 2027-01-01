@@ -30,7 +30,33 @@ impl Settler {
             return Err(StoreError::Invalid("lane is not configured"));
         };
         let mut lease = item.lease.execution_lease();
-        if let Some(canonical) = &keys.canonical_worker {
+        let mut detail = item.reported_detail.clone();
+        if self.store.is_pilot(&item.lease.lease_id)? {
+            lease.worker_id = keys
+                .canonical_worker
+                .clone()
+                .ok_or(StoreError::Invalid("missing pilot signing identity"))?;
+            if item.reported_outcome == Outcome::Failed {
+                let id = match self.store.formal_decision(&item.lease.lease_id)? {
+                    Some(Some(id)) => id,
+                    Some(None) => return Ok(()),
+                    None => {
+                        // Startup recovery does only local work. A dedicated
+                        // background dispatcher contacts the Host.
+                        self.store.freeze_formal(
+                            &item.lease.lease_ref(),
+                            &item.lease.worker_id,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                detail = Some(
+                    pmev_contract::pm_v1::decision_detail(&id, detail.as_deref())
+                        .ok_or(StoreError::Invalid("invalid formal decision"))?,
+                );
+            }
+        } else if let Some(canonical) = &keys.canonical_worker {
             lease.worker_id =
                 receipt_worker_id(&job.request.capability, &item.lease.worker_id, canonical)
                     .to_owned();
@@ -41,7 +67,7 @@ impl Settler {
             item.reported_outcome,
             Some(class),
             trusted,
-            item.reported_detail.clone(),
+            detail,
         );
         let signed = keys
             .signer

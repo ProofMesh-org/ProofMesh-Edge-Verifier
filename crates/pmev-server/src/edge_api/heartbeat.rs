@@ -126,6 +126,12 @@ pub(super) async fn heartbeat(
     let request: HeartbeatRequest = edge
         .receive(&caller, body, |m: &HeartbeatRequest| &m.worker_id)
         .await?;
+    // A slow request may have been admitted before a later Host denial.
+    // Order publication and the registration write after any newer check.
+    let _guard = edge.auth.ordered(&caller.token).await?;
+    if !edge.auth.still_confirmed(&caller.token, &caller.identity) {
+        return Err(EdgeError::UNAUTHORIZED);
+    }
     let capacity_report = capacity_report(&headers);
     let (capacity_kinds, l1_draft) = capacity_report
         .as_ref()
@@ -137,6 +143,21 @@ pub(super) async fn heartbeat(
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
+    let reviewer = central
+        && capacity_trusted
+        && edge.config.formal_reviewer_worker.as_deref() == Some(capacity_worker_id.as_str())
+        && capacity_report.as_ref().is_some_and(|report| {
+            edge.lanes.iter().any(|lane| {
+                lane.id == "L1"
+                    && lane.capability == "lean4:l1"
+                    && !lane.private_packs
+                    && edge
+                        .config
+                        .environments
+                        .get(&lane.environment)
+                        .is_some_and(|env| report.toolchains.contains(&env.toolchain))
+            })
+        });
     let probation_member = !central && edge.config.draft_probation_for(&caller.identity.member_id);
     let reported_trust_root = request.trust_root_version;
     let heartbeat_free_ram_mb = request.free_ram_mb;
@@ -170,7 +191,7 @@ pub(super) async fn heartbeat(
     let prewarm_client_version = ua_client_version
         .clone()
         .or_else(|| request.profile.as_ref().map(|p| p.client_version.clone()));
-    let (state, advice) = blocking(&edge.writes, move || {
+    let (state, advice, reviewer_mb) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
             Some(profile) => {
                 let version = profile.client_version;
@@ -210,10 +231,21 @@ pub(super) async fn heartbeat(
         match result {
             Ok(TrustState::Quarantined) => {
                 store.record_heartbeat(&request.worker_id, now_ms(), false, None)?;
-                Ok((Some(TrustState::Quarantined), Advice::default()))
+                Ok((Some(TrustState::Quarantined), Advice::default(), None))
             }
-            Ok(state) => Ok((Some(state), scheduler.heartbeat(central, &request)?)),
-            Err(StoreError::UnknownWorker) => Ok((None, Advice::default())),
+            Ok(state) => {
+                let limit = if reviewer {
+                    let steady = (u64::from(request.free_ram_mb) * 85 / 100) as u32;
+                    store.worker(&request.worker_id)?.map(|record| {
+                        let limit = super::assign::memory_cap_mb(&record.profile, steady);
+                        (record.profile.member_id, limit)
+                    })
+                } else {
+                    None
+                };
+                Ok((Some(state), scheduler.heartbeat(central, &request)?, limit))
+            }
+            Err(StoreError::UnknownWorker) => Ok((None, Advice::default(), None)),
             Err(error) => Err(error.into()),
         }
     })
@@ -242,6 +274,9 @@ pub(super) async fn heartbeat(
                 Some(heartbeat_free_ram_mb),
                 now,
             );
+            if let Some((member, limit)) = reviewer_mb {
+                capacities.reviewer_offer(&capacity_worker_id, member, limit);
+            }
         } else {
             capacities.clear(&capacity_worker_id);
         }

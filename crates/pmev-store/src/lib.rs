@@ -52,11 +52,13 @@
 //!   configuration.
 #![forbid(unsafe_code)]
 
+pub mod admission;
 mod canary_repo;
 mod convert;
 mod dag_repo;
 mod db;
 mod error;
+mod formal_repo;
 mod job_repo;
 mod module_repo;
 mod payload;
@@ -68,6 +70,9 @@ pub use canary_repo::{DraftProgress, NewCanary, ReportedCanary, RescindOutcome, 
 pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};
+pub use formal_repo::{FormalBinding, FormalPermit, FormalProgress, FormalPurpose};
+/// Earliest a pilot order without a reservation can fall back to the configured reviewer.
+pub const PILOT_FALLBACK_MS: u64 = 30_000;
 pub use job_repo::{
     ActiveAllocation, CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate,
     JobEscalation, JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup,

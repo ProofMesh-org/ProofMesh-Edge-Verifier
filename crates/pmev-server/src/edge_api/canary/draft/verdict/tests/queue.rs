@@ -1,8 +1,7 @@
 //! Real reports, SQLite and judge, with a test double for the checker.
-use crate::edge_api::canary::draft::{sample, scope};
+use crate::edge_api::canary::draft::{sample, scope, Attempt};
 use crate::edge_api::{sha256_hex, CanaryDesk};
 use crate::metrics::Metrics;
-use crate::now_ms;
 use pmev_contract::{edge_v2::NatType, pm_v1::DRAFT_CAPABILITY, tier::MemoryTier};
 use pmev_scheduler::stealth_canary::{CheckVerdict, EdgeTask, TrustedChecker};
 use pmev_store::{ClaimFilter, NewCanary, Store, Submission, WorkerProfile, WorkerReport};
@@ -22,13 +21,20 @@ impl TrustedChecker for Checker {
     }
 }
 
-fn submit_probe(store: &Store, worker: &str, env: &str) {
+fn submit_probe(store: &Store, worker: &str, env: &str) -> u64 {
     let current = scope(env, "checker-v1");
     let probe = sample::make(env, &mut Checker("checker-v1"), false, &current).unwrap();
-    submit_sample(store, worker, probe);
+    submit_sample(store, worker, probe, 0)
 }
 
-fn submit_sample(store: &Store, worker: &str, probe: NewCanary) {
+fn confirmed_ms(probe: &NewCanary) -> u64 {
+    // Leave digest validation to the judge, including for damaged fixtures.
+    serde_json::from_str::<sample::Sample>(&probe.record)
+        .unwrap()
+        .confirmed_ms
+}
+
+fn register_worker(store: &Store, worker: &str, env: &str, now: u64) -> ClaimFilter {
     let profile = WorkerProfile {
         worker_id: worker.into(),
         member_id: format!("member-{worker}"),
@@ -43,9 +49,8 @@ fn submit_sample(store: &Store, worker: &str, probe: NewCanary) {
         isp_region_tag: "test".into(),
         iroh_node_id: None,
     };
-    store.register_worker(profile, now_ms()).unwrap();
-    let id = probe.canary_id.clone();
-    let filter = ClaimFilter {
+    store.register_worker(profile, now).unwrap();
+    ClaimFilter {
         worker_id: worker.into(),
         lane_id: "L1".into(),
         capabilities: vec![DRAFT_CAPABILITY.into()],
@@ -53,10 +58,17 @@ fn submit_sample(store: &Store, worker: &str, probe: NewCanary) {
         start_ttl_ms: 30_000,
         trusted: false,
         memory_cap_mb: 8_192,
-        request_id: Some(probe.job.payload.request.request_id.clone()),
-        environment_ids: vec![probe.job.payload.request.environment_id.clone()],
-    };
-    let now = now_ms();
+        request_id: None,
+        environment_ids: vec![env.into()],
+    }
+}
+
+fn submit_sample(store: &Store, worker: &str, probe: NewCanary, earliest: u64) -> u64 {
+    let now = confirmed_ms(&probe).max(earliest);
+    let id = probe.canary_id.clone();
+    let request = &probe.job.payload.request;
+    let mut filter = register_worker(store, worker, &request.environment_id, now);
+    filter.request_id = Some(request.request_id.clone());
     assert!(store.insert_canary(probe, now).unwrap());
     assert!(store
         .assign_draft_probe_if_fits(&id, worker, 8_192, now, None)
@@ -74,9 +86,71 @@ fn submit_sample(store: &Store, worker: &str, probe: NewCanary) {
                 digest: sha256_hex(id.as_bytes()),
                 report: WorkerReport::DraftPassed { detail: None },
             },
-            now_ms(),
+            now,
         )
         .unwrap();
+    now
+}
+
+fn new_desk(store: &Store) -> CanaryDesk {
+    let metrics = Arc::new(Metrics::default());
+    CanaryDesk::new(
+        store.clone(),
+        &[],
+        Default::default(),
+        metrics.clone(),
+        metrics.capacity_reports(),
+        Default::default(),
+    )
+}
+
+#[test]
+fn draft_issue_checks_the_lease_time_for_free_and_reserved_samples() {
+    let current = scope("online", "checker-v1");
+    for reserved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        let desk = new_desk(&store);
+        let probe = sample::make("online", &mut Checker("checker-v1"), false, &current).unwrap();
+        let confirmed = confirmed_ms(&probe);
+        let before = confirmed - 1;
+        let filter = register_worker(&store, "worker", "online", before);
+        let progress = store.draft_progress("worker").unwrap();
+        let id = probe.canary_id.clone();
+        assert!(store.insert_canary(probe, before).unwrap());
+        // Reserve directly so no earlier lease's retry timer can veto the claim.
+        if reserved {
+            assert!(store
+                .assign_draft_probe_if_fits(&id, "worker", 8_192, before, None)
+                .unwrap());
+        }
+        let queued = || {
+            if reserved {
+                store.outstanding_draft_probe("worker").unwrap().unwrap()
+            } else {
+                store
+                    .ready_canaries("L1", DRAFT_CAPABILITY, "online", 1)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            }
+        };
+        let stored = queued();
+        let issue = |at| {
+            desk.issue_draft_at(&filter, &progress, stored.clone(), &current, at)
+                .unwrap()
+        };
+        assert!(matches!(issue(before), Attempt::Wait));
+        assert_eq!(queued(), stored);
+        assert!(store
+            .lease_history("L1", &stored.request_id)
+            .unwrap()
+            .is_empty());
+        let Attempt::Claimed(job) = issue(confirmed) else {
+            panic!("valid sample was not leased, reserved={reserved}");
+        };
+        assert_eq!(job.lease.acquired_at_ms, confirmed);
+    }
 }
 
 #[test]
@@ -94,15 +168,7 @@ fn missing_checker_does_not_starve_report_257_and_reattach_drains_once() {
     // Restart with generation disabled. The checker attachment alone
     // suffices for judging already submitted work.
     let store = open();
-    let metrics = Arc::new(Metrics::default());
-    let desk = CanaryDesk::new(
-        store.clone(),
-        &[],
-        Default::default(),
-        metrics.clone(),
-        metrics.capacity_reports(),
-        Default::default(),
-    );
+    let desk = new_desk(&store);
     desk.attach("online", Box::new(Checker("checker-v1")));
     for _ in 0..3 {
         desk.judge_all();

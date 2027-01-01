@@ -12,7 +12,12 @@ async fn authentication_comes_before_the_body() {
     let running = Running::start(config(&vars(dir.path()))).await;
     let address = running.address("L1");
 
-    for path in ["/v1/enqueue-lean", "/v1/enqueue", "/v1/status"] {
+    for path in [
+        "/v1/enqueue-lean",
+        "/v1/admit-lean",
+        "/v1/enqueue",
+        "/v1/status",
+    ] {
         for token in [None, Some("wrong"), Some(AX_SUBMIT), Some(RECEIPT)] {
             // The announced body never arrives, so only a server that does not wait
             // for it can answer.

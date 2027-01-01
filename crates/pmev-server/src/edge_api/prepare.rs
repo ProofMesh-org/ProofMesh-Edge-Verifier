@@ -34,6 +34,7 @@ impl Edge {
         offer: &Offer,
         profile: WorkerProfile,
         memory_cap_mb: u32,
+        restricted: bool,
     ) -> Result<Prepared, EdgeError> {
         let (edge, claimed) = (self.clone(), offer.claimed.clone());
         blocking(&self.reads, move || {
@@ -54,6 +55,26 @@ impl Edge {
                 payload => payload?,
             };
             let env_id = &claimed.job.request.environment_id;
+            if restricted {
+                // Check the actual payload before any download grant or
+                // extension resolution. Only a center-authored probe may
+                // omit the originating submitter.
+                let probe = claimed.job.schedule.canary_kind.as_deref() == Some("formal_probe");
+                // leased_payload deliberately erases this identity. Use
+                // the job row captured by the fenced lease transaction.
+                let submitter = claimed.job.submitter_member_id.as_deref();
+                if claimed.job.lane_id != "L1"
+                    || payload.request.capability != "lean4:l1"
+                    || payload.request != claimed.job.request
+                    || payload.allow_sorry || payload.target_module.is_some()
+                    || !payload.required_modules.is_empty()
+                    || !edge.lanes.iter().any(|l| l.id == "L1" && !l.private_packs && l.environment == *env_id)
+                    || submitter.map_or(!probe, |id| id.is_empty() || id.eq_ignore_ascii_case(&profile.member_id))
+                    || claimed.job.schedule.est_peak_ram_mb > memory_cap_mb
+                {
+                    return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
+                }
+            }
             let assembled = match edge.config.environments.get(env_id) {
                 Some(environment) => {
                     let dag = payload.request.capability == pmev_scheduler::dag_l2::MODULE_CAPABILITY;
@@ -151,6 +172,7 @@ impl Edge {
                             |worker, key| edge.scheduler.worker_has_key(worker, key),
                         );
                         let grants = match &edge.config.r2 {
+                            _ if restricted => 0,
                             None => 0,
                             Some(r2) => r2.grant(&mut assignment.dependency_plan)
                                 .map_err(|_| Refusal::Fault("r2_pack_configuration".into()))?,

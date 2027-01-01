@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Sample {
+pub(in crate::edge_api::canary) struct Sample {
     pub id: String,
     pub request_id: String,
     pub scope: String,
@@ -26,10 +26,20 @@ pub(super) struct Sample {
 
 impl Sample {
     pub(super) fn matches_basic(&self, payload: &LeanPayload, environment: &str) -> bool {
+        self.matches(payload, environment, DRAFT_CAPABILITY)
+    }
+
+    pub(in crate::edge_api::canary) fn matches(
+        &self,
+        payload: &LeanPayload,
+        environment: &str,
+        capability: &str,
+    ) -> bool {
         payload.request.project_id == "local-admission"
             && payload.request.request_id == self.request_id
             && payload.request.environment_id == environment
-            && payload.request.capability == DRAFT_CAPABILITY
+            && payload.request.capability == capability
+            && sha256_hex(payload.source.as_bytes()) == payload.request.content_sha256
             && payload
                 .allowed_imports
                 .as_ref()
@@ -69,12 +79,27 @@ impl Sample {
         scope: &str,
         at_ms: u64,
     ) -> Option<Self> {
-        Self::read_issued(text, id, request_id, at_ms).filter(|sample| sample.scope == scope)
+        Self::decode(text, id, request_id, scope, at_ms, false)
+    }
+
+    pub(in crate::edge_api::canary) fn decode(
+        text: &str,
+        id: &str,
+        request_id: &str,
+        scope: &str,
+        at_ms: u64,
+        formal: bool,
+    ) -> Option<Self> {
+        Self::issued(text, id, request_id, at_ms, formal).filter(|s| s.scope == scope)
     }
 
     // Validate the original scope independently of the currently attached
     // checker. Only an intact report may wait for a different fingerprint.
     pub(super) fn read_issued(text: &str, id: &str, request_id: &str, at_ms: u64) -> Option<Self> {
+        Self::issued(text, id, request_id, at_ms, false)
+    }
+
+    fn issued(text: &str, id: &str, request_id: &str, at_ms: u64, formal: bool) -> Option<Self> {
         let sample: Self = serde_json::from_str(text).ok()?;
         if sample.id != id
             || sample.request_id != request_id
@@ -87,10 +112,12 @@ impl Sample {
         if let Some(record) = &sample.rejection {
             if record.canary_id != id
                 || record.task.request.request_id != request_id
-                || record.task.request.capability != DRAFT_CAPABILITY
+                || record.task.request.capability
+                    != if formal { "lean4:l1" } else { DRAFT_CAPABILITY }
                 || record.confirmed_at_ms != sample.confirmed_ms
                 || record.environment_fingerprint.trim().is_empty()
-                || super::scope(
+                || sample_scope(
+                    formal,
                     &record.task.request.environment_id,
                     &record.environment_fingerprint,
                 ) != sample.scope
@@ -152,12 +179,36 @@ pub(super) fn make(
     negative: bool,
     expected_scope: &str,
 ) -> Option<NewCanary> {
+    make_for(environment, checker, negative, expected_scope, false)
+}
+
+fn sample_scope(formal: bool, environment: &str, fingerprint: &str) -> String {
+    let draft = super::scope(environment, fingerprint);
+    if formal {
+        super::super::formal_scope(&draft)
+    } else {
+        draft
+    }
+}
+
+pub(in crate::edge_api::canary) fn make_for(
+    environment: &str,
+    checker: &mut dyn TrustedChecker,
+    negative: bool,
+    expected_scope: &str,
+    formal: bool,
+) -> Option<NewCanary> {
     let mut rng = OsRandom::default();
     let fingerprint = checker.environment_fingerprint();
-    if fingerprint.trim().is_empty() || super::scope(environment, &fingerprint) != expected_scope {
+    if fingerprint.trim().is_empty()
+        || sample_scope(formal, environment, &fingerprint) != expected_scope
+    {
         return None;
     }
-    let origin = baseline(environment, &mut rng);
+    let mut origin = baseline(environment, &mut rng);
+    if formal {
+        origin.task.request.capability = "lean4:l1".into();
+    }
     let confirmed_ms = now_ms();
     let (id, task, rejection) = if negative {
         let variant = forge(&origin, checker, &mut rng, confirmed_ms, 2).ok()?;
@@ -206,7 +257,14 @@ pub(super) fn make(
                 timeout_secs: 90,
                 max_attempts: 1,
                 escalation_allowed: false,
-                canary_kind: Some("draft_probe".into()),
+                canary_kind: Some(
+                    if formal {
+                        "formal_probe"
+                    } else {
+                        "draft_probe"
+                    }
+                    .into(),
+                ),
                 ..JobSchedule::default()
             },
         },

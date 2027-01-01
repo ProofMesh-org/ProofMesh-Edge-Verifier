@@ -21,6 +21,8 @@ fn whole_ceiling_expires_and_resets_on_capacity_profile_or_boot_change() {
     let tier = MemoryTier::T2_32G;
     let mut worker = WorkerPlan::default();
     let mut offer = Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: "w".into(),
         trusted: false,
         filters: vec![],
@@ -52,6 +54,8 @@ fn whole_ceiling_expires_and_resets_on_capacity_profile_or_boot_change() {
 #[test]
 fn reserve_first_sufficient_release_or_drain_for_exclusive_work() {
     let mut offer = Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: "w".into(),
         trusted: false,
         filters: vec![],

@@ -7,11 +7,13 @@
 
 pub(super) mod draft;
 mod eligibility;
+mod formal;
 mod judge;
 mod lane_store;
 mod stock;
 
 pub(crate) use eligibility::{can_requalify, draft_ready};
+pub(crate) use formal::{formal_ready, formal_scope};
 pub(crate) use judge::{trust_record, write_back};
 
 use super::p2p_directory::P2pDirectory;
@@ -61,7 +63,14 @@ fn parse(record: &str) -> Option<CanaryRecord> {
 }
 
 /// The canaries of one lane as the engine sees them.
+struct AuditWindow<'a> {
+    memory_class: Option<pmev_contract::edge_v2::MemoryClass>,
+    pick: Option<&'a crate::scheduling::Pick>,
+    retry_later: bool,
+}
+
 struct LaneCanaries<'a> {
+    restricted: Option<AuditWindow<'a>>,
     store: &'a Store,
     lane_id: &'a str,
     memory_cap_mb: u32,
@@ -81,6 +90,7 @@ struct CheckerEntry {
 }
 
 pub struct CanaryDesk {
+    review: Option<Arc<dyn super::FinalReview>>,
     draft: Option<draft::Stock>,
     store: Store,
     lanes: Vec<Lane>,
@@ -146,6 +156,7 @@ impl CanaryDesk {
         }
         Self {
             draft: None,
+            review: None,
             store,
             lanes,
             entries: Mutex::new(entries),
@@ -162,6 +173,11 @@ impl CanaryDesk {
 
     pub(super) fn with_p2p(mut self, p2p: Arc<P2pDirectory>) -> Self {
         self.p2p = Some(p2p);
+        self
+    }
+
+    pub(super) fn with_review(mut self, review: Option<Arc<dyn super::FinalReview>>) -> Self {
+        self.review = review;
         self
     }
 
@@ -240,6 +256,7 @@ impl CanaryDesk {
                 .update_trust(worker_id, |trust| trust.canary_due = true)?;
         }
         let mut canaries = LaneCanaries {
+            restricted: None,
             store: &self.store,
             lane_id,
             memory_cap_mb,

@@ -1,7 +1,7 @@
 //! Authenticate and rate-limit callers before reading their messages.
 
 use super::limits::{client_address, source_key};
-use super::{AccessToken, Caller, Edge, EdgeError, Identity, BODY_WAIT, SLOT_WAIT};
+use super::{blocking, AccessToken, Caller, Edge, EdgeError, Identity, BODY_WAIT, SLOT_WAIT};
 use crate::http_util::read_body;
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -20,6 +20,58 @@ fn network_prefix(address: IpAddr) -> String {
 }
 
 impl Edge {
+    pub(super) async fn confirm_identity(
+        &self,
+        token: &AccessToken,
+        max_age: Duration,
+    ) -> Result<Identity, EdgeError> {
+        let identity = match self.auth.verify_within(token, max_age).await {
+            Ok(identity) => identity,
+            Err(error) => {
+                let worker = token.worker_id();
+                self.forget_capacity(&worker);
+                if error == super::auth::AuthError::Denied && self.config.formal_compute {
+                    self.withdraw_permit(worker).await?;
+                }
+                return Err(error.into());
+            }
+        };
+        let store = self.store.clone();
+        let id = identity.clone();
+        let matches = blocking(&self.reads, move || {
+            Ok(store
+                .worker(&id.worker_id)?
+                .is_none_or(|record| record.profile.member_id.eq_ignore_ascii_case(&id.member_id)))
+        })
+        .await?;
+        if !matches {
+            self.forget_capacity(&identity.worker_id);
+            return Err(EdgeError::UNAUTHORIZED);
+        }
+        if self
+            .metrics
+            .capacity_reports()
+            .get(&identity.worker_id, crate::now_ms())
+            .is_some_and(|report| report.trusted != identity.trusted)
+        {
+            self.forget_capacity(&identity.worker_id);
+        }
+        Ok(identity)
+    }
+
+    fn forget_capacity(&self, worker_id: &str) {
+        self.metrics.capacity_reports().clear(worker_id);
+        self.p2p.remove(worker_id);
+    }
+
+    pub(super) async fn fresh_identity(&self, caller: &Caller) -> Result<(), EdgeError> {
+        if self.confirm_identity(&caller.token, Duration::ZERO).await? != caller.identity {
+            self.forget_capacity(&caller.identity.worker_id);
+            return Err(EdgeError::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
     /// Rate limits and identity. Runs before anything of the body is read.
     pub(super) async fn admit(
         &self,
@@ -34,7 +86,7 @@ impl Edge {
             .check(source_key(address), now)
             .map_err(limited)?;
         let token = AccessToken::from_headers(headers).ok_or(EdgeError::UNAUTHORIZED)?;
-        let identity = self.auth.verify_within(&token, max_age).await?;
+        let identity = self.confirm_identity(&token, max_age).await?;
         self.workers
             .check(identity.worker_id.clone(), now)
             .map_err(limited)?;

@@ -162,10 +162,14 @@ fn a_token_file_others_can_read_is_refused() {
 fn token_file_round_trips_and_links_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config/token");
-    for value in ["pmt_first", "pmt_second"] {
-        Token::parse(value).unwrap().save(&file).unwrap();
-        assert_eq!(Token::load(None, &file).unwrap().expose(), value);
-    }
+    assert!(Token::begin_enrollment(&file, true).is_err());
+    let guard = Token::begin_enrollment(&file, false).unwrap();
+    assert!(Token::begin_enrollment(&file, false).is_err());
+    Token::parse("pmt_first").unwrap().save(&file).unwrap();
+    drop(guard);
+    assert!(Token::begin_enrollment(&file, false).is_err());
+    assert!(Token::parse("pmt_second").unwrap().save(&file).is_err());
+    assert_eq!(Token::load(None, &file).unwrap().expose(), "pmt_first");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -174,6 +178,9 @@ fn token_file_round_trips_and_links_are_refused() {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(Token::load(None, &link).is_err());
+        assert!(Token::begin_enrollment(&link, false).is_err());
+        assert!(Token::parse("pmt_third").unwrap().save(&link).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), file);
     }
 }
 

@@ -1,3 +1,4 @@
+use super::rotation::turn_ms as now_ms;
 use super::*;
 use crate::edge_api::canary::draft::gate_drafts;
 use pmev_contract::edge_v2::{NatType, TrustState};
@@ -89,6 +90,8 @@ fn enter_with_permissions(
     probe.negative = queue.turns.enter(&worker, &probe, now);
     let (reply, rx) = oneshot::channel();
     let demand = Arc::new(Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: worker.clone(),
         filters,
         trusted: false,
@@ -109,6 +112,50 @@ fn enter_with_permissions(
         },
     );
     rx
+}
+
+#[test]
+fn future_progress_waits_one_second_across_mixed_business_and_repoll() {
+    let mut queue = Queue::default();
+    let progress = DraftProgress {
+        scope: "scope".into(),
+        passed: 4,
+        positive: 3,
+        updated_ms: crate::now_ms() + 86_400_000,
+        ..Default::default()
+    };
+    let mixed = |queue: &mut Queue, now| {
+        enter_with_permissions(queue, 1, "Alice", progress.clone(), now, true)
+    };
+    let start = now_ms();
+    let _first = mixed(&mut queue, start);
+    let mut live = Vec::new();
+    for (id, member) in (2..).zip(["Bob", "BOB", "Carol", "Dan", "Eve"]) {
+        live.push(enter(&mut queue, id, member, progress.clone(), start));
+    }
+    let alice = queue.waiting["draft-000000000001"].demand.clone();
+    queue.defer_mixed(&alice, start + 400);
+    queue.take(&alice).unwrap();
+    let _again = mixed(&mut queue, start + 900);
+    assert!(queue.turns.batch(&queue.waiting, start + 999).is_empty());
+
+    // Alice rotated behind the other members. Bob gets only one turn.
+    let batch = queue.turns.batch(&queue.waiting, start + 1_000);
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[3].worker_id, "draft-000000000006");
+    for demand in batch {
+        queue.take(&demand).unwrap();
+        queue.turns.served(&demand.worker_id, start + 1_000);
+    }
+    let next = queue.turns.batch(&queue.waiting, start + 1_000);
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[0].worker_id, alice.worker_id);
+    let version = queue.turns.version();
+    queue
+        .turns
+        .missing(&alice.worker_id, version, start + 1_000);
+    assert_eq!(queue.turns.batch(&queue.waiting, start + 1_999).len(), 1);
+    assert_eq!(queue.turns.batch(&queue.waiting, start + 2_000).len(), 2);
 }
 
 #[test]

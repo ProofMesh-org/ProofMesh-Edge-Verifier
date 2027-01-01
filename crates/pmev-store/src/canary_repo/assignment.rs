@@ -37,6 +37,13 @@ pub(super) const FORMAL_SOURCE_PRESENT: &str = "EXISTS (SELECT 1 FROM jobs origi
                AND origin.canary_kind IS NULL AND origin.trusted
                AND origin.signed_payload IS NOT NULL AND origin.signed_mac IS NOT NULL)";
 
+enum Assignment {
+    Ordinary,
+    Formal,
+    Restricted,
+    Draft(DraftProgress),
+}
+
 // Both reservation and claim must reject an effective member block, even
 // when the caller has supplied a matching, already blocked snapshot.
 fn probe_progress_allows(
@@ -85,7 +92,7 @@ pub(crate) fn probe_claim_allowed(
         .query_row(params![job_id, worker], |r| r.get(0))?)
 }
 
-fn stored(r: &Row<'_>) -> Result<StoredCanary> {
+pub(super) fn stored(r: &Row<'_>) -> Result<StoredCanary> {
     Ok(StoredCanary {
         canary_id: r.get(0)?,
         record: r.get(1)?,
@@ -109,6 +116,7 @@ impl Store {
                 "SELECT {CANARY_COLUMNS} FROM canaries c JOIN jobs j USING (job_id)
                  WHERE c.worker_id IS NULL AND j.state = 'queued' AND j.lane_id = ?1
                    AND j.capability = ?2 AND j.environment_id = ?3
+                   AND j.canary_kind <> 'formal_probe'
                  ORDER BY c.job_id DESC LIMIT ?4"
             ))?;
             let mut rows = stmt.query(params![
@@ -179,7 +187,13 @@ impl Store {
         memory_cap_mb: u32,
         now_ms: u64,
     ) -> Result<bool> {
-        self.assign_checked(canary_id, worker_id, memory_cap_mb, now_ms, None, false)
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Ordinary,
+        )
     }
 
     /// Formal dispatch additionally requires a retained, signed origin. Check
@@ -191,7 +205,31 @@ impl Store {
         memory_cap_mb: u32,
         now_ms: u64,
     ) -> Result<bool> {
-        self.assign_checked(canary_id, worker_id, memory_cap_mb, now_ms, None, true)
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Formal,
+        )
+    }
+
+    /// Restricted audits depend on draft eligibility. Recheck member blocks
+    /// before permanently reserving stock. Independent trusted audits do not.
+    pub fn assign_restricted_canary_if_fits(
+        &self,
+        canary_id: &str,
+        worker_id: &str,
+        memory_cap_mb: u32,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.assign_checked(
+            canary_id,
+            worker_id,
+            memory_cap_mb,
+            now_ms,
+            Assignment::Restricted,
+        )
     }
 
     /// Reserve a draft probe only while the same worker still needs it.
@@ -210,8 +248,7 @@ impl Store {
             worker_id,
             memory_cap_mb,
             now_ms,
-            Some(expected.cloned().unwrap_or_default()),
-            false,
+            Assignment::Draft(expected.cloned().unwrap_or_default()),
         )
     }
 
@@ -221,14 +258,15 @@ impl Store {
         worker_id: &str,
         memory_cap_mb: u32,
         now_ms: u64,
-        probe: Option<DraftProgress>,
-        formal: bool,
+        assignment: Assignment,
     ) -> Result<bool> {
         let now = int(now_ms)?;
         let (canary_id, worker_id) = (canary_id.to_owned(), worker_id.to_owned());
         self.write(Durability::Full, move |conn, _| {
-            if probe.is_some() {
-                if !probe_progress_allows(conn, &worker_id, probe.as_ref(), now_ms)? {
+            let formal = matches!(assignment, Assignment::Formal | Assignment::Restricted);
+            let probe = matches!(assignment, Assignment::Draft(_));
+            if let Assignment::Draft(expected) = &assignment {
+                if !probe_progress_allows(conn, &worker_id, Some(expected), now_ms)? {
                     return Ok(false);
                 }
             } else {
@@ -241,7 +279,9 @@ impl Store {
                          WHERE c.canary_id = ?1 AND j.capability = ?2)",
                     )?
                     .query_row(params![canary_id, DRAFT_CAPABILITY], |r| r.get(0))?;
-                if draft && DraftProgress::load(conn, &worker_id)?.blocked {
+                if (draft || matches!(assignment, Assignment::Restricted))
+                    && DraftProgress::load(conn, &worker_id)?.blocked
+                {
                     return Ok(false);
                 }
             }
@@ -251,7 +291,7 @@ impl Store {
                      WHERE canary_id = ?1 AND worker_id IS NULL AND EXISTS
                         (SELECT 1 FROM jobs j JOIN workers w ON w.worker_id = ?2
                          WHERE j.job_id = canaries.job_id AND j.state = 'queued'
-                           AND ((NOT ?5 AND j.canary_kind <> 'draft_probe')
+                           AND ((NOT ?5 AND j.canary_kind NOT IN ('draft_probe', 'formal_probe'))
                              OR (?5 AND j.canary_kind = 'draft_probe'
                                  AND j.max_attempts = 1 AND j.est_peak_ram_mb <= w.sandbox_cap_ram_mb
                                  AND j.capability = 'lean4:l1-draft' AND w.trust_state = 'probation'))
@@ -263,6 +303,7 @@ impl Store {
                            AND NOT EXISTS (
                                SELECT 1 FROM canaries c JOIN jobs active USING (job_id)
                                WHERE c.worker_id = ?2
+                                 AND active.canary_kind <> 'formal_probe'
                                  AND ((?5 AND active.canary_kind = 'draft_probe')
                                       OR (active.lane_id = j.lane_id
                                           AND active.capability = j.capability
@@ -270,7 +311,7 @@ impl Store {
                                  AND active.state NOT IN ('completed', 'exhausted')))",
                     saw = MEMBER_SAW_WORK,
                 ))?
-                .execute(params![canary_id, worker_id, now, memory_cap_mb, probe.is_some(), formal])?;
+                .execute(params![canary_id, worker_id, now, memory_cap_mb, probe, formal])?;
             Ok(changed == 1)
         })
     }
@@ -288,6 +329,7 @@ impl Store {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {CANARY_COLUMNS} FROM canaries c JOIN jobs j USING (job_id)
                  WHERE c.worker_id = ?1 AND j.state NOT IN ('completed', 'exhausted')
+                   AND j.canary_kind <> 'formal_probe'
                    AND j.lane_id = ?2 AND j.capability = ?3 AND j.environment_id = ?4
                  ORDER BY c.job_id LIMIT 1"
             ))?;
@@ -331,6 +373,16 @@ impl Store {
     /// Retire stale stock only if nobody leased or submitted it between
     /// inspection of the record and this write.
     pub fn withdraw_queued_probe(&self, canary_id: &str, now_ms: u64) -> Result<bool> {
+        self.withdraw_queued(canary_id, now_ms, true)
+    }
+
+    /// Retiring unusable restricted stock must never revoke a concurrently
+    /// delivered lease or discard an answer already waiting for judgement.
+    pub fn withdraw_queued_audit(&self, canary_id: &str, now_ms: u64) -> Result<bool> {
+        self.withdraw_queued(canary_id, now_ms, false)
+    }
+
+    fn withdraw_queued(&self, canary_id: &str, now_ms: u64, probe: bool) -> Result<bool> {
         let now = int(now_ms)?;
         let id = canary_id.to_owned();
         self.write(Durability::Normal, move |conn, _| {
@@ -338,9 +390,12 @@ impl Store {
                 .prepare_cached(
                     "SELECT j.job_id FROM canaries c JOIN jobs j USING (job_id)
                  WHERE c.canary_id = ?1 AND j.state = 'queued'
-                   AND j.canary_kind = 'draft_probe' AND j.capability = 'lean4:l1-draft'",
+                   AND ((?2 AND j.canary_kind = 'draft_probe' AND j.capability = 'lean4:l1-draft')
+                     OR (?2 AND j.canary_kind = 'formal_probe' AND j.capability = 'lean4:l1')
+                     OR (NOT ?2 AND j.canary_kind NOT IN ('draft_probe','formal_probe')
+                         AND j.capability = 'lean4:l1' AND j.lane_id = 'L1'))",
                 )?
-                .query_row([id], |r| r.get(0))
+                .query_row(params![id, probe], |r| r.get(0))
                 .optional()?;
             let Some(job_id) = job_id else {
                 return Ok(false);

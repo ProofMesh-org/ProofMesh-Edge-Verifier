@@ -15,6 +15,9 @@ use pmev_store::{HostCapacityWorker, HostStats, WorkerRecord};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+mod pool;
+pub(super) use pool::admission_offer;
+
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +78,12 @@ struct WorkerRow {
 
 #[derive(Serialize)]
 struct StatsAnswer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details_lane_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_v2: Option<pool::Summary>,
     online_workers: u64,
     total_workers: u64,
     trusted_workers: u64,
@@ -152,7 +161,11 @@ pub(super) async fn stats(State(lane): State<Lane>) -> Result<Response, ApiError
                     active_jobs: lane_stats.active_by_worker.values().sum(),
                 });
             }
-            encode_stats(stats_answer(&reader, stats, now, lanes)?)
+            let pool = reader
+                .pool
+                .as_ref()
+                .map(|pool| pool::Totals::new(pool, &reader.metrics.capacity_reports(), now));
+            encode_stats(stats_answer(&reader, stats, now, lanes, pool)?)
         })
         .await?;
     Ok(raw_json(StatusCode::OK, bytes))
@@ -299,6 +312,7 @@ fn stats_answer(
     stats: HostStats,
     now: u64,
     lanes: Vec<LaneSummary>,
+    mut pool: Option<pool::Totals<'_>>,
 ) -> Result<StatsAnswer, ApiError> {
     let reports = lane.metrics.capacity_reports();
     let capacities = reports.snapshot(now);
@@ -354,7 +368,7 @@ fn stats_answer(
                 };
             }
         }
-        let offer = Offer::new(
+        let mut offer = Offer::new(
             worker,
             cap,
             scope.as_deref(),
@@ -362,6 +376,16 @@ fn stats_answer(
             lane.pool_accepts_drafts,
             limited,
         );
+        let reserved = stats
+            .reservations
+            .slots
+            .get(&worker.worker_id)
+            .copied()
+            .unwrap_or_default();
+        offer.free = offer.free.saturating_sub(reserved);
+        if let Some(pool) = &mut pool {
+            pool.include(lane, worker, &offer, &stats, scope.as_deref());
+        }
         capacity_known |= cap.is_some();
         if worker.trust_state != TrustState::Quarantined {
             capacity_partial |= cap.is_none_or(|c| c.expired);
@@ -375,7 +399,12 @@ fn stats_answer(
         probation_workers += u64::from(offer.probation);
         draft_workers += u64::from(offer.draft);
         max_concurrency = max_concurrency.saturating_add(offer.max);
-        headroom = headroom.saturating_add(offer.max.saturating_sub(worker.active_lease_count));
+        headroom = headroom.saturating_add(
+            offer
+                .max
+                .saturating_sub(worker.active_lease_count)
+                .saturating_sub(reserved),
+        );
         free_slots = free_slots.saturating_add(offer.free);
         if offer.formal {
             trusted_free = trusted_free.saturating_add(offer.free);
@@ -420,6 +449,9 @@ fn stats_answer(
     // Stable: the most recently seen stay first within each group.
     rows.sort_by_key(|row| !row.ready);
     Ok(StatsAnswer {
+        pool_id: lane.pool.as_ref().map(|pool| pool.id.clone()),
+        details_lane_id: lane.pool.as_ref().map(|_| lane.id.clone()),
+        pool_v2: pool.map(pool::Totals::summary),
         online_workers,
         total_workers: stats.total_workers,
         trusted_workers,

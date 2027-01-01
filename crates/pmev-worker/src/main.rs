@@ -55,11 +55,14 @@ use self_updater::{
 const USAGE: &str = "\
 用法：pmev-worker <命令> [--config 文件]
 
-  enroll        从标准输入读取访问令牌并保存为仅本人可读的文件
+  login         在配置的站点通过 GitHub 授权本机，仅申请草稿验证权限
+  enroll        旧站可从标准输入登记访问令牌。两种登记方式均不覆盖已有身份
   start         连接中心并执行任务
   status        显示最近一次心跳时的状态
+  progress      向中心查询本机考核、草稿及正式计算资格
   diagnose      离线体检，解释本机配置和历史接单能力
                 指定配置时请用本地 .json 文件的绝对路径，此时跳过历史记录
+  check-trust-root  从标准输入检查依赖包公钥配置并输出规范的 JSON
   benchmark     在沙箱里试运行每个工具链，报告耗时与峰值内存
   cache-clean   清空本地依赖缓存（需先停止 worker）
   upgrade       检查并安装已签名的新版本
@@ -175,8 +178,29 @@ fn dispatch(args: Vec<String>) -> Outcome {
     if command == "diagnose" {
         return diagnostics::run(config.as_deref());
     }
+    if command == "check-trust-root" {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取信任根")?;
+        if bytes.len() > 65536 {
+            return Err("信任根超过 64 KiB".into());
+        }
+        let root: config::PackTrustRoot =
+            serde_json::from_slice(&bytes).map_err(|_| "信任根格式无效")?;
+        lean_engine::trust_root(&root).map_err(|_| "信任根公钥、命名空间或阈值无效")?;
+        println!(
+            "{}",
+            serde_json::to_string(&root).map_err(|_| "无法输出信任根")?
+        );
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
-    if matches!(command.as_str(), "start" | "benchmark") {
+    if matches!(
+        command.as_str(),
+        "start" | "benchmark" | "login" | "enroll" | "progress"
+    ) {
         pmev_sandbox::linux_ns::suppress_core_dumps()
             .map_err(|error| format!("cannot limit worker core dumps: {error}"))?;
     }
@@ -185,7 +209,21 @@ fn dispatch(args: Vec<String>) -> Outcome {
     let config_path = config.unwrap_or_else(|| dirs.config.join("config.json"));
     let load = || Config::load(&config_path).map_err(|error| error.to_string());
     match command.as_str() {
-        "enroll" => enroll(&dirs),
+        "login" | "enroll" => {
+            let file = token_file(&dirs);
+            let _guard = Token::begin_enrollment(&file, std::env::var_os(TOKEN_ENV).is_some())?;
+            if command == "login" {
+                client::device::login(&load()?.server_url, &file)
+            } else {
+                enroll(&file)
+            }
+        }
+        "progress" => EdgeClient::from_config(
+            &load()?.server_url,
+            std::env::var(TOKEN_ENV).ok(),
+            &token_file(&dirs),
+        )?
+        .progress(),
         "status" => status(&dirs),
         "start" => start(&dirs, &load()?, protection),
         "benchmark" => benchmark(&dirs, &load()?),
@@ -270,7 +308,7 @@ fn token_file(dirs: &Dirs) -> PathBuf {
     dirs.config.join("token")
 }
 
-fn enroll(dirs: &Dirs) -> Outcome {
+fn enroll(file: &Path) -> Outcome {
     eprintln!("请粘贴访问令牌，然后结束输入：");
     let mut raw = String::new();
     std::io::stdin()
@@ -278,8 +316,7 @@ fn enroll(dirs: &Dirs) -> Outcome {
         .read_to_string(&mut raw)
         .map_err(|_| "cannot read the token from standard input")?;
     let token = Token::parse(&raw).map_err(|error| error.to_string())?;
-    let file = token_file(dirs);
-    token.save(&file).map_err(|error| error.to_string())?;
+    token.save(file).map_err(|error| error.to_string())?;
     println!(
         "已保存到 {}，节点编号 {}",
         file.display(),
@@ -291,16 +328,23 @@ fn enroll(dirs: &Dirs) -> Outcome {
 fn status(dirs: &Dirs) -> Outcome {
     let file = dirs.state.join("status.json");
     let text = std::fs::read_to_string(&file)
-        .map_err(|_| "no status recorded; the worker has not been online yet")?;
+        .map_err(|_| "未找到或无法读取心跳记录，当前连接和资格待确认")?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "the status file is damaged")?;
     let age = value["updated_at_ms"]
         .as_u64()
-        .map(|at| client::system_now_ms().saturating_sub(at) / 1000);
-    println!("{value:#}");
+        .map(|at| client::system_now_ms().checked_sub(at));
+    let display = format!("{value:#}");
+    if display.contains("pmt_") {
+        return Err("心跳记录可能包含访问令牌，已停止显示".into());
+    }
+    println!("{display}");
     match age {
-        Some(age) if age <= 60 => println!("{age} 秒前在线"),
-        Some(age) => println!("最近一次心跳在 {age} 秒前，worker 可能没有运行"),
+        Some(Some(ms)) => println!(
+            "上次成功心跳记录于 {} 秒前，当前连接和资格待确认",
+            ms / 1000
+        ),
+        Some(None) => println!("记录时间晚于本机时钟，当前连接和资格待确认"),
         None => {}
     }
     Ok(())
@@ -341,14 +385,12 @@ fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
         }
     }
 
-    let token = Token::load(from_env, &token_file(dirs)).map_err(|error| error.to_string())?;
-    let mut client = EdgeClient::new(&config.server_url, &token)?;
+    let mut client = EdgeClient::from_config(&config.server_url, from_env, &token_file(dirs))?;
     if let Some(endpoint) = std::env::var_os("PMEV_R2_UPLOAD_ENDPOINT") {
         let endpoint = endpoint.to_str().ok_or("invalid PMEV_R2_UPLOAD_ENDPOINT")?;
         client = client.with_r2_upload_endpoint(endpoint)?;
     }
     let client = Arc::new(client);
-    drop(token);
     install_signal_handler()?;
     host::lower_priority();
 

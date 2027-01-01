@@ -67,7 +67,7 @@ pub struct ActiveAllocation {
 pub struct WaitingCursor {
     pub(super) priority: u8,
     pub(super) queue_at_ms: i64,
-    pub(super) job_id: i64,
+    pub job_id: i64,
 }
 
 /// A job without a lease, with everything that limits who may run it.

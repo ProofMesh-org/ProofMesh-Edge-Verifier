@@ -4,10 +4,17 @@ use super::{Demand, Probe, Waiter};
 use crate::internal_api::ONLINE_WINDOW_MS;
 use pmev_store::DraftProgress;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 const BATCH: usize = 4;
 type Position = (u64, u64);
+
+/// Monotonic milliseconds for in-memory rotation only.
+pub(super) fn turn_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 struct Ticket {
     member: String,
@@ -35,6 +42,7 @@ impl Rotation {
                 && old.expected == probe.expected
                 && now.saturating_sub(old.seen) <= ONLINE_WINDOW_MS
             {
+                // A replacement poll must not restart the pacing delay.
                 old.seen = now;
                 return old.negative;
             }
@@ -48,7 +56,7 @@ impl Rotation {
                 expected: probe.expected.clone(),
                 negative: probe.negative,
                 seen: now,
-                order: (now.max(probe.after_ms), self.serial),
+                order: (now.saturating_add(probe.delay_ms), self.serial),
                 waiting_for_stock: None,
             },
         );
@@ -66,9 +74,9 @@ impl Rotation {
         let mut ready = waiting
             .values()
             .filter_map(|w| {
-                let p = w.probe.as_ref()?;
+                w.probe.as_ref()?;
                 let t = self.tickets.get(&w.demand.worker_id)?;
-                if p.after_ms > now || t.order.0 > now {
+                if t.order.0 > now {
                     return None;
                 }
                 // A missing class only gets a periodic retry at the tail.
@@ -122,7 +130,7 @@ impl Rotation {
         // the queue position of another machine owned by the same member.
         if let Some(t) = self.tickets.get_mut(worker) {
             self.serial += 1;
-            t.order = (now, self.serial);
+            t.order = (now.max(t.order.0), self.serial);
             t.waiting_for_stock = None;
         }
     }

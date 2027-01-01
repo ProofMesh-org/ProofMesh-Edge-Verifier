@@ -38,6 +38,16 @@ fn reported(store: &Store, id: &str, report: WorkerReport) {
 }
 
 fn reported_as(capability: &str, store: &Store, id: &str, report: WorkerReport) {
+    report_job(capability, store, id, report, None);
+}
+
+fn report_job(
+    capability: &str,
+    store: &Store,
+    id: &str,
+    report: WorkerReport,
+    pilot: Option<&Path>,
+) {
     let payload = json!({
         "request": {
             "schema_version": 1, "request_id": id, "project_id": "p", "bench_id": "lean4",
@@ -66,7 +76,38 @@ fn reported_as(capability: &str, store: &Store, id: &str, report: WorkerReport) 
         request_id: None,
         environment_ids: vec!["env-v1".into()],
     };
-    let lease = store.claim(filter, now_ms()).unwrap().unwrap().lease;
+    let lease = if let Some(path) = pilot {
+        // A previously admitted order already returned for a center run.
+        // All later transitions use the listener's public writer API.
+        store.bind_pool("test-pool").unwrap();
+        let db = rusqlite::Connection::open(path.join("store/pmev.sqlite3")).unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO admission_orders
+            (request_id,lane_id,payload_sha256,public_l1,job_id,decided_ms)
+            SELECT request_id,lane_id,payload_sha256,1,job_id,1 FROM jobs WHERE request_id=?1",
+                [id]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.execute("UPDATE jobs SET center_only=1 WHERE request_id=?1", [id])
+                .unwrap(),
+            1
+        );
+        let named = ClaimFilter {
+            request_id: Some(id.into()),
+            ..filter
+        };
+        store
+            .claim_reviewer(named, 1, "worker", now_ms())
+            .unwrap()
+            .unwrap()
+            .lease
+    } else {
+        store.claim(filter, now_ms()).unwrap().unwrap().lease
+    };
     store
         .start(&lease.lease_ref(), "worker", 60_000, now_ms())
         .unwrap();
@@ -97,6 +138,88 @@ fn store_in(dir: &Path) -> Store {
     };
     store.register_worker(profile, now_ms()).unwrap();
     store
+}
+
+#[tokio::test]
+async fn blocked_formal_callback_does_not_hold_recovery_or_legacy_signing() {
+    use crate::config::{CallbackConfig, Secret};
+    use axum::{routing::post, Json, Router};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::{watch, Notify};
+    use tokio::time::timeout;
+
+    const ORDER: &str = "pmformal-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    let mut lanes = lanes(dir.path());
+    lanes[0].canonical_worker_id = Some("signing-center".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let callback = CallbackConfig {
+        origin: format!("http://{}", listener.local_addr().unwrap()),
+        token: Secret::new("t".repeat(40)).unwrap(),
+    };
+    let requested = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (seen, go) = (requested.clone(), release.clone());
+    let id = "d0b43653-2fad-449a-9120-598fbd3d512c";
+    let route = post(move |Json(body): Json<serde_json::Value>| async move {
+        assert_eq!(body["request_id"], ORDER);
+        assert_eq!(body["worker_id"], "worker");
+        assert_eq!(body["member_id"], "member");
+        assert_eq!(body["passed"], false);
+        assert!(body["permit_id"].is_null() && body["certificate_sha256"].is_null());
+        seen.notify_one();
+        go.notified().await;
+        Json(json!({"decision_id":id,"approved":true,"retired":false}))
+    });
+    let app = Router::new().route("/api/internal/verifiers/formal/decide", route);
+    let host = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let settler = Arc::new(
+        Settler::new(store.clone(), dir.path(), &lanes)
+            .unwrap()
+            .with_formal_callback(Some(callback)),
+    );
+    let failure = || WorkerReport::Failed {
+        detail: "center says no".into(),
+        confirmations: 1,
+    };
+    report_job("lean4:l1", &store, ORDER, failure(), Some(dir.path()));
+    let (stop, shutdown) = watch::channel(false);
+    // No Host operation is allowed during recovery.
+    let deadline = Duration::from_secs(5);
+    timeout(deadline, settler.clone().recover(shutdown.clone()))
+        .await
+        .unwrap();
+    assert!(store.next_formal_decision(None).unwrap().is_some());
+    let ready = Arc::new(Notify::new());
+    let decisions = tokio::spawn(settler.clone().run_decisions(
+        ready.clone(),
+        None,
+        Arc::default(),
+        shutdown.clone(),
+    ));
+    timeout(deadline, requested.notified()).await.unwrap();
+    reported(&store, "legacy", failure());
+    timeout(deadline, settler.clone().recover(shutdown))
+        .await
+        .unwrap();
+    let status = |id| store.job_status("L1", id).unwrap().unwrap().view;
+    assert!(status("legacy").signed.is_some());
+    assert!(status(ORDER).signed.is_none());
+    release.notify_one();
+    timeout(deadline, ready.notified()).await.unwrap();
+    assert_eq!(settler.pass(), Ok(0));
+    let signed = status(ORDER).signed.unwrap();
+    assert!(settler.lanes["L1"].signer.verify(&signed));
+    let receipt: Receipt = serde_json::from_str(&signed.payload).unwrap();
+    assert_eq!(receipt.worker_id, "signing-center");
+    assert_eq!(
+        receipt.detail,
+        Some(format!("pmev-decision-v1 {id}\ncenter says no"))
+    );
+    stop.send(true).unwrap();
+    decisions.await.unwrap();
+    host.abort();
 }
 
 #[test]

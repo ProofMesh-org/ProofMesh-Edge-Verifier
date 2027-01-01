@@ -33,6 +33,7 @@ async fn read_stats(host: &Host) -> Value {
 
 // Keep the original test names at the crate root for libtest filters.
 include!("enqueue.rs");
+include!("admission.rs");
 include!("leaf_limits.rs");
 include!("http.rs");
 include!("jobs.rs");

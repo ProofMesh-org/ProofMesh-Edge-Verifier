@@ -60,6 +60,16 @@ struct LockedInput {
 /// Compiles frozen statements at the center. The result is trusted, so implementations read it
 /// from nowhere else: not from an edge worker and not from a cache others can write.
 pub trait StatementCompiler: Send + Sync {
+    /// Rebuild the complete guarded submission from the center's job record.
+    /// Implementations limited to frozen statements cannot authorize pilot work.
+    fn compile_submission(
+        &self,
+        _environment: &str,
+        _source: &GuardedSource,
+    ) -> Result<KProof, String> {
+        Err("full submission compilation unavailable".into())
+    }
+
     /// Compiles `frozen.source` as `module`, cut off from the network, and exports it as a
     /// `.kproof`. An error says that there is no answer, never that a proof is wrong.
     fn compile(
@@ -147,6 +157,7 @@ pub struct Review {
 pub enum SignError {
     /// The lease belongs to another request or worker.
     WrongLease,
+    InvalidDecision,
     /// The proof of one worker does not settle that the submission is wrong. Have another
     /// worker compile it and combine both reviews with [`Review::confirm`].
     NeedsConfirmation,
@@ -266,6 +277,18 @@ impl Review {
         lease: &ExecutionLease,
         canonical_worker: &str,
     ) -> Result<SignedReceipt, SignError> {
+        self.sign_with_decision(signer, lease, canonical_worker, None)
+    }
+
+    /// A pilot receipt names the configured signing center. The execution
+    /// lease is still fenced against the original worker and certificate.
+    pub fn sign_with_decision(
+        &self,
+        signer: &ReceiptSigner,
+        lease: &ExecutionLease,
+        canonical_worker: &str,
+        decision_id: Option<&str>,
+    ) -> Result<SignedReceipt, SignError> {
         if lease.request_id != self.request.request_id || lease.worker_id != self.worker_id {
             return Err(SignError::WrongLease);
         }
@@ -286,9 +309,17 @@ impl Review {
             }
         };
         let mut lease = lease.clone();
-        lease.worker_id =
-            receipt_worker_id(&self.request.capability, &lease.worker_id, canonical_worker)
-                .to_owned();
+        let detail = if let Some(id) = decision_id {
+            let bound = pmev_contract::pm_v1::decision_detail(id, detail.as_deref())
+                .ok_or(SignError::InvalidDecision)?;
+            lease.worker_id = canonical_worker.to_owned();
+            Some(bound)
+        } else {
+            lease.worker_id =
+                receipt_worker_id(&self.request.capability, &lease.worker_id, canonical_worker)
+                    .to_owned();
+            detail
+        };
         let receipt =
             Receipt::from_request_and_lease(&self.request, &lease, outcome, class, trusted, detail);
         signer.sign(&receipt).map_err(SignError::Signer)
@@ -427,7 +458,7 @@ impl FinalReviewer {
 /// Jobs that are still queued when the service is dropped are not reported. They remain
 /// pending in the store, which hands them out again after a restart.
 pub struct ReviewService {
-    queue: Option<SyncSender<ReviewJob>>,
+    queue: Option<SyncSender<service::Submission>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }

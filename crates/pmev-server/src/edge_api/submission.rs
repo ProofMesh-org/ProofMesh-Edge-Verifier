@@ -1,5 +1,6 @@
 //! Submission checks, replay handling and result commitment for both transports.
 
+use super::attachments::SubmissionUpload;
 use super::upload::Upload;
 use super::vault::VaultHold;
 use super::{blocking, message, sha256_hex, Caller, Edge, EdgeError, PendingSubmission, Shared};
@@ -82,6 +83,11 @@ pub(super) async fn submit_result(
             reply
         }
         Checked::New(pending) => {
+            let upload = SubmissionUpload {
+                body: upload,
+                restricted: !caller.identity.trusted
+                    && pending.payload.request.capability != DRAFT_CAPABILITY,
+            };
             let vault_hold = edge.receive_attachments(&caller, &request, upload).await?;
             edge.commit_submission(*pending, vault_hold, &headers)
                 .await?
@@ -152,6 +158,14 @@ impl Edge {
                 match prepare_worker_report(&pending.message.result, &pending.payload, |oom| {
                     let held = shared.store.find_lease(&pending.lease.lease_id)?;
                     let held = held.ok_or(EdgeError::STALE)?;
+                    if !pending.central && shared.store.is_pilot(&held.lease.lease_id)? {
+                        // Retry at the center with the original budget. Do not
+                        // apply a restricted node's escalation to the pool.
+                        return Ok(WorkerReport::InfraFault {
+                            failure_class: FailureClass::ResourceLimit,
+                            detail: Some("insufficient memory on restricted worker".into()),
+                        });
+                    }
                     let (worker_report, effect) = shared.scheduler.prepare_resource_report(
                         &held,
                         &pending.message.worker_id,
@@ -192,7 +206,9 @@ impl Edge {
                     .store
                     .find_lease(&pending.lease.lease_id)?
                     .ok_or(EdgeError::STALE)?;
-                resource_effect = Some(shared.scheduler.prefer_center_once(&held));
+                if !shared.store.is_pilot(&held.lease.lease_id)? {
+                    resource_effect = Some(shared.scheduler.prefer_center_once(&held));
+                }
             }
             let lease_id = pending.lease.lease_id.clone();
             let submission = Submission {
@@ -242,8 +258,8 @@ impl Edge {
         Ok(reply)
     }
 
-    /// Everything that can be decided before the attachments arrive, without
-    /// mutating the store, vault, or scheduler. Unstarted (`Claimed`) leases are
+    /// Check the lease before accepting attachments. A permit refresh may
+    /// revoke the lease. Unstarted (`Claimed`) leases are
     /// rejected immediately with `409 not_started`.
     pub(super) async fn check_submission(
         self: &Arc<Self>,
@@ -255,7 +271,6 @@ impl Edge {
         if request.worker_id != caller.identity.worker_id {
             return Err(EdgeError::UNAUTHORIZED);
         }
-        let trusted = caller.identity.trusted;
         let central = self.is_central(&caller.identity);
         let (edge, message) = (self.clone(), request.clone());
         let checked = blocking(&self.writes, move || {
@@ -269,9 +284,6 @@ impl Edge {
                         || matches!(message.result, EdgeResult::QuorumReceipt(_))
                     {
                         return Err(EdgeError::INVALID);
-                    }
-                    if capability != DRAFT_CAPABILITY && !trusted {
-                        return Err(EdgeError::UNAUTHORIZED);
                     }
                     edge.check_size(&message.result)?;
                     if !edge.chunks.stalled(&lease.lease_id) {
@@ -308,6 +320,16 @@ impl Edge {
             Ok(Checked::Known(reply?))
         })
         .await?;
+        // A repeated submission carries no new evidence and never fetches
+        // attachments. A live lease must authorize this specific worker
+        // before the body budget can be extended.
+        if let Checked::New(pending) = &checked {
+            if pending.payload.request.capability != DRAFT_CAPABILITY
+                && !self.authorize_lease(caller, &request.lease).await?
+            {
+                return Err(EdgeError::UNAUTHORIZED);
+            }
+        }
         Ok((request, checked))
     }
 

@@ -68,12 +68,19 @@ pub(super) fn candidate_sql(named: bool) -> String {
 
 /// Only this mode allows the writer to take an unassigned probe. A normal
 /// named claim always requires a previous reservation.
-fn probe_sql() -> String {
+fn probe_sql(formal: bool) -> String {
+    let kind = if formal {
+        "formal_probe"
+    } else {
+        "draft_probe"
+    };
     scoped_sql(
         "",
-        "j.request_id = :request AND j.canary_kind = 'draft_probe' AND EXISTS
+        &format!(
+            "j.request_id = :request AND j.canary_kind = '{kind}' AND EXISTS
              (SELECT 1 FROM canaries c WHERE c.job_id = j.job_id
-               AND (c.worker_id IS NULL OR c.worker_id = :worker))",
+               AND (c.worker_id IS NULL OR c.worker_id = :worker))"
+        ),
     )
 }
 

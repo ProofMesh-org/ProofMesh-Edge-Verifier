@@ -60,10 +60,10 @@ pub use reports::{
 
 pub(crate) use blocked::reclaim_blocked_drafts;
 pub(crate) use claim::claimant;
-pub(crate) use enqueue::{insert_job, prepare_job};
+pub(crate) use enqueue::{ack, insert_job, prepare_job, repeat_timeout};
 pub(crate) use held::Held;
-pub(crate) use lease::{center_lease, revoke_worker_leases, take_back};
-pub(crate) use queries::{lease_from_row, LEASE_COLUMNS};
+pub(crate) use lease::{center_lease, revoke_formal_lease, revoke_worker_leases, take_back};
+pub(crate) use queries::{active_lease_count, lease_from_row, LEASE_COLUMNS};
 pub(crate) use transitions::{release_lease, settle, Bar, Reported};
 pub(crate) use validation::check_lease;
 pub(crate) use verdict::{check_receipt, replay_completion};

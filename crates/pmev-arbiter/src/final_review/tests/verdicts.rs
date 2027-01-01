@@ -1,4 +1,40 @@
 #[test]
+fn pilot_receipt_signs_the_host_decision_without_rebinding_execution() {
+    let center = Center::new();
+    let reviewer = center.scripted(Gate::Open, sieve_accepts(), official_accepts());
+    let review = reviewer.review(&center.goal(CONTROL));
+    let decision = "af21539b-421f-470b-862e-80b3b44b7308";
+    let sign =
+        |worker, id| review.sign_with_decision(&center.signer, &lease(worker), CANONICAL, Some(id));
+    assert!(matches!(
+        sign(CANONICAL, decision),
+        Err(SignError::WrongLease)
+    ));
+    assert!(matches!(
+        sign("edge-1", "bad\nvalue"),
+        Err(SignError::InvalidDecision)
+    ));
+    let signed = sign("edge-1", decision).unwrap();
+    assert!(center.signer.verify(&signed));
+    let receipt: Receipt = serde_json::from_str(&signed.payload).unwrap();
+    assert_eq!(receipt.worker_id, CANONICAL);
+    assert_eq!(receipt.outcome, Outcome::Passed);
+    assert_eq!(receipt.detail, Some(format!("pmev-decision-v1 {decision}")));
+    assert_eq!(receipt.lease_id, lease("edge-1").lease_id);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&signed.payload)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        19
+    );
+    let mut changed = signed;
+    changed.payload = changed.payload.replace(decision, "another");
+    assert!(!center.signer.verify(&changed));
+}
+
+#[test]
 fn four_confirmations_make_a_signed_pass() {
     let center = Center::new();
     let reviewer = center.scripted(Gate::Open, sieve_accepts(), official_accepts());

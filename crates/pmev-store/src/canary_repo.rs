@@ -14,12 +14,14 @@
 
 mod assignment;
 mod draft;
+mod formal;
 mod inventory;
 mod settlement;
 
 pub(crate) use assignment::probe_claim_allowed;
 pub use draft::DraftProgress;
 pub(crate) use draft::{defer_probe, ensure_draft_storage};
+pub(crate) use formal::draft_allows_formal;
 
 use crate::{error::Result, job_repo::NewJob};
 use pmev_contract::{
@@ -58,6 +60,9 @@ pub struct ReportedCanary {
     pub environment_id: String,
     /// Stored job kind, independent of the opaque record's decoder.
     pub is_draft_probe: bool,
+    pub is_formal_probe: bool,
+    pub kproof_sha256: Option<String>,
+    pub kproof_size_bytes: Option<u64>,
     /// The age check for an issued sample is frozen at this time.
     pub lease_issued_at_ms: u64,
     /// When this result first went to the center for judgement.

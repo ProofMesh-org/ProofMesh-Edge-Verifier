@@ -266,6 +266,8 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         .start(&running, &worker.worker_id, 90_000, rig.now())
         .unwrap();
     let offer = Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: worker.worker_id.clone(),
         trusted: false,
         filters: vec![worker.filter()],
@@ -350,6 +352,8 @@ fn a_drained_split_poll_keeps_its_guard_against_draft_probes() {
         },
     );
     let split = Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: worker.worker_id.clone(),
         trusted: false,
         filters: vec![worker.filter()],

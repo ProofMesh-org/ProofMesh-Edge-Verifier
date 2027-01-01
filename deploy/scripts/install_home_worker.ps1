@@ -40,6 +40,13 @@
     Optional HTTPS (or loopback HTTP) base URL serving signed trust-root rotation documents
     (v<N>.pmroot) for automatic key rotation and anti-withholding protection (O1 / D42).
 
+.PARAMETER KproofExportPath
+    Optional kproof-export.exe matching -Toolchain. Keep it in its own directory.
+    The sandbox receives read access to that directory. The file must stay in place.
+
+.PARAMETER KproofExportSha256
+    Expected SHA-256 from a trusted release. Required with -KproofExportPath.
+
 .PARAMETER InstallTask
     Requests a limited, per-user Scheduled Task at logon. If registration fails,
     the installer tries a current-user logon entry instead. Both files must be
@@ -73,7 +80,9 @@ param(
     [switch]$AcceptImeRisk,
     [switch]$InstallTask,
     [switch]$Uninstall,
-    [switch]$Purge
+    [switch]$Purge,
+    [string]$KproofExportPath = '',
+    [string]$KproofExportSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -730,6 +739,9 @@ function Write-WorkerReport {
         $report['IsolationPending'] -isnot [bool]) { return }
     if ($report['OrderCheck'] -and $report.Startup -ne 'manual') { return }
     if ($report.LeanMissing -or $report.IsolationPending) { return }
+    Write-Host '确认站点无误且尚未提供身份时，如 help 列出 login，可运行以下命令，仅申请草稿验证权限。'
+    Write-Host '  & "$env:LOCALAPPDATA\pmev-worker\bin\pmev-worker.exe" login'
+    Write-Host '启动后可用 status 查看历史心跳。如有 progress 命令，可查询中心考核和接单资格。'
     Write-Host '仅在尚未提供令牌且需要本地登记时，用同一程序的 enroll 交互输入。不要把令牌写进命令行。'
     Write-Host '请用私密终端，输入时可能显示令牌。常规 Windows 控制台中，粘贴后回车，再按 Ctrl+Z 和回车结束输入。'
     if ($report['OrderCheck'] -ceq 'legacy') {
@@ -860,6 +872,16 @@ $updateConfig = $false
 $report.Failure = '无法验证中心地址。请核对 -ServerUrl。'
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     Assert-SafeUrl -Value $ServerUrl -Label '中心地址'
+    # 切换站点可能把旧令牌发送给另一中心。安装程序不得替本机迁移身份。
+    if ((Test-Path -LiteralPath (Join-Path $configDir 'token')) -or
+        (Test-Path -LiteralPath (Join-Path $configDir 'token.site')) -or $env:PMEV_WORKER_TOKEN) {
+        $report.Failure = '已有身份，无法核对原站点。请先核对原配置和令牌归属。'
+        if (-not $existingConfig) { Fail $report.Failure }
+        $original = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($original.server_url -cne $ServerUrl) {
+            Fail '已有身份，未切换中心地址。请先核对原配置和令牌归属。'
+        }
+    }
     $updateConfig = $true
 } elseif (-not $existingConfig) {
     Fail '没有现成配置。请用 -ServerUrl 指定中心地址。'
@@ -895,6 +917,30 @@ $trustRootObj = $null
 if (-not [string]::IsNullOrWhiteSpace($TrustRootFile)) {
     $report.Failure = '无法读取或解析信任根配置。请核对文件格式和读取权限。'
     $trustRootObj = Read-TrustRootObject -Path $TrustRootFile
+    $updateConfig = $true
+}
+
+$exportObj = $null
+if ($KproofExportPath -or $KproofExportSha256) {
+    $report.Failure = '无法核对导出工具。请检查专用目录、版本和可信校验值。'
+    if (-not $KproofExportPath -or -not (Test-Sha256Hex -Value $KproofExportSha256)) {
+        Fail '请同时提供 -KproofExportPath 和对应的 -KproofExportSha256。'
+    }
+    if ($Toolchain -cnotmatch '^leanprover/lean4:v([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-rc[0-9]{1,6})?)$') {
+        Fail '请用 -Toolchain 指定导出工具对应的 Lean 版本。'
+    }
+    $exportVersion = $Matches[1]
+    Assert-WorkerFileTarget -Path $KproofExportPath -Label '导出工具' -Required
+    $exportItem = Get-Item -LiteralPath $KproofExportPath -Force
+    if ($exportItem.Extension -ne '.exe' -or $exportItem.Length -le 0 -or
+        (Get-LowerSha256 -LiteralPath $exportItem.FullName) -ne $KproofExportSha256) {
+        Fail '导出工具文件或 SHA-256 不符。请核对可信发布文件及其校验值。'
+    }
+    $exportObj = [ordered]@{
+        program = $exportItem.FullName
+        sha256 = $KproofExportSha256.ToLowerInvariant()
+        lean_version = $exportVersion
+    }
     $updateConfig = $true
 }
 
@@ -1013,9 +1059,21 @@ if ($updateConfig) {
             $configObj['trust_root_base_url'] = $TrustRootBaseUrl
         }
     }
+    if ($null -ne $exportObj) {
+        if (-not $configObj.Contains('toolchains') -or -not $configObj['toolchains'].Contains($Toolchain)) {
+            Fail '配置中缺少与导出工具匹配的 Lean。请同时指定 -LeanDir 和 -Toolchain。'
+        }
+        $configObj['kproof_export'] = $exportObj
+    }
     $report.Failure = '写入配置未完成。请核对配置格式、可用磁盘空间和配置目录权限。'
     $json = $configObj | ConvertTo-Json -Depth 10
     Write-Utf8NoBomAtomic -Path $configPath -Content ($json + "`n") -UserSid $userSid
+    if ($null -ne $exportObj) {
+        $report.Done += '导出工具校验值通过，已记录专用目录中的原文件位置。实际能力需启动后核对。'
+    }
+    if (-not $configObj.Contains('pack_trust_root') -or $null -eq $configObj['pack_trust_root']) {
+        $report.Done += '未配置依赖包信任根。若中心要求最低版本，考核和接单都会暂停。请向发布方核对信任根。'
+    }
     if (-not [string]::IsNullOrWhiteSpace($resolvedLeanDir)) {
         $report.Done += '已指定 Lean 目录，尚未核对实际版本或试运行。'
     } elseif (-not $existingConfig) {

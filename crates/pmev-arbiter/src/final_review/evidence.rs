@@ -64,6 +64,7 @@ impl fmt::Display for SignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongLease => f.write_str("the lease does not belong to this review"),
+            Self::InvalidDecision => f.write_str("invalid Host decision id"),
             Self::NeedsConfirmation => {
                 f.write_str("a rejection needs a second review from another worker")
             }

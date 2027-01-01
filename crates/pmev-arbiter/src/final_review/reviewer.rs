@@ -136,7 +136,11 @@ impl FinalReviewer {
 
     /// Blocks for as long as the kernels take. Use a [`ReviewService`] from async code.
     pub fn review(&self, job: &ReviewJob) -> Review {
-        match self.decide(job) {
+        self.review_submission(job, false)
+    }
+
+    pub(super) fn review_submission(&self, job: &ReviewJob, rebuild: bool) -> Review {
+        match self.decide(job, rebuild) {
             Ok(evidence) => Review {
                 request: job.payload.request.clone(),
                 worker_id: job.worker_id.clone(),
@@ -148,7 +152,7 @@ impl FinalReviewer {
         }
     }
 
-    fn decide(&self, job: &ReviewJob) -> Result<PassedEvidence, Refusal> {
+    fn decide(&self, job: &ReviewJob, rebuild: bool) -> Result<PassedEvidence, Refusal> {
         let infrastructure = |why: &str| Refusal::environment(Basis::Infrastructure, why);
         let payload = &job.payload;
         if let Err(err) = payload.validate() {
@@ -198,6 +202,22 @@ impl FinalReviewer {
             .map_err(|err| infrastructure(&format!("cannot stage the proof: {err}")))?;
         // Even a reused lock goes through fresh staging and every configured kernel.
         let accepted = self.ask_kernels(job, &guarded, locked, &staged)?;
+        if rebuild {
+            // Rebuild only after the ordinary certificate checks. The lock
+            // covers the theorem, not every line in the submitted proof.
+            // Compare to the original export, not the rewritten kernel input.
+            // A non-reproducible build must be retried independently at the
+            // center and must never be treated as a mathematical rejection.
+            let own = self
+                .gate
+                .rebuild(&payload.request.environment_id, &guarded)
+                .map_err(|_| infrastructure("the center could not rebuild the submitted proof"))?;
+            if own.sha256() != job.kproof_sha256 {
+                return Err(infrastructure(
+                    "the center produced a different proof export",
+                ));
+            }
+        }
         self.verified_locks.remember(candidate, &accepted);
         Ok(accepted)
     }

@@ -162,6 +162,7 @@ impl Store {
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
+            crate::formal_repo::check_current(conn, &held, now)?;
             if confirm_failure_at_center
                 && !held.canary
                 && !held.is_draft()
@@ -217,6 +218,29 @@ pub(super) fn apply_report(
     report: &WorkerReport,
     now: i64,
 ) -> Result<SubmitOutcome> {
+    if held.is_formal() && crate::formal_repo::is_pilot(conn, held.job_id)? {
+        // A restricted worker never gets a vote, even on a retry or when
+        // confirmations == 1. Only its certificate can advance to review.
+        // An independent center run needs no additional edge votes.
+        match (held.trusted, report) {
+            (true, WorkerReport::Failed { detail, .. }) => {
+                let reported = Reported {
+                    outcome: Some(Outcome::Failed),
+                    failure_class: Some(FailureClass::ProofRejected),
+                    detail: Some(detail),
+                };
+                return conclude(conn, ctx, held, &reported, now);
+            }
+            (false, WorkerReport::Failed { detail, .. })
+            | (false, WorkerReport::OomExceededTier { detail, .. }) => {
+                return retry_at_center(conn, held, Some(detail), now);
+            }
+            (false, WorkerReport::InfraFault { detail, .. }) => {
+                return retry_at_center(conn, held, detail.as_deref(), now);
+            }
+            _ => {}
+        }
+    }
     match report {
         WorkerReport::Failed {
             detail,
@@ -447,4 +471,32 @@ pub(super) fn apply_report(
             Ok(SubmitOutcome::VerifyingCentral)
         }
     }
+}
+
+/// Keep a diagnostic without recording a failed vote, blaming the reporter,
+/// or letting its resource estimates alter the center's execution budget.
+pub(super) fn retry_at_center(
+    conn: &Connection,
+    held: &Held,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<SubmitOutcome> {
+    let reason = Reported {
+        detail,
+        ..Reported::default()
+    };
+    release_lease(
+        conn,
+        held,
+        LeaseState::Submitted,
+        Bar::Member(super::NEVER),
+        &reason,
+        now,
+    )?;
+    conn.prepare_cached(
+        "UPDATE jobs SET center_only = 1, priority = MAX(priority, ?2) WHERE job_id = ?1",
+    )?
+    .execute(params![held.job_id, PRIORITY_TRUSTED_CONFIRM])?;
+    requeue(conn, held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
+    Ok(SubmitOutcome::AwaitingConfirmation)
 }

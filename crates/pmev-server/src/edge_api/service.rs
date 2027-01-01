@@ -22,6 +22,30 @@ use tokio::sync::{watch, Notify};
 /// only one to complete a job as passed. It must skip canaries. Until one is attached, such jobs stay in
 /// `verifying_central`.
 pub trait FinalReview: Send + Sync {
+    /// Required only for new pilot work. A callback outage must not
+    /// prevent uploads or a center rerun of an already accepted job.
+    fn decisions_healthy(&self) -> bool {
+        false
+    }
+
+    fn set_decisions_healthy(&self, _healthy: bool) {}
+
+    fn formal_ready(&self, _environment_id: &str) -> bool {
+        false
+    }
+
+    /// Independent review of a local admission exercise. None leaves the
+    /// certificate pending. This path never returns a signed receipt.
+    fn review_probe(
+        &self,
+        _payload: pmev_contract::pm_v1::LeanPayload,
+        _worker_id: String,
+        _sha256: String,
+        _size: u64,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Something new is waiting. Must return at once.
     fn notify(&self);
 

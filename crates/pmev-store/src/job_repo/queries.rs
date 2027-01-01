@@ -305,7 +305,7 @@ impl Store {
 }
 
 /// Use the same definition of a live slot for poll snapshots and writer admission.
-pub(super) fn active_lease_count(conn: &Connection, worker_id: &str, now: i64) -> Result<u32> {
+pub(crate) fn active_lease_count(conn: &Connection, worker_id: &str, now: i64) -> Result<u32> {
     let count = conn
         .prepare_cached(
             "SELECT COUNT(*) FROM job_leases

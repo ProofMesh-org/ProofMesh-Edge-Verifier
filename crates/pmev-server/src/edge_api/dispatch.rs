@@ -4,6 +4,7 @@
 //! The scheduler says who gets what; the store has the last word.
 
 mod probes;
+mod restricted;
 mod rotation;
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,7 @@ use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::now_ms;
 use crate::scheduling::{Pick, Scheduler, Seeker};
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use pmev_store::{ClaimFilter, ClaimedJob, Postponed, Store, StoreError};
+use pmev_store::{ClaimFilter, ClaimedJob, FormalPermit, Postponed, Store, StoreError};
 use rotation::Rotation;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,10 +30,23 @@ const TICK: Duration = Duration::from_secs(1);
 /// Plans per pass. Another one helps when a pick was refused or left for a canary.
 const ROUNDS: usize = 3;
 
+/// Only one device can recover a pilot order. Disabling the trial
+/// stops new grants, while the center still drains accepted orders.
+#[derive(Debug, Clone)]
+pub struct PilotReviewer {
+    pub worker_id: String,
+    pub stopped: bool,
+}
+
 /// What a waiting node can take.
 #[derive(Debug, Clone)]
 pub struct Demand {
     pub worker_id: String,
+    /// Applies only to L1 formal jobs, never to a draft on the same poll.
+    pub restricted: Option<FormalPermit>,
+    /// Only the host's designated reviewer device may take a pilot
+    /// recomputation. Other central devices retain ordinary jobs only.
+    pub pilot_reviewer: Option<PilotReviewer>,
     /// A machine of the center itself, by configuration. Not the role at the Host.
     pub trusted: bool,
     /// One per lane, most urgent lane first.
@@ -44,6 +58,12 @@ pub struct Demand {
     pub active_leases: u32,
     /// Leases it may hold at once.
     pub slots: u32,
+}
+
+impl Demand {
+    pub(crate) fn reviewer_id(&self) -> Option<&str> {
+        self.pilot_reviewer.as_ref().map(|r| r.worker_id.as_str())
+    }
 }
 
 /// A lease on its way to a node. Unless it is delivered or settled, dropping it gives
@@ -224,6 +244,46 @@ impl Dispatcher {
         self.lock().begin(worker)
     }
 
+    /// A superseded poll may finish authorization late. It must not publish
+    /// its stale grant over a newer poll's withdrawal.
+    pub(super) fn publish(&self, poll: &Poll, publish: impl FnOnce()) {
+        let _queue = self.lock();
+        if poll.current() {
+            publish();
+        }
+    }
+
+    /// No queued business or signed origin is required for a first exam.
+    /// A miss only asks the background checker for stock. Keep drafts usable.
+    pub(super) async fn formal_probe(
+        self: &Arc<Self>,
+        poll: Poll,
+        filter: ClaimFilter,
+        permit: FormalPermit,
+        slots: u32,
+    ) -> Option<Offer> {
+        let dispatcher = self.clone();
+        match self
+            .gate
+            .run(move || {
+                if !poll.current() {
+                    return Ok(Ok(None));
+                }
+                Ok(dispatcher
+                    .canaries
+                    .formal_probe(&filter, &permit, slots)
+                    .map(|claimed| claimed.map(|job| dispatcher.offer(job))))
+            })
+            .await
+        {
+            Ok(Ok(offer)) => offer,
+            _ => {
+                tracing::warn!("formal probe deferred");
+                None
+            }
+        }
+    }
+
     /// Linearize handoff with registration. Authentication or preparation
     /// can still reject an offer after the dispatcher sent it to the handler.
     pub(super) fn deliver(&self, poll: &Poll, offer: Offer) -> bool {
@@ -234,7 +294,9 @@ impl Dispatcher {
         if offer.claimed.job.schedule.canary_kind.is_some()
             && offer.claimed.job.request.capability == DRAFT_CAPABILITY
         {
-            queue.turns.served(&offer.claimed.lease.worker_id, now_ms());
+            queue
+                .turns
+                .served(&offer.claimed.lease.worker_id, rotation::turn_ms());
         }
         offer.keep();
         true
@@ -257,7 +319,9 @@ impl Dispatcher {
                 return None;
             }
             if let Some(probe) = &mut probe {
-                probe.negative = queue.turns.enter(&demand.worker_id, probe, now_ms());
+                probe.negative = queue
+                    .turns
+                    .enter(&demand.worker_id, probe, rotation::turn_ms());
             }
             queue.waiting.insert(
                 demand.worker_id.clone(),
@@ -326,6 +390,9 @@ impl Dispatcher {
     async fn pass(&self, everyone: bool, probing: bool) -> Vec<Arc<Demand>> {
         // Take one snapshot. A poll arriving during placement has neither
         // participated in business matching nor earned a probe this pass.
+        // All reads in this pass schedule queue turns. Lease and permission
+        // checks take their own wall time in the claim paths.
+        use rotation::turn_ms as now_ms;
         let mut open = HashMap::new();
         let mut batch = {
             let mut queue = self.lock();
@@ -412,7 +479,7 @@ impl Dispatcher {
             let worker_id = pick.worker_id.clone();
             let waiter = {
                 let mut queue = self.lock();
-                queue.defer_mixed(demand, now_ms());
+                queue.defer_mixed(demand, rotation::turn_ms());
                 queue.take(demand)
             };
             let Some(waiter) = waiter else {
@@ -477,8 +544,29 @@ fn claim_picked(
     let Some(filter) = demand.filters.iter().find(|f| f.lane_id == pick.lane_id) else {
         return Ok(None);
     };
+    if let Some(permit) = demand.restricted.as_ref().filter(|_| !pick.is_draft) {
+        let claimed = restricted::claim(store, scheduler, canaries, demand, pick, filter, permit)?;
+        if let Some(claimed) = &claimed {
+            scheduler.dispatched(pick, &claimed.job);
+        } else {
+            scheduler.refused(pick);
+        }
+        return Ok(claimed);
+    }
+    // An independent center recomputation is tied to one order and device.
+    let reviewer = if demand.trusted
+        && !pick.is_draft
+        && pick.lane_id == "L1"
+        && demand.pilot_reviewer.is_some()
+        && store.public_l1_request(&pick.lane_id, &pick.request_id)?
+    {
+        demand.pilot_reviewer.as_ref()
+    } else {
+        None
+    };
     // A draft is never replaced by a formal canary, even for a worker offering both.
     let canary = if !pick.is_draft
+        && reviewer.is_none()
         && filter
             .capabilities
             .iter()
@@ -492,10 +580,14 @@ fn claim_picked(
         .into_iter()
         .flatten()
     {
-        let named = ClaimFilter {
+        let mut named = ClaimFilter {
             request_id: Some(request_id.clone()),
             ..filter.clone()
         };
+        if demand.restricted.is_some() {
+            // A mixed poll must never reach the ordinary formal claim path.
+            named.capabilities.retain(|c| c == DRAFT_CAPABILITY);
+        }
         // A canary can replace a pick and a batch can wait on the writer.
         // Check the actual job at claim time. Never bypass a due canary
         // merely because it would overrun the reservation.
@@ -511,7 +603,18 @@ fn claim_picked(
         if timeout.is_some_and(|secs| !pick.within_reservation(now, secs)) {
             return Ok(None);
         }
-        if let Some(claimed) = store.claim_with_slots(named, demand.slots, now)? {
+        let claimed = if let Some(reviewer) = reviewer {
+            store.recover_pilot(
+                named,
+                demand.slots,
+                &reviewer.worker_id,
+                reviewer.stopped,
+                now,
+            )?
+        } else {
+            store.claim_with_slots(named, demand.slots, now)?
+        };
+        if let Some(claimed) = claimed {
             scheduler.dispatched(pick, &claimed.job);
             return Ok(Some(claimed));
         }

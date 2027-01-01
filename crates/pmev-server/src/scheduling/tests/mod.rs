@@ -254,6 +254,8 @@ impl Rig {
         let demands: Vec<Demand> = nodes
             .iter()
             .map(|node| Demand {
+                restricted: None,
+                pilot_reviewer: None,
                 worker_id: node.worker_id.clone(),
                 trusted: node.trusted,
                 filters: vec![node.filter()],
