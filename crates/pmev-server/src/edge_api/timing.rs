@@ -140,9 +140,6 @@ fn valid_run(run: &str) -> bool {
 }
 
 fn local_file(path: &Path) -> bool {
-    if !path.is_absolute() || path.file_name().is_none() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -156,7 +153,7 @@ fn local_file(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    path.is_absolute() && path.file_name().is_some()
 }
 
 impl Sink {
