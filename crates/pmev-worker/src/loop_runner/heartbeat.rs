@@ -69,10 +69,19 @@ impl<E: JobEngine> Runner<'_, E> {
                     backoff.reset();
                     cache.acknowledged(reply.need_baseline);
                     send_profile = reply.need_profile;
+                    let accepts = self.client.accepts_capacity_report();
+                    let recovery = confirmed
+                        && accepts
+                        && capacity.capacity_reason == "heartbeat_failed"
+                        && capacity.available_slots == 0;
+                    // 先挡住已读到 online 的领单线程，再清失败标志。重协商时本跳
+                    // 没有发出零报告，只安排补报，不新设门，也不撤掉原有的门。
+                    if recovery && negotiated {
+                        lock(&self.running).awaiting_capacity = true;
+                    }
                     self.apply_heartbeat_admission(&reply);
                     // 首次成功才得知中心支持容量时，先挡住首领，再发布上线。
                     // 失败后的零报告可能掩盖满槽或宿主繁忙，解除失败状态后再核实。
-                    let accepts = self.client.accepts_capacity_report();
                     let positive = capacity.capacity_reason == "ok" && capacity.available_slots > 0;
                     let startup = !confirmed
                         && accepts
@@ -103,6 +112,9 @@ impl<E: JobEngine> Runner<'_, E> {
                     }
                     if !self.online.swap(true, Ordering::SeqCst) {
                         log!("online as {}", self.client.worker_id());
+                        if confirmed {
+                            log!("心跳已恢复。用 pmev-worker progress 查中心考核记录，接单条件仍需确认。");
+                        }
                     }
                     if !confirmed {
                         confirmed = true;
@@ -122,6 +134,11 @@ impl<E: JobEngine> Runner<'_, E> {
                         TICK
                     } else {
                         let wait = Duration::from_secs(reply.next_heartbeat_secs.into());
+                        // 连续质询仍等定时心跳，不能借恢复补报再提前一次。
+                        if recovery && custody.is_none() && self.check_admission().is_ok() {
+                            refresh = self.wait_after_recovery(wait, refresh_after);
+                            continue;
+                        }
                         if busy && accepts {
                             refresh =
                                 self.wait_for_capacity(wait, refresh_after, capacity.active_slots);
@@ -137,8 +154,8 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.online.store(false, Ordering::SeqCst);
                     if let Some(hint) = notices.failure(&error) {
                         log!(
-                            "heartbeat failed: {error}; retrying in {}s{hint}",
-                            wait.as_secs()
+                            "heartbeat failed: {error}。暂停领新单，预计 {} 毫秒后重试。{hint}",
+                            wait.as_millis()
                         );
                     }
                     wait
@@ -148,7 +165,33 @@ impl<E: JobEngine> Runner<'_, E> {
         }
     }
 
-    /// 仅在成功上报满槽后使用。还槽才重新探测，多个槽同时归还合并为一次。
+    /// 失败快照掩盖了真实空位。共用还槽额度，等到能补报时才重采一次。
+    fn wait_after_recovery(
+        &self,
+        wait: Duration,
+        refresh_after: Instant,
+    ) -> Option<CapacityReport> {
+        let due = Instant::now() + wait;
+        let next = refresh_after.min(due);
+        self.pause(next.saturating_duration_since(Instant::now()));
+        if !self.stopping() && Instant::now() + TICK < due {
+            let report = self.capacity_report();
+            if report.capacity_reason == "ok" && report.available_slots > 0 {
+                return Some(report);
+            }
+            if report.capacity_reason == "slots_busy" {
+                return self.wait_for_capacity(
+                    due.saturating_duration_since(Instant::now()),
+                    refresh_after,
+                    report.active_slots,
+                );
+            }
+        }
+        self.pause(due.saturating_duration_since(Instant::now()));
+        None
+    }
+
+    /// 已确认满槽时，等还槽才重新探测，多个槽同时归还合并为一次。
     /// 临近定时心跳时直接用定时那一轮；质询和失败退避走原来的等待路径。
     pub(super) fn wait_for_capacity(
         &self,

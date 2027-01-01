@@ -293,6 +293,18 @@ def display(value):
     return "n/a" if value is None else str(value)
 
 
+SNAPSHOT_HINT = (
+    "Built marks report generation. Saved snapshots may be stale. "
+    "Stats and metrics may have different sample times."
+)
+PROBING_HINT = (
+    "PROBING counts workers on probation with recent contact but no draft offer at sampling. "
+    "Even a zero count applies only to this sample. "
+    "This status alone cannot tell you whether a worker is offline, being retested or eligible for formal jobs. "
+    "Take a fresh /v1/stats sample and check the last successful heartbeat."
+)
+
+
 def report_parts(report):
     host, sample, admin = report["host"], report["sample"], report["admin"]
     delta = report["delta"]
@@ -335,11 +347,11 @@ def report_parts(report):
         (sample_label, [
             ("Rows / 24h workers", f'{number(sample, "rows")} / {number(host, "total_workers")}'),
             ("Online or probing", number(sample, "recent")),
-            ("Probing", number(sample, "probing")),
+            ("PROBING", number(sample, "probing")),
             ("No visible jobs", number(sample, "idle")),
             *target,
             ("Reported versions", "\n".join(versions) or "n/a"),
-        ], "Rows may be truncated. Job and version counts cover online or probing rows only."),
+        ], "Rows may be truncated. Job and version counts cover online or probing rows only. " + PROBING_HINT),
         (f"{lane} canary stock", [
             ("Checker", flag("canary_checker_attached")),
             ("Refill status", display(admin.get("stock"))),
@@ -391,13 +403,14 @@ def alerts(report):
 def render_text(report):
     heads, sections, foot = report_parts(report)
     lines = [f'ProofMesh Edge   {report["lane"]}   {report["source"]}   built {report["generated_utc"]}']
+    lines.append(SNAPSHOT_HINT)
     lines.extend(f"! {text}" for text in alerts(report))
     lines.append("  |  ".join(f"{label} {value}" for label, value, _ in heads))
     for title, rows, _ in sections:
         lines.append(f"{title}   " + "  ".join(f"{k}={v}" for k, v in rows).replace("\n", ", "))
     lines += [STOCK.get(report["admin"].get("stock"), "No refill status reported."),
               "Seen covers all lanes and states. Host counts do not prove job eligibility. Worker rows may be truncated.",
-              foot]
+              PROBING_HINT, foot]
     return "\n".join(lines)
 
 
@@ -435,7 +448,8 @@ p,footer,time{{font-size:13px;color:#49606e}}footer{{padding-bottom:20px}}
 @media print{{section,aside{{break-inside:avoid}}aside,strong,small{{color:black}}}}
 </style></head>
 <body><main><header><h1>ProofMesh Edge</h1><span>{escape(report["source"])} / {escape(report["lane"])}</span>
-<time>Built {escape(report["generated_utc"])}</time></header>{warnings}<aside>{tiles}</aside>
+<time>Built {escape(report["generated_utc"])}</time></header>
+<p>{escape(SNAPSHOT_HINT)}</p>{warnings}<aside>{tiles}</aside>
 <article>{''.join(panels)}</article><footer>{escape(foot)}</footer></main></body></html>"""
 
 

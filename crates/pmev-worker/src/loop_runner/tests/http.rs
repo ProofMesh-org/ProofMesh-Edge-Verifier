@@ -144,6 +144,7 @@ fn answer(
                 assert_eq!(request.sandbox_slots_free, report.available_slots);
                 report
             });
+            state.report_times.push(Instant::now());
             state.reports.push(report);
             state.heartbeats.push(request);
             let reply = HeartbeatResponse {
@@ -342,20 +343,27 @@ fn answer(
                 EdgeResult::InfraFault(_) => SubmitDisposition::Requeued,
                 _ => SubmitDisposition::Accepted,
             };
+            let id = &meta.lease.lease_id;
+            let inline = match &meta.result {
+                EdgeResult::DraftPassed(_) => true,
+                EdgeResult::KproofUploaded(report) => !report.is_chunked(),
+                _ => false,
+            };
+            if inline && (state.busy_submits > 0 || !state.submit_attempts.is_empty()) {
+                state
+                    .submit_attempts
+                    .push((id.clone(), Instant::now(), body.to_vec()));
+                if state.busy_submits > 0 {
+                    state.busy_submits -= 1;
+                    if let Some((path, code)) = state.refuse_after_busy.take() {
+                        state.renews_at_busy = state.renews.len();
+                        state.refuse.insert(path, code);
+                    }
+                    return Err(EdgeErrorCode::ServerBusy);
+                }
+            }
             let mut hold_reply = None;
             if let EdgeResult::KproofUploaded(report) = &meta.result {
-                let id = &meta.lease.lease_id;
-                if !report.is_chunked()
-                    && (state.busy_submits > 0 || !state.submit_attempts.is_empty())
-                {
-                    state
-                        .submit_attempts
-                        .push((id.clone(), Instant::now(), body.to_vec()));
-                    if state.busy_submits > 0 {
-                        state.busy_submits -= 1;
-                        return Err(EdgeErrorCode::ServerBusy);
-                    }
-                }
                 if let Some(probe) = state.upload_probe.as_mut().filter(|_| !report.is_chunked()) {
                     probe.requests += 1;
                     if probe.busy {

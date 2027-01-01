@@ -19,7 +19,7 @@ async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
 
     let pass = EdgeResult::DraftPassed(DraftPassedReport { diagnostics: None });
     let body = form(&submission(&node.worker_id, &lease, pass.clone()), &[]);
-    let response = node
+    let request = node
         .post(PATH_SUBMIT_RESULT)
         .header("content-type", form_type())
         .header(
@@ -30,11 +30,11 @@ async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
             })
             .to_string(),
         )
-        .body(body)
-        .send()
-        .await
-        .unwrap();
+        .body(body);
+    let response = request.try_clone().unwrap().send().await.unwrap();
     assert_eq!(response.status(), 200);
+    // The center committed, but the worker never read the disposition.
+    drop(response);
     let completed = view();
     let status: Value = serde_json::from_slice(&completed.encode().unwrap()).unwrap();
     assert_eq!(
@@ -45,10 +45,33 @@ async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
         })
     );
     assert_eq!(status["state"], "completed");
-    assert_eq!(status["signed"], Value::Null);
+    assert_eq!(status.get("signed"), Some(&Value::Null));
+    assert_eq!(completed.attempts, 1);
+    assert_eq!(status["draft_result"]["outcome"], "passed");
+    let history = rig.store.lease_history("L1", "draft").unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].lease.lease_id, lease.lease_id);
+    assert_eq!(history[0].state, LeaseState::Submitted);
+    assert!(!history[0].active);
+    assert!(rig.rendered().contains("pmev_draft_reports_total 1\n"));
+
+    // Retry the exact multipart bytes and headers before trying a changed result.
+    let retry = request.send().await.unwrap();
+    assert_eq!(retry.status(), 200);
+    let reply = SubmitResultResponse::decode(&retry.bytes().await.unwrap()).unwrap();
+    assert_eq!(reply.disposition, SubmitDisposition::Accepted);
+    assert_eq!(view(), completed);
     // Same result with its advisory header stripped in transit.
     assert_eq!(node.submit(&lease, pass, &[]).await.0, 200);
     assert_eq!(view(), completed);
+    refused(
+        &node.submit(&lease, failed("changed result"), &[]).await,
+        409,
+        "stale_lease",
+    );
+    assert_eq!(view(), completed);
+    assert_eq!(rig.store.lease_history("L1", "draft").unwrap(), history);
+    assert!(rig.rendered().contains("pmev_draft_reports_total 1\n"));
 }
 
 #[tokio::test]

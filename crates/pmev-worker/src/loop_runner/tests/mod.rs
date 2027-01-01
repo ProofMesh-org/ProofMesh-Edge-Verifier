@@ -17,6 +17,10 @@ pub(crate) mod order_math;
 #[cfg(windows)]
 mod orders;
 mod r2;
+mod recover;
+mod recover_budget;
+mod recover_legacy;
+mod recover_submit;
 mod startup;
 
 use http::{header, read_request, serve};
@@ -40,6 +44,7 @@ pub(crate) struct Inner {
     heartbeat_secs: u16,
     hold_heartbeat: Option<Arc<AtomicBool>>,
     reports: Vec<Option<CapacityReport>>,
+    report_times: Vec<Instant>,
     capacity_at_claim: Vec<Option<(String, u16)>>,
     pub claims: Vec<ClaimRequest>,
     claim_times: Vec<Instant>,
@@ -52,6 +57,9 @@ pub(crate) struct Inner {
     /// Optional simulation of the center's one attachment per worker limit.
     upload_probe: Option<UploadProbe>,
     busy_submits: usize,
+    // 首次 busy 时同步安排行为，避免测试线程轮询时第二次提交已经完成。
+    refuse_after_busy: Option<(&'static str, EdgeErrorCode)>,
+    renews_at_busy: usize,
     submit_attempts: Vec<(String, Instant, Vec<u8>)>,
     pub declines: Vec<DeclineReason>,
     /// 解码后即记录，包含拒绝和重试。
