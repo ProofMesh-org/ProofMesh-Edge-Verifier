@@ -171,22 +171,71 @@ async fn a_slow_upload_lives_as_long_as_new_chunks_arrive() {
     let before = now_ms();
     let lease = node.begin().await;
     let after = now_ms();
-    let plain = large_kproof();
+    // Six gaps of 0.8 s outlive the stall while each new chunk arrives in time.
+    let mut plain = kproof(44 << 20);
+    for (index, block) in plain.chunks_mut(KPROOF_CHUNK_BYTES as usize).enumerate() {
+        block[16] = index as u8;
+    }
     let report = report_of(&plain);
+    let count = report.chunk_count();
+    assert_eq!(count, 6);
+
+    // Progress and the server's TTL sample each occur inside their HTTP request.
+    // Bound their distance with Instant, then use only the current request's UTC
+    // samples to check the persisted expiry. The server floors the remaining TTL.
+    type Stamp = (Instant, u64);
+    let stamp = || (Instant::now(), now_ms());
+    let left_ms = |age| stall.saturating_sub(age).as_millis() as u64;
+    let check_deadline = |sent: Stamp, received: Stamp, progress: (Instant, Instant)| {
+        let held = rig
+            .store
+            .find_lease(&lease.lease_id)
+            .unwrap()
+            .unwrap()
+            .lease;
+        let deadline = held.expires_at_ms;
+        let max_age = received.0.duration_since(progress.0);
+        let min_age = sent.0.saturating_duration_since(progress.1);
+        let earliest = sent.1 + left_ms(max_age);
+        let latest = received.1 + left_ms(min_age);
+        assert!(
+            (earliest..=latest).contains(&deadline),
+            "deadline {deadline} outside {earliest}..={latest} for age {min_age:?}..={max_age:?}"
+        );
+        deadline
+    };
+
     let began = Instant::now();
-    node.chunk(&lease, &report, None).await;
+    let sent = stamp();
+    let announcement = node.chunk(&lease, &report, None).await;
+    let received = stamp();
+    assert_eq!(missing(&announcement), [0, 1, 2, 3, 4, 5]);
+    let mut progress = (sent.0, received.0);
+    check_deadline(sent, received, progress);
     let started = latest_end(&rig, &node, &lease) - longest_run(plain.len());
     assert!((before..=after).contains(&started), "{started}");
-    for index in 0..3 {
-        tokio::time::sleep(stall * 2 / 5).await;
+    for index in 0..count {
+        tokio::time::sleep(stall / 5).await;
+        let sent = stamp();
         let answer = node.renew(&lease).await;
+        let received = stamp();
         assert_eq!(answer.0, 200, "{:?}", code(&answer));
         let answer = RenewResponse::decode(&answer.1).unwrap();
-        // The node need not know what limits its lease, it just goes on.
         assert!(!answer.cancel);
-        assert!(answer.expires_at_ms <= now_ms() + stall.as_millis() as u64);
+        assert_eq!(
+            answer.expires_at_ms,
+            check_deadline(sent, received, progress)
+        );
+        assert!(
+            answer.expires_at_ms < sent.1 + stall.as_millis() as u64,
+            "renewal alone is no progress"
+        );
+        let sent = stamp();
         let put = node.chunk(&lease, &report, piece(&plain, index)).await;
-        assert_eq!(missing(&put).len(), 2 - index as usize);
+        let received = stamp();
+        assert_eq!(missing(&put).len(), (count - 1 - index) as usize);
+        progress = (sent.0, received.0);
+        check_deadline(sent, received, progress);
     }
     assert!(began.elapsed() > stall);
     let result = EdgeResult::KproofUploaded(report);
@@ -267,6 +316,119 @@ async fn a_false_size_does_not_keep_a_job() {
     assert!(began.elapsed() < stall * 2, "{:?}", began.elapsed());
 }
 
+/// Send the metadata and enough of a chunk for the listener to start staging it.
+async fn begin_chunk(
+    node: &Node<'_>,
+    lease: LeaseRef,
+    report: &KproofReport,
+    index: u32,
+    bytes: &[u8],
+) -> (TcpStream, Vec<u8>) {
+    let request = KproofChunkRequest {
+        protocol_version: EDGE_PROTOCOL_VERSION,
+        worker_id: node.worker_id.clone(),
+        lease,
+        kproof: report.clone(),
+        chunk: Some(ChunkRef {
+            index,
+            sha256: sha(bytes),
+        }),
+    };
+    let body = form(&request, &[(PART_CHUNK, bytes)]);
+    let head = format!(
+        "POST {PATH_KPROOF_CHUNK} HTTP/1.1\r\nhost: x\r\nconnection: close\r\nauthorization: Bearer {}\r\n\
+         x-forwarded-for: {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+        node.token,
+        node.address,
+        form_type(),
+        body.len()
+    );
+    let mut stream = TcpStream::connect(node.rig.address).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body[..65536]).await.unwrap();
+    (stream, body)
+}
+
+#[tokio::test]
+async fn a_chunk_finishing_after_expiry_cannot_revive_the_lease() {
+    use tokio::io::AsyncReadExt;
+
+    let rig = rig_with(EdgeHooks::default(), |c| {
+        c.upload_stall = Duration::from_secs(4);
+        // Exercise lease expiry, keeping the HTTP body reader alive past it.
+        c.upload_timeouts.idle = Duration::from_secs(10);
+    })
+    .await;
+    let (node, other) = (rig.node(1).await, rig.node(2).await);
+    let plain = large_kproof();
+    let report = report_of(&plain);
+    rig.enqueue("r1");
+    let lease = node.begin().await;
+    for index in 0..2 {
+        let put = node.chunk(&lease, &report, piece(&plain, index)).await;
+        assert_eq!(missing(&put).len(), 2 - index as usize);
+    }
+    let (_, bytes) = piece(&plain, 2).unwrap();
+    let (mut stream, body) = begin_chunk(&node, lease.clone(), &report, 2, bytes).await;
+    rig.eventually("last chunk in flight", |r| r.staged() == 1)
+        .await;
+    let held = rig
+        .store
+        .find_lease(&lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .lease;
+    let end = held.expires_at_ms;
+    assert!(now_ms() < end);
+    // The last millisecond is usable, but a fresh TTL cannot revive an expired lease.
+    let renew = |now, ttl| {
+        rig.store
+            .renew(&held.lease_ref(), &node.worker_id, ttl, now)
+    };
+    assert_eq!(renew(end - 1, 1), Ok(end));
+    for now in [end, end + 1] {
+        assert!(matches!(
+            renew(now, 4_000),
+            Err(pmev_store::StoreError::StaleLease(_))
+        ));
+    }
+    // A backward wall-clock step can leave the lease valid after a monotonic sleep.
+    let after_expiry = end + 20;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let remaining = after_expiry.saturating_sub(now_ms());
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(remaining)).await;
+        }
+    })
+    .await
+    .expect("wall clock did not reach the lease expiry");
+    assert!(now_ms() >= end);
+    stream.write_all(&body[65536..]).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 409 ") && response.contains("stale_lease"));
+    assert_eq!(rig.state("r1"), InternalJobState::Leased);
+    refused(&node.renew(&lease).await, 409, "stale_lease");
+    let result = EdgeResult::KproofUploaded(report.clone());
+    refused(&node.submit(&lease, result, &[]).await, 409, "stale_lease");
+    assert!(rig.vault.read(&report.kproof_sha256).is_err());
+    rig.store.reap_expired(now_ms(), 10).unwrap();
+    let next = other.begin().await;
+    assert_ne!(next.lease_id, lease.lease_id);
+    assert_eq!(rig.behind(&next).0, "r1");
+    assert_eq!(missing(&other.chunk(&next, &report, None).await), [0, 1, 2]);
+    assert_eq!(chunk_directories(&rig), 1);
+}
+
 /// Decision D36: all the slow uploads of one member must not stop the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_member_cannot_take_all_upload_slots() {
@@ -288,28 +450,7 @@ async fn one_member_cannot_take_all_upload_slots() {
         assert_eq!(slow.heartbeat(true).await.0, 200);
         rig.enqueue(&format!("e{n}"));
         let (_, bytes) = piece(&plain, 0).unwrap();
-        let request = KproofChunkRequest {
-            protocol_version: EDGE_PROTOCOL_VERSION,
-            worker_id: slow.worker_id.clone(),
-            lease: slow.begin().await,
-            kproof: report.clone(),
-            chunk: Some(ChunkRef {
-                index: 0,
-                sha256: sha(bytes),
-            }),
-        };
-        let body = form(&request, &[(PART_CHUNK, bytes)]);
-        let head = format!(
-            "POST {PATH_KPROOF_CHUNK} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\
-             x-forwarded-for: {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
-            slow.token,
-            slow.address,
-            form_type(),
-            body.len()
-        );
-        let mut stream = TcpStream::connect(rig.address).await.unwrap();
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(&body[..65536]).await.unwrap();
+        let (mut stream, body) = begin_chunk(&slow, slow.begin().await, &report, 0, bytes).await;
         streams.push(tokio::spawn(async move {
             for part in body[65536..].chunks(1024) {
                 tokio::time::sleep(Duration::from_millis(500)).await;

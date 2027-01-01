@@ -64,6 +64,16 @@ async fn draft_pilot_has_no_formal_origins_even_with_a_checker() {
 }
 
 fn seed_signed(rig: &Rig, sign: &ReceiptSigner, job: LeanPayload, worker: &str) {
+    seed_signed_with_clock(rig, sign, job, worker, now_ms);
+}
+
+fn seed_signed_with_clock(
+    rig: &Rig,
+    sign: &ReceiptSigner,
+    job: LeanPayload,
+    worker: &str,
+    clock: impl FnOnce() -> u64,
+) {
     rig.enqueue_as(job, JobSchedule::default());
     let claimed = common::run_job(&rig.store, "L1", "lean4:l1", worker);
     common::submit(
@@ -85,7 +95,7 @@ fn seed_signed(rig: &Rig, sign: &ReceiptSigner, job: LeanPayload, worker: &str) 
     );
     let verdict = Verdict::Signed(sign.sign(&receipt).unwrap());
     rig.store
-        .complete(&lease.lease_ref(), &lease.worker_id, verdict, now_ms())
+        .complete(&lease.lease_ref(), &lease.worker_id, verdict, clock())
         .unwrap();
 }
 
@@ -219,12 +229,19 @@ async fn a_full_lane_of_seen_work_makes_room_for_an_independent_sample() {
     assert_eq!(ready(), original, "no independent source, no withdrawal");
 
     common::register(&rig.store, "independent");
-    seed_signed(&rig, &sign, distinct_job(91), "independent");
-    // The next 64 independent signatures are real but have unsupported IDs.
-    for number in 100..164 {
-        let mut opaque = distinct_job(number);
-        opaque.request.request_id = format!("opaque-{number}");
-        seed_signed(&rig, &sign, opaque, "independent");
+    let seed_independent = |job, at| seed_signed_with_clock(&rig, &sign, job, "independent", || at);
+    let opaque = |number| {
+        let mut job = distinct_job(number);
+        job.request.request_id = format!("opaque-{number}");
+        job
+    };
+    // Fix completion times so a wall-clock step cannot change the page boundary.
+    // The oldest job ID sorts first by time, then job_id breaks the tie across pages.
+    let t = now_ms();
+    seed_independent(opaque(100), t + 1);
+    seed_independent(distinct_job(91), t);
+    for number in 101..164 {
+        seed_independent(opaque(number), t);
     }
     // Advance a background round at a time with the same checker. The first
     // page must leave all 16 intact, then the cursor must reach work-91 even
@@ -234,7 +251,7 @@ async fn a_full_lane_of_seen_work_makes_room_for_an_independent_sample() {
     assert_eq!(ready(), original);
     let mut late = distinct_job(164);
     late.request.request_id = "opaque-late".into();
-    seed_signed(&rig, &sign, late, "independent");
+    seed_independent(late, t + 2);
     rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
     inventory(&rig, "ready", 16).await;
     let next = ready();
