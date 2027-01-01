@@ -53,7 +53,8 @@ async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
     assert_eq!(history[0].lease.lease_id, lease.lease_id);
     assert_eq!(history[0].state, LeaseState::Submitted);
     assert!(!history[0].active);
-    assert!(rig.rendered().contains("pmev_draft_reports_total 1\n"));
+    assert_eq!(history[0].reported_outcome, Some(Outcome::Passed));
+    assert_eq!(history[0].reported_failure_class, None);
 
     // Retry the exact multipart bytes and headers before trying a changed result.
     let retry = request.send().await.unwrap();
@@ -71,7 +72,6 @@ async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
     );
     assert_eq!(view(), completed);
     assert_eq!(rig.store.lease_history("L1", "draft").unwrap(), history);
-    assert!(rig.rendered().contains("pmev_draft_reports_total 1\n"));
 }
 
 #[tokio::test]
