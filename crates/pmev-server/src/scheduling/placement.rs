@@ -151,6 +151,19 @@ impl Scheduler {
         };
         let environment_bit = |id: &str| bit(environments.iter().position(|e| *e == id));
 
+        // A poll can outlive a sibling's judgement. Remove stale draft
+        // offers before making reservations, retaining unrelated skills.
+        let candidates: Vec<_> = seekers
+            .iter()
+            .filter(|s| {
+                s.demand
+                    .filters
+                    .iter()
+                    .any(|f| f.capabilities.iter().any(|c| c == DRAFT_CAPABILITY))
+            })
+            .map(|s| s.demand.worker_id.as_str())
+            .collect();
+        let blocked = self.store.draft_blocked_workers(&candidates)?;
         let mut unknown = Vec::new();
         {
             let state = self.state();
@@ -189,6 +202,9 @@ impl Scheduler {
                         offer.environments |= environment_bit(id);
                     }
                     for capability in &filter.capabilities {
+                        if capability == DRAFT_CAPABILITY && blocked.contains(id) {
+                            continue;
+                        }
                         offer.classes |= class_bit(&filter.lane_id, capability);
                     }
                 }
@@ -270,6 +286,9 @@ impl Scheduler {
             }
         }
         if found.is_empty() {
+            // Even an empty scan has checked the reserved heads explicitly.
+            // A withdrawn job must not block the next assessment forever.
+            self.state().policy.clear_heads(seekers);
             return Ok(Vec::new());
         }
         let active = self.store.active_allocations(now_ms)?;

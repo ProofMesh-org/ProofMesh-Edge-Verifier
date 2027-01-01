@@ -10,6 +10,7 @@ use pmev_cas::local_store::LocalStore;
 use pmev_contract::edge_v2::*;
 
 use super::cache::answer_custody;
+use super::onboarding::{capacity_hint, HeartbeatNotices};
 use super::{lock, CacheReporter, JobEngine, Runner, TICK};
 use crate::client::system_now_ms;
 
@@ -24,6 +25,7 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut custody: Option<CustodyResponse> = None;
         let mut answered_early = false;
         let mut confirmed = false;
+        let mut notices = HeartbeatNotices::default();
         let mut refresh_after = Instant::now();
         let mut refresh = None;
         while !self.stopping() {
@@ -98,7 +100,9 @@ impl<E: JobEngine> Runner<'_, E> {
                             call();
                         }
                     }
-                    self.write_status(&reply);
+                    if let Some(hint) = notices.success(self.write_status(&reply)) {
+                        log!("{hint}");
+                    }
                     custody = reply
                         .custody_challenge
                         .map(|challenge| answer_custody(&challenge, self.engine.store()));
@@ -121,8 +125,12 @@ impl<E: JobEngine> Runner<'_, E> {
                     let wait = self.wait_after(&error, &mut backoff);
                     self.note_quarantine(&error);
                     lock(&self.admission).heartbeat_failed = true;
-                    if self.online.swap(false, Ordering::SeqCst) || !error.is_transient() {
-                        log!("heartbeat failed: {error}; retrying in {}s", wait.as_secs());
+                    self.online.store(false, Ordering::SeqCst);
+                    if let Some(hint) = notices.failure(&error) {
+                        log!(
+                            "heartbeat failed: {error}; retrying in {}s{hint}",
+                            wait.as_secs()
+                        );
                     }
                     wait
                 }
@@ -224,14 +232,13 @@ impl<E: JobEngine> Runner<'_, E> {
     }
 
     /// 供 `status` 子命令读取。写失败不影响运行。
-    fn write_status(&self, reply: &HeartbeatResponse) {
-        let Some(path) = &self.settings.status_file else {
-            return;
-        };
+    fn write_status(&self, reply: &HeartbeatResponse) -> Option<&'static str> {
+        let path = self.settings.status_file.as_ref()?;
         let usage = self.engine.store().map(LocalStore::usage);
         let p2p = self.engine.p2p_status();
         let running = *lock(&self.running);
         let (capacity, constraint) = self.capacity_snapshot(running);
+        let hint = capacity_hint(&capacity.capacity_reason, reply.drain);
         let trust_root_outdated = lock(&self.admission).trust_root_outdated;
         let status = serde_json::json!({
             "worker_id": self.client.worker_id(),
@@ -244,6 +251,7 @@ impl<E: JobEngine> Runner<'_, E> {
             "resource_constraint": constraint,
             "sandbox_slots_free": capacity.available_slots,
             "capacity_reason": capacity.capacity_reason,
+            "onboarding_hint": format!("上次心跳时，{hint}当前状态待确认。"),
             "slots": self.settings.slots,
             "total_ram_mb": self.profile.total_ram_mb,
             "sandbox_cap_ram_mb": self.profile.sandbox_cap_ram_mb,
@@ -262,5 +270,7 @@ impl<E: JobEngine> Runner<'_, E> {
         });
         let staged = path.with_extension("tmp");
         let _ = fs::write(&staged, status.to_string()).and_then(|()| fs::rename(&staged, path));
+        // 正常工作时，槽位频繁占用、释放，只更新快照。空闲时才提示用户状态变化。
+        (running.jobs == 0 || reply.drain).then_some(hint)
     }
 }

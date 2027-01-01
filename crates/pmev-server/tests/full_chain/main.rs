@@ -162,6 +162,7 @@ fn find_certificate(dir: &Path) -> Option<Vec<u8>> {
 include!("central_review.rs");
 include!("upgrade_rollback.rs");
 include!("real_worker.rs");
+include!("draft_probation.rs");
 include!("consecutive.rs");
 include!("dag.rs");
 include!("mathlib.rs");

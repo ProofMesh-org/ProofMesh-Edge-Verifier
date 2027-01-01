@@ -18,12 +18,12 @@ impl LaneCanaries<'_> {
         }
         Ok(record)
     }
-}
 
-impl CanaryStore for LaneCanaries<'_> {
-    type Error = StoreError;
-
-    fn insert(&mut self, record: &CanaryRecord) -> Result<bool, StoreError> {
+    pub(super) fn stock_formal(
+        &self,
+        record: &CanaryRecord,
+        replace: Option<&str>,
+    ) -> Result<bool, StoreError> {
         // Limits must be those of the original, or they would give the canary away.
         let Some(origin) = self.store.job(self.lane_id, &record.origin_request_id)? else {
             return Ok(false);
@@ -60,7 +60,16 @@ impl CanaryStore for LaneCanaries<'_> {
                 },
             },
         };
-        self.store.insert_canary(new, now_ms())
+        self.store
+            .stock_formal_canary(new, &record.origin_request_id, replace, now_ms())
+    }
+}
+
+impl CanaryStore for LaneCanaries<'_> {
+    type Error = StoreError;
+
+    fn insert(&mut self, record: &CanaryRecord) -> Result<bool, StoreError> {
+        self.stock_formal(record, None)
     }
 
     fn ready(
@@ -87,9 +96,12 @@ impl CanaryStore for LaneCanaries<'_> {
         _member_id: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let assigned =
-            self.store
-                .assign_canary_if_fits(canary_id, worker_id, self.memory_cap_mb, now_ms)?;
+        let assigned = self.store.assign_formal_canary_if_fits(
+            canary_id,
+            worker_id,
+            self.memory_cap_mb,
+            now_ms,
+        )?;
         self.assigned |= assigned;
         Ok(assigned)
     }

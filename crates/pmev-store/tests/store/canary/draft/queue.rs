@@ -12,6 +12,42 @@ fn named_probe(id: &str, worker: &str) -> ClaimFilter {
 }
 
 #[test]
+fn misconfigured_attempt_limit_cannot_block_another_probe() {
+    let f = Fixture::new();
+    let mut invalid = probe("invalid");
+    invalid.job.schedule.max_attempts = 3;
+    assert!(f.store.insert_canary(invalid, T0).unwrap());
+    assert!(!reserve(&f, "invalid", "a", T0));
+    give_probe(&f, "valid", "a");
+}
+
+#[test]
+fn legacy_cross_environment_reservations_can_drain_oldest_first() {
+    let f = Fixture::new();
+    give_probe(&f, "first", "a");
+    let mut next = probe("later");
+    next.job.payload.request.environment_id = "other".into();
+    assert!(f.store.insert_canary(next, T0).unwrap());
+    f.sql()
+        .execute(
+            "UPDATE canaries SET worker_id = 'a' WHERE canary_id = 'later'",
+            [],
+        )
+        .unwrap();
+    let take = |id| {
+        f.store
+            .claim_draft_probe(named_probe(id, "a"), &DraftProgress::default(), T0)
+            .unwrap()
+    };
+    assert!(take("later").is_none());
+    let lease = take("first").unwrap().lease;
+    assert!(take("later").is_none());
+    f.store.give_back(&lease.lease_ref(), "a", 0, T0).unwrap();
+    assert!(f.store.withdraw_queued_probe("first", T0).unwrap());
+    assert!(take("later").is_some());
+}
+
+#[test]
 fn draft_reservation_and_lease_are_atomic_across_environments() {
     let f = Fixture::new();
     let mut other = probe("other");

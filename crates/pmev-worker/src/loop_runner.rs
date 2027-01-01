@@ -38,6 +38,7 @@ mod capacity;
 mod claim;
 mod execution;
 mod heartbeat;
+mod onboarding;
 mod prewarm;
 mod submit;
 
@@ -284,7 +285,7 @@ pub struct Runner<'a, E> {
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
     leave_by: OnceLock<Instant>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
-    claiming: Mutex<()>,
+    claiming: Mutex<onboarding::ClaimNotices>,
     running: Mutex<Running>,
     /// 中心在心跳里建议空闲时提前预热的资料包列表。
     prewarm_packs: Mutex<Vec<PackRef>>,
@@ -377,7 +378,7 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             online: AtomicBool::new(false),
             admission: Mutex::default(),
             leave_by: OnceLock::new(),
-            claiming: Mutex::new(()),
+            claiming: Mutex::default(),
             running: Mutex::default(),
             prewarm_packs: Mutex::new(Vec::new()),
             active_prewarm_cancel: Mutex::new(None),

@@ -5,10 +5,13 @@
 //! handed out; results are judged after they were recorded. Without a trusted checker
 //! for an environment none of this happens there, and the metrics say so.
 
+pub(super) mod draft;
+mod eligibility;
 mod judge;
 mod lane_store;
 mod stock;
 
+pub(crate) use eligibility::{can_requalify, draft_ready};
 pub(crate) use judge::{trust_record, write_back};
 
 use super::p2p_directory::P2pDirectory;
@@ -23,8 +26,9 @@ use pmev_scheduler::stealth_canary::{
 };
 use pmev_store::{Store, StoreError, WorkerRecord};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
 // Preserve the canary target for tracing filters.
@@ -77,6 +81,7 @@ struct CheckerEntry {
 }
 
 pub struct CanaryDesk {
+    draft: Option<draft::Stock>,
     store: Store,
     lanes: Vec<Lane>,
     /// By environment: checker slot and cached fingerprint kept under one lock so
@@ -86,7 +91,10 @@ pub struct CanaryDesk {
     metrics: Arc<Metrics>,
     capacity_reports: CapacityReports,
     stock_poke: Arc<Notify>,
+    formal_needs: Mutex<stock::FormalNeeds>,
     judge_poke: Arc<Notify>,
+    judge_cursor: AtomicU64,
+    last_pending_check: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,7 +127,8 @@ impl CanaryDesk {
                 id: lane.id.clone(),
                 capability: lane.capability.clone(),
                 environment: lane.environment.clone(),
-                // Drafts share these lanes, but neither seed nor receive draft canaries.
+                // Only formal jobs feed the signed-origin stock. L1 draft
+                // exercises have their own independent admission policy.
                 supports_canaries: lane.drafts
                     && matches!(lane.capability.as_str(), "lean4:l1" | "lean4:l1-glue"),
             })
@@ -136,6 +145,7 @@ impl CanaryDesk {
             metrics.canary_stock(&lane.id, status);
         }
         Self {
+            draft: None,
             store,
             lanes,
             entries: Mutex::new(entries),
@@ -143,7 +153,10 @@ impl CanaryDesk {
             metrics,
             capacity_reports,
             stock_poke: Arc::new(Notify::new()),
+            formal_needs: Mutex::default(),
             judge_poke,
+            judge_cursor: AtomicU64::new(0),
+            last_pending_check: Mutex::default(),
         }
     }
 
@@ -163,6 +176,7 @@ impl CanaryDesk {
         {
             let mut entries = lock(&self.entries);
             entries.insert(environment_id.to_owned(), entry);
+            self.publish_scope(&entries);
             for lane in &self.lanes {
                 if lane.supports_canaries && lane.environment == environment_id {
                     self.metrics.canary_stock(&lane.id, CanaryStock::Pending);
@@ -177,6 +191,7 @@ impl CanaryDesk {
     fn fingerprint(&self, environment: &str) -> Option<String> {
         lock(&self.entries)
             .get(environment)
+            .filter(|entry| !entry.fingerprint.trim().is_empty())
             .map(|entry| entry.fingerprint.clone())
     }
 
@@ -239,6 +254,7 @@ impl CanaryDesk {
         };
         let Some(canary) = dispatch(&mut canaries, target, &mut random, now_ms(), MAX_AGE_MS)?
         else {
+            self.need_formal_sample(lane_id, &worker, memory_cap_mb);
             return Ok(None);
         };
         if canaries.assigned {

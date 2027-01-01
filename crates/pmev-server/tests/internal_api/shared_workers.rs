@@ -14,7 +14,10 @@ fn assert_shared_worker(l1: &Value, ax: &Value, busy: u64, queued: u64, leased: 
         assert!(worker.get("available_draft_slots").is_none());
         assert_eq!(worker["effective_kinds"], json!([]));
         assert_eq!(worker["jobs_reported"], false);
-        assert_eq!(worker["participant_shared_drafts"], true);
+        // Legacy claims remain supported, but no current heartbeat offer
+        // proves the worker has a matching draft environment.
+        assert_eq!(worker["participant_shared_drafts"], false);
+        assert_eq!(worker["capacity_reason"], "unreported");
         let worker_totals = sources
             .iter()
             .map(|source| source["online_workers"].as_u64().unwrap())

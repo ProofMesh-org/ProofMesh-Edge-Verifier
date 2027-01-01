@@ -64,6 +64,7 @@ pub(super) fn serve(mut stream: TcpStream, inner: &Mutex<Inner>) {
         Err(code) => {
             let status = match code {
                 EdgeErrorCode::Unauthorized => 401,
+                EdgeErrorCode::WorkerQuarantined => 403,
                 EdgeErrorCode::ServerBusy => 503,
                 EdgeErrorCode::InvalidRequest => 400,
                 EdgeErrorCode::PayloadTooLarge => 413,

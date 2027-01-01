@@ -16,6 +16,7 @@ mod auth;
 pub(crate) mod canary;
 mod chunks;
 mod claim;
+pub(crate) use claim::formal_limited;
 mod configuration;
 pub(crate) mod dispatch;
 mod extensions;

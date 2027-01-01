@@ -10,7 +10,6 @@ use crate::{
 };
 use pmev_contract::edge_v2::TrustState;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-#[cfg(test)]
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -180,7 +179,6 @@ impl DraftProgress {
 
     /// Add member blocks in one pass over the caller's stats snapshot,
     /// including recent workers with no local assessment at all.
-    #[cfg(test)]
     pub(crate) fn load_recent(conn: &Connection, since: i64) -> Result<HashMap<String, Self>> {
         if !has_progress(conn)? {
             return Ok(HashMap::new());

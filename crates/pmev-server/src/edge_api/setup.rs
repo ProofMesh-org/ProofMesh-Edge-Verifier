@@ -129,7 +129,8 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             metrics.capacity_reports(),
             judge.clone(),
         )
-        .with_p2p(p2p.clone()),
+        .with_p2p(p2p.clone())
+        .with_draft_probation(config.draft_probation),
     );
     let packs = config
         .pack_trust
@@ -260,6 +261,13 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
         Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
+    // Every task is supervised as essential. A missing L1 lane must not
+    // register a stock task that returns immediately and stops the server.
+    if desk.draft_enabled() {
+        tasks.push(Box::pin(desk.clone().run_draft_stock(shutdown.clone())));
+    } else if edge.config.draft_probation {
+        tracing::warn!(target: LOG_TARGET, "draft probation paused: no matching L1 environment");
+    }
     if let Some(packs) = &packs {
         tasks.push(Box::pin(load_packs(
             packs.clone(),

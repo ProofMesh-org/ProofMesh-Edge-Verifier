@@ -10,6 +10,7 @@ use pmev_cas::packfile::TrustStore;
 use pmev_contract::edge_v2::{EdgeMessage, PackRef, MAX_PREWARM_PACKS};
 use pmev_contract::kproof_meta::MAX_KPROOF_BYTES;
 use pmev_contract::pm_v1::is_valid_lean_toolchain;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,10 @@ const MAX_ENVIRONMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {
     pub bind: SocketAddr,
+    /// Independent, centrally checked L1 draft admission. Never grants a Host role.
+    pub draft_probation: bool,
+    /// Stable account cohorts. Only used while draft probation is enabled.
+    pub draft_probation_percent: u8,
     /// Absent by default. Does not alter the Host submission contract.
     pub r2: Option<PrivateR2>,
     /// By environment id of the Host. Lanes of other environments are not served.
@@ -56,6 +61,23 @@ pub struct EdgeConfig {
 }
 
 impl EdgeConfig {
+    /// Use the authenticated account, not a replaceable machine id. Increasing
+    /// the percentage keeps every earlier cohort enrolled on every replica.
+    pub(crate) fn draft_probation_for(&self, member_id: &str) -> bool {
+        if !self.draft_probation || self.draft_probation_percent == 0 {
+            return false;
+        }
+        if self.draft_probation_percent == 100 {
+            return true;
+        }
+        let digest = Sha256::new()
+            .chain_update(b"pmev-draft-cohort-v1\n")
+            .chain_update(member_id.to_ascii_lowercase())
+            .finalize();
+        let bucket = u16::from_be_bytes([digest[0], digest[1]]) % 100;
+        bucket < u16::from(self.draft_probation_percent)
+    }
+
     /// `None` when `PM_VERIFY_EDGE_BIND` is unset: there is no edge listener then.
     pub(crate) fn load(env: &Env<'_>) -> Result<Option<Self>, ConfigError> {
         let Some(bind) = env.address("PM_VERIFY_EDGE_BIND")? else {
@@ -153,6 +175,9 @@ impl EdgeConfig {
         }
         Ok(Some(Self {
             bind,
+            draft_probation: env.flag("PM_VERIFY_EDGE_DRAFT_PROBATION")?,
+            draft_probation_percent: number("PM_VERIFY_EDGE_DRAFT_PROBATION_PERCENT", 0..=100, 100)?
+                as u8,
             r2,
             environments,
             trusted_proxies,

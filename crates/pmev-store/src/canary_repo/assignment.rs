@@ -74,7 +74,13 @@ pub(crate) fn probe_claim_allowed(
                    SELECT 1 FROM canaries c JOIN jobs active USING (job_id)
                    WHERE c.worker_id = ?2 AND c.job_id <> ?1
                      AND active.canary_kind = 'draft_probe'
-                     AND active.state NOT IN ('completed', 'exhausted')))",
+                     AND active.state NOT IN ('completed', 'exhausted')
+                     -- An older center could queue two reservations across
+                     -- environments. Only the oldest existing one may start.
+                     -- An unassigned sample must still wait for every hold.
+                     AND (active.state <> 'queued' OR c.job_id < ?1 OR NOT EXISTS (
+                         SELECT 1 FROM canaries own
+                         WHERE own.job_id = ?1 AND own.worker_id = ?2))))",
         )?
         .query_row(params![job_id, worker], |r| r.get(0))?)
 }
@@ -247,6 +253,7 @@ impl Store {
                          WHERE j.job_id = canaries.job_id AND j.state = 'queued'
                            AND ((NOT ?5 AND j.canary_kind <> 'draft_probe')
                              OR (?5 AND j.canary_kind = 'draft_probe'
+                                 AND j.max_attempts = 1 AND j.est_peak_ram_mb <= w.sandbox_cap_ram_mb
                                  AND j.capability = 'lean4:l1-draft' AND w.trust_state = 'probation'))
                            AND j.est_peak_ram_mb <= ?4 AND j.min_memory_tier <= w.memory_tier
                            AND (j.submitter_member_id IS NULL

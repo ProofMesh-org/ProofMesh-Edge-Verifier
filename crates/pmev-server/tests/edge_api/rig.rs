@@ -93,6 +93,8 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
+        draft_probation: false,
+        draft_probation_percent: 100,
         r2: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         environments: BTreeMap::from([(ENVIRONMENT.to_owned(), environment)]),

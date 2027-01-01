@@ -1,4 +1,57 @@
 #[test]
+fn draft_probation_is_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vars, _) = edge_fixture(&dir);
+    let key = "PM_VERIFY_EDGE_DRAFT_PROBATION";
+    assert!(!load(&vars).unwrap().edge.unwrap().draft_probation);
+    vars.insert(key.into(), "yes".into());
+    rejects(&vars, "0 or 1");
+    vars.insert(key.into(), "1".into());
+    assert!(load(&vars).unwrap().edge.unwrap().draft_probation);
+}
+
+#[test]
+fn draft_cohorts_are_stable_nested_and_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vars, _) = edge_fixture(&dir);
+    let percent = "PM_VERIFY_EDGE_DRAFT_PROBATION_PERCENT";
+    vars.insert(percent.into(), "101".into());
+    rejects(&vars, "between 0 and 100");
+    vars.insert(percent.into(), "100".into());
+    assert!(!load(&vars)
+        .unwrap()
+        .edge
+        .unwrap()
+        .draft_probation_for("Ada"));
+    vars.insert("PM_VERIFY_EDGE_DRAFT_PROBATION".into(), "1".into());
+    vars.remove(percent);
+    let all = load(&vars).unwrap().edge.unwrap();
+    assert_eq!(all.draft_probation_percent, 100);
+    let cohort = |value: &str| {
+        let mut vars = vars.clone();
+        vars.insert(percent.into(), value.into());
+        load(&vars).unwrap().edge.unwrap()
+    };
+    let (none, first, more) = (cohort("0"), cohort("10"), cohort("50"));
+    let mut hits = 0;
+    for n in 0..256 {
+        let member = format!("Member-{n}");
+        assert!(all.draft_probation_for(&member));
+        assert!(!none.draft_probation_for(&member));
+        let included = first.draft_probation_for(&member);
+        assert_eq!(
+            included,
+            first.draft_probation_for(&member.to_ascii_lowercase())
+        );
+        if included {
+            hits += 1;
+            assert!(more.draft_probation_for(&member));
+        }
+    }
+    assert!((1..256).contains(&hits));
+}
+
+#[test]
 fn dag_requires_explicit_enablement_and_isolated_review_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let (mut vars, trust_file) = edge_fixture(&dir);

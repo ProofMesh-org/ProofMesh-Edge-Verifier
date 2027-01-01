@@ -1,19 +1,29 @@
 //! Matches waiting long polls with jobs.
 //!
-//! One task does all claiming, so a new job does not make every waiting node query the
-//! database. The scheduler says who gets what; the store has the last word.
+//! A single business planner, with at most one background batch of draft probes.
+//! The scheduler says who gets what; the store has the last word.
 
-use super::canary::CanaryDesk;
+mod probes;
+mod rotation;
+#[cfg(test)]
+mod tests;
+
+use super::canary::{draft::Probe, CanaryDesk};
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::now_ms;
 use crate::scheduling::{Pick, Scheduler, Seeker};
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{ClaimFilter, ClaimedJob, Postponed, Store, StoreError};
+use rotation::Rotation;
 use std::collections::{hash_map::Entry, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
+use tokio::task::JoinSet;
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
+const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 /// Jobs become eligible again as time passes, without any notification.
 const TICK: Duration = Duration::from_secs(1);
 /// Plans per pass. Another one helps when a pick was refused or left for a canary.
@@ -103,10 +113,78 @@ impl Drop for Offer {
 }
 
 struct Waiter {
+    poll: Poll,
+    probe: Option<Probe>,
     demand: Arc<Demand>,
     /// Not tried yet.
     fresh: bool,
     reply: oneshot::Sender<Offer>,
+}
+
+/// Register immediately after authentication, before the first asynchronous
+/// eligibility check. Even a poll that cannot join the queue replaces its
+/// predecessor. Already delivered leases are independent of this token.
+#[derive(Clone)]
+pub(super) struct Poll(Arc<AtomicBool>);
+
+impl Poll {
+    pub(super) fn current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    polls: HashMap<String, Weak<AtomicBool>>,
+    waiting: HashMap<String, Waiter>,
+    turns: Rotation,
+}
+
+impl Queue {
+    fn begin(&mut self, worker: &str) -> Poll {
+        let poll = Poll(Arc::new(AtomicBool::new(true)));
+        if let Some(prior) = self
+            .polls
+            .insert(worker.to_owned(), Arc::downgrade(&poll.0))
+        {
+            if let Some(current) = prior.upgrade() {
+                current.store(false, Ordering::Release);
+            }
+        }
+        self.waiting.remove(worker);
+        poll
+    }
+
+    fn take(&mut self, demand: &Arc<Demand>) -> Option<Waiter> {
+        if let Entry::Occupied(entry) = self.waiting.entry(demand.worker_id.clone()) {
+            let w = entry.get();
+            if Arc::ptr_eq(&w.demand, demand) && !w.reply.is_closed() {
+                return Some(entry.remove());
+            }
+        }
+        None
+    }
+
+    fn restore(&mut self, waiter: Waiter) {
+        if waiter.poll.current() && !waiter.reply.is_closed() {
+            self.waiting
+                .entry(waiter.demand.worker_id.clone())
+                .or_insert(waiter);
+        }
+    }
+
+    /// A mixed poll which took a business turn, or whose plan failed, must
+    /// not occupy the front of every probe batch after a quick repoll.
+    fn defer_mixed(&mut self, demand: &Arc<Demand>, now: u64) {
+        if !demand.filters.is_empty()
+            && self
+                .waiting
+                .get(&demand.worker_id)
+                .is_some_and(|w| w.probe.is_some() && Arc::ptr_eq(&w.demand, demand))
+        {
+            self.turns.defer(&demand.worker_id, now);
+        }
+    }
 }
 
 pub struct Dispatcher {
@@ -114,7 +192,7 @@ pub struct Dispatcher {
     gate: BlockingGate,
     scheduler: Arc<Scheduler>,
     canaries: Arc<CanaryDesk>,
-    waiters: Mutex<HashMap<String, Waiter>>,
+    queue: Mutex<Queue>,
     arrivals: Notify,
     wake: Arc<Notify>,
 }
@@ -132,32 +210,67 @@ impl Dispatcher {
             gate,
             scheduler,
             canaries,
-            waiters: Mutex::default(),
+            queue: Mutex::default(),
             arrivals: Notify::new(),
             wake,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Waiter>> {
-        self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn begin_poll(&self, worker: &str) -> Poll {
+        self.lock().begin(worker)
+    }
+
+    /// Linearize handoff with registration. Authentication or preparation
+    /// can still reject an offer after the dispatcher sent it to the handler.
+    pub(super) fn deliver(&self, poll: &Poll, offer: Offer) -> bool {
+        let mut queue = self.lock();
+        if !poll.current() {
+            return false;
+        }
+        if offer.claimed.job.schedule.canary_kind.is_some()
+            && offer.claimed.job.request.capability == DRAFT_CAPABILITY
+        {
+            queue.turns.served(&offer.claimed.lease.worker_id, now_ms());
+        }
+        offer.keep();
+        true
     }
 
     /// Wait for a job. A node has one place in the queue; asking again replaces it,
     /// which also ends the older request.
-    pub async fn wait(
+    pub(super) async fn wait(
         &self,
+        poll: &Poll,
+        metrics: &crate::metrics::Metrics,
         demand: Arc<Demand>,
+        mut probe: Option<Probe>,
         end_wait: impl std::future::Future<Output = ()>,
     ) -> Option<Offer> {
         let (reply, mut offer) = oneshot::channel();
-        self.lock().insert(
-            demand.worker_id.clone(),
-            Waiter {
-                demand,
-                fresh: true,
-                reply,
-            },
-        );
+        {
+            let mut queue = self.lock();
+            if !poll.current() {
+                return None;
+            }
+            if let Some(probe) = &mut probe {
+                probe.negative = queue.turns.enter(&demand.worker_id, probe, now_ms());
+            }
+            queue.waiting.insert(
+                demand.worker_id.clone(),
+                Waiter {
+                    poll: poll.clone(),
+                    probe,
+                    demand,
+                    fresh: true,
+                    reply,
+                },
+            );
+            metrics.edge_claims_queued.add(1);
+        }
         self.arrivals.notify_one();
         tokio::select! {
             biased;
@@ -170,49 +283,104 @@ impl Dispatcher {
     }
 
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let mut tick = interval_at(Instant::now() + TICK, TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut background = JoinSet::new();
+        let mut next_batch = Instant::now();
         let mut everyone = true;
+        // notify_waiters has no stored permit. Keep the same listener across
+        // refill, arrival and timer events until a full scan consumes it.
+        let woken = self.wake.notified();
+        tokio::pin!(woken);
         loop {
-            let woken = self.wake.notified();
-            tokio::pin!(woken);
-            // `notify_waiters` leaves nothing behind, so listen before looking.
-            woken.as_mut().enable();
-            self.pass(everyone).await;
+            if everyone {
+                woken.set(self.wake.notified());
+                woken.as_mut().enable();
+            }
+            let enabled = self.canaries.draft_enabled();
+            let due = enabled && background.is_empty() && Instant::now() >= next_batch;
+            let batch = self.pass(everyone, due).await;
+            if !batch.is_empty() {
+                background.spawn(self.clone().pass_probes(batch));
+            } else if due {
+                next_batch = Instant::now() + PROBE_INTERVAL;
+            }
             everyone = tokio::select! {
                 biased;
                 () = stopped(&mut shutdown) => {
-                    self.lock().clear();
+                    self.lock().waiting.clear();
+                    background.shutdown().await;
                     return;
                 }
-                () = woken => true,
+                all = probes::next_timer(&mut tick, &mut background, &mut next_batch, enabled) => all,
+                () = &mut woken => true,
+                mask = self.canaries.draft_wake() => {
+                    self.lock().turns.restocked(mask);
+                    false
+                }
                 () = self.arrivals.notified() => false,
-                () = tokio::time::sleep(TICK) => true,
             };
         }
     }
 
-    async fn pass(&self, everyone: bool) {
-        // Keep the senders in the shared map even while planning. A replacement
-        // poll drops the old sender immediately. Its new Demand has a distinct Arc.
+    async fn pass(&self, everyone: bool, probing: bool) -> Vec<Arc<Demand>> {
+        // Take one snapshot. A poll arriving during placement has neither
+        // participated in business matching nor earned a probe this pass.
         let mut open = HashMap::new();
-        self.lock().retain(|worker, waiter| {
-            if waiter.reply.is_closed() {
-                return false;
+        let mut batch = {
+            let mut queue = self.lock();
+            let now = now_ms();
+            if everyone {
+                queue.polls.retain(|_, token| token.strong_count() > 0);
+                queue.turns.sweep(now);
             }
-            if everyone || waiter.fresh {
-                waiter.fresh = false;
-                open.insert(worker.clone(), waiter.demand.clone());
+            queue.waiting.retain(|worker, waiter| {
+                if waiter.reply.is_closed() {
+                    return false;
+                }
+                if everyone || waiter.fresh {
+                    waiter.fresh = false;
+                    if !waiter.demand.filters.is_empty() {
+                        open.insert(worker.clone(), waiter.demand.clone());
+                    }
+                }
+                true
+            });
+            if probing {
+                queue.turns.batch(&queue.waiting, now)
+            } else {
+                Vec::new()
             }
-            true
-        });
+        };
+        // Reconsider mixed polls chosen for a probe, including older polls
+        // on a stock-only wake. Business always gets the first opportunity.
+        for d in batch.iter().filter(|d| !d.filters.is_empty()) {
+            open.insert(d.worker_id.clone(), d.clone());
+        }
         for _ in 0..ROUNDS {
-            if open.is_empty() || !self.round(&mut open).await {
+            if open.is_empty() {
                 break;
             }
+            match self.round(&mut open).await {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    let mut queue = self.lock();
+                    let now = now_ms();
+                    for d in &batch {
+                        queue.defer_mixed(d, now);
+                    }
+                    batch.retain(|d| d.filters.is_empty());
+                    break;
+                }
+            }
         }
+        batch.retain(|d| d.filters.is_empty() || open.contains_key(&d.worker_id));
+        batch
     }
 
     /// Carry out one plan. Says whether another one might place more jobs.
-    async fn round(&self, open: &mut HashMap<String, Arc<Demand>>) -> bool {
+    async fn round(&self, open: &mut HashMap<String, Arc<Demand>>) -> Option<bool> {
         let mut demands: Vec<_> = open.values().cloned().collect();
         demands.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
         let scheduler = self.scheduler.clone();
@@ -231,7 +399,7 @@ impl Dispatcher {
             Ok::<_, ApiError>(Ok(picks)) => picks,
             _ => {
                 tracing::warn!("placing jobs failed");
-                return false;
+                return None;
             }
         };
         let mut left_over = false;
@@ -239,20 +407,17 @@ impl Dispatcher {
             let Some(demand) = open.get(&pick.worker_id) else {
                 continue;
             };
-            // Commit to one poll before writing. A later arrival can queue for
-            // the next slot but cannot cancel an already committing offer.
+            // Commit to one poll before writing. Delivery checks its token
+            // again in case a new poll arrived during the write.
             let worker_id = pick.worker_id.clone();
-            let waiter = match self.lock().entry(worker_id.clone()) {
-                Entry::Occupied(entry)
-                    if Arc::ptr_eq(&entry.get().demand, demand)
-                        && !entry.get().reply.is_closed() =>
-                {
-                    entry.remove()
-                }
-                _ => {
-                    open.remove(&worker_id);
-                    continue;
-                }
+            let waiter = {
+                let mut queue = self.lock();
+                queue.defer_mixed(demand, now_ms());
+                queue.take(demand)
+            };
+            let Some(waiter) = waiter else {
+                open.remove(&worker_id);
+                continue;
             };
             let request_id = pick.request_id.clone();
             let offer = self.claim(waiter.demand.clone(), pick).await;
@@ -264,10 +429,22 @@ impl Dispatcher {
                 drop(waiter.reply.send(offer));
             } else {
                 // Never overwrite a newer poll that arrived during the write.
-                self.lock().entry(worker_id).or_insert(waiter);
+                self.lock().restore(waiter);
             }
         }
-        left_over
+        Some(left_over)
+    }
+
+    fn offer(&self, claimed: ClaimedJob) -> Offer {
+        Offer {
+            claimed,
+            store: self.store.clone(),
+            gate: self.gate.clone(),
+            wake: self.wake.clone(),
+            armed: true,
+            pause_ms: 0,
+            trouble: false,
+        }
     }
 
     async fn claim(&self, demand: Arc<Demand>, pick: Pick) -> Option<Offer> {
@@ -278,15 +455,7 @@ impl Dispatcher {
             .run(move || Ok(claim_picked(&store, &scheduler, &canaries, &demand, &pick)))
             .await;
         match claimed {
-            Ok(Ok(claimed)) => claimed.map(|claimed| Offer {
-                claimed,
-                store: self.store.clone(),
-                gate: self.gate.clone(),
-                wake: self.wake.clone(),
-                armed: true,
-                pause_ms: 0,
-                trouble: false,
-            }),
+            Ok(Ok(claimed)) => claimed.map(|claimed| self.offer(claimed)),
             // Quarantined since it began to wait; its next request says so.
             Ok(Err(StoreError::WorkerQuarantined)) => None,
             Ok(Err(_)) | Err(_) => {

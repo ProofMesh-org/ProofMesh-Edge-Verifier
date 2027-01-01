@@ -11,7 +11,14 @@ use std::path::Path;
 /// Stands in for the identity check of the Host. Every token starting with `pmt_`
 /// belongs to a trusted member of its own. Returns the origin.
 pub async fn identity_host() -> String {
-    async fn health(headers: axum::http::HeaderMap) -> Result<String, axum::http::StatusCode> {
+    identity_host_with_role("trusted_verifier").await
+}
+
+pub async fn identity_host_with_role(role: &'static str) -> String {
+    async fn health(
+        axum::extract::State(role): axum::extract::State<&'static str>,
+        headers: axum::http::HeaderMap,
+    ) -> Result<String, axum::http::StatusCode> {
         let token = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
@@ -19,11 +26,13 @@ pub async fn identity_host() -> String {
             .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
         let digest = hex::encode(Sha256::digest(token));
         let member = format!("member-{}", &digest[..12]);
-        Ok(json!({ "ok": true, "member_id": member, "role": "trusted_verifier" }).to_string())
+        Ok(json!({ "ok": true, "member_id": member, "role": role }).to_string())
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let app = axum::Router::new().route("/api/health", axum::routing::get(health));
+    let app = axum::Router::new()
+        .route("/api/health", axum::routing::get(health))
+        .with_state(role);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     origin
 }

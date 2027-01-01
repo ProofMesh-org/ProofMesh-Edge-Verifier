@@ -87,8 +87,15 @@ fn capacity_report(headers: &HeaderMap) -> Option<CapacityReport> {
     Some(report)
 }
 
-fn effective_capacity_kinds(edge: &Edge, report: &CapacityReport, trusted: bool) -> Vec<String> {
+// Several lanes may advertise the same draft capability. A matching glue
+// toolchain alone cannot run the L1 exam or the drafts it qualifies for.
+fn effective_capacity_kinds(
+    edge: &Edge,
+    report: &CapacityReport,
+    trusted: bool,
+) -> (Vec<String>, bool) {
     let mut kinds = BTreeSet::new();
+    let mut l1_draft = false;
     for lane in &edge.lanes {
         let Some(environment) = edge.config.environments.get(&lane.environment) else {
             continue;
@@ -100,12 +107,13 @@ fn effective_capacity_kinds(edge: &Edge, report: &CapacityReport, trusted: bool)
         }
         if lane.drafts && report.capabilities.contains(DRAFT_CAPABILITY) {
             kinds.insert(LeanLane::L1Draft.name());
+            l1_draft |= lane.id == "L1";
         }
         if !lane.kind.is_draft() && trusted && report.capabilities.contains(&lane.capability) {
             kinds.insert(lane.kind.name());
         }
     }
-    kinds.into_iter().map(str::to_owned).collect()
+    (kinds.into_iter().map(str::to_owned).collect(), l1_draft)
 }
 
 pub(super) async fn heartbeat(
@@ -119,7 +127,7 @@ pub(super) async fn heartbeat(
         .receive(&caller, body, |m: &HeartbeatRequest| &m.worker_id)
         .await?;
     let capacity_report = capacity_report(&headers);
-    let capacity_kinds = capacity_report
+    let (capacity_kinds, l1_draft) = capacity_report
         .as_ref()
         .map(|report| effective_capacity_kinds(&edge, report, caller.identity.trusted))
         .unwrap_or_default();
@@ -129,7 +137,9 @@ pub(super) async fn heartbeat(
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
+    let probation_member = !central && edge.config.draft_probation_for(&caller.identity.member_id);
     let reported_trust_root = request.trust_root_version;
+    let heartbeat_free_ram_mb = request.free_ram_mb;
     let p2p_src_ip = p2p_source_ip(peer.ip(), &headers, &edge.config.trusted_proxies);
     let p2p_status = request.p2p.clone();
     let Identity {
@@ -221,11 +231,15 @@ pub(super) async fn heartbeat(
         // Publish the DB-confirmed release and the fresh offer together.
         capacities.lift_center_draining(&capacity_worker_id);
         if let Some(report) = capacity_report {
-            capacities.report(
+            capacities.report_for_worker(
                 &capacity_worker_id,
                 report,
                 capacity_kinds,
                 capacity_trusted,
+                central,
+                l1_draft,
+                probation_member,
+                Some(heartbeat_free_ram_mb),
                 now,
             );
         } else {

@@ -1,12 +1,14 @@
 use super::{
     lock, now_ms, CanaryDesk, CanaryStock, CheckerSlot, Lane, LaneCanaries, OsRandom, RandomSource,
-    Store, StoreError, TrustedChecker, LOG_TARGET, MAX_AGE_MS,
+    Store, StoreError, TrustedChecker, WorkerRecord, LOG_TARGET, MAX_AGE_MS,
 };
 use pmev_contract::pm_v1::LeanPayload;
 use pmev_scheduler::stealth_canary::{
     forge, CanaryStore, CheckVerdict, ConfirmedCanary, EdgeTask, ForgeError, TaskSnapshot,
 };
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Unused canaries kept per lane.
 const STOCK: usize = 16;
@@ -14,8 +16,99 @@ const STOCK: usize = 16;
 const FORGED_PER_ROUND: usize = 4;
 const VARIANTS_PER_ORIGIN: usize = 8;
 const ORIGINS: u32 = 64;
+const WAITING_MEMBERS: usize = 64;
+const NEED_TTL: Duration = Duration::from_secs(2 * 3600);
+
+/// Only a missed substitution on a real formal pick creates demand. These
+/// hints never reserve a sample, authorize a claim, or change the durable debt.
+/// Keep at most one per member, even across devices. No kernel work on claim.
+#[derive(Default)]
+pub(super) struct FormalNeeds(BTreeMap<String, VecDeque<Need>>);
+
+#[derive(Clone)]
+struct Need {
+    member: String,
+    worker: String,
+    memory_cap_mb: u32,
+    requested: Instant,
+    checked: bool,
+    cursor: Option<(i64, i64)>,
+}
+
+impl FormalNeeds {
+    fn record(&mut self, lane: &str, need: Need) {
+        let queue = self.0.entry(lane.to_owned()).or_default();
+        if let Some(existing) = queue
+            .iter_mut()
+            .find(|n| n.member.eq_ignore_ascii_case(&need.member))
+        {
+            *existing = Need {
+                checked: existing.checked,
+                cursor: existing.cursor,
+                ..need
+            };
+            return;
+        }
+        // On overflow reclaim a retry slot, never displace a member still
+        // waiting for a first look. A later missed pick can refresh the hint.
+        if queue.len() >= WAITING_MEMBERS {
+            let Some(retry) = queue
+                .iter()
+                .position(|n| n.checked || n.requested.elapsed() >= NEED_TTL)
+            else {
+                return;
+            };
+            queue.remove(retry);
+        }
+        queue.push_back(need);
+    }
+
+    fn next(&mut self, lane: &str) -> Option<Need> {
+        let queue = self.0.get_mut(lane)?;
+        queue.retain(|n| n.requested.elapsed() < NEED_TTL);
+        queue.front_mut()?.checked = true;
+        let need = queue.front()?.clone();
+        queue.rotate_left(1);
+        Some(need)
+    }
+
+    fn waiting(&self, lane: &str) -> Vec<(String, u32)> {
+        self.0
+            .get(lane)
+            .into_iter()
+            .flatten()
+            .map(|n| (n.worker.clone(), n.memory_cap_mb))
+            .collect()
+    }
+
+    fn advance(&mut self, lane: &str, need: &Need) {
+        if let Some(current) = self
+            .0
+            .get_mut(lane)
+            .into_iter()
+            .flatten()
+            .find(|n| n.member.eq_ignore_ascii_case(&need.member))
+        {
+            current.cursor = need.cursor;
+        }
+    }
+}
 
 impl CanaryDesk {
+    pub(super) fn need_formal_sample(&self, lane: &str, worker: &WorkerRecord, memory_cap_mb: u32) {
+        lock(&self.formal_needs).record(
+            lane,
+            Need {
+                member: worker.profile.member_id.clone(),
+                worker: worker.profile.worker_id.clone(),
+                memory_cap_mb,
+                requested: Instant::now(),
+                checked: false,
+                cursor: None,
+            },
+        );
+    }
+
     pub(super) fn restock_all(&self) {
         let snapshot: Vec<(String, CheckerSlot)> = lock(&self.entries)
             .iter()
@@ -27,6 +120,7 @@ impl CanaryDesk {
             if let Some(current) = entries.get_mut(environment) {
                 if Arc::ptr_eq(&current.slot, slot) {
                     current.fingerprint = fingerprint;
+                    self.publish_scope(&entries);
                 }
             }
         }
@@ -73,21 +167,62 @@ impl CanaryDesk {
             let id = record.canary_id.clone();
             let fresh = record.environment_fingerprint == fingerprint
                 && now_ms().saturating_sub(record.confirmed_at_ms) <= MAX_AGE_MS;
-            if fresh && ConfirmedCanary::from_record(record).is_some() {
+            if fresh
+                && ConfirmedCanary::from_record(record).is_some()
+                && self.store.formal_canary_source_present(&id)?
+            {
                 ready += 1;
             } else {
-                canaries.conclude(&id)?;
+                self.store.withdraw_unused_canary(&id, now_ms())?;
             }
         }
-        if ready >= STOCK {
-            return Ok(CanaryStock::Ready(ready as u64));
+        // Rotate even when this member has no eligible source. The periodic
+        // stock timer provides backoff; a miss never pokes the checker.
+        let need = lock(&self.formal_needs).next(&lane.id);
+        let mut batch = match need {
+            Some(mut need) => {
+                let batch = self.store.canary_origins_for_worker(
+                    &lane.id,
+                    &lane.capability,
+                    &lane.environment,
+                    ORIGINS,
+                    (&need.worker, need.memory_cap_mb),
+                    &mut need.cursor,
+                )?;
+                lock(&self.formal_needs).advance(&lane.id, &need);
+                batch
+            }
+            None => (Vec::new(), 0),
+        };
+        let mut supplement = ready < STOCK && !batch.0.is_empty();
+        if batch.0.is_empty() {
+            if ready >= STOCK {
+                return Ok(CanaryStock::Ready(ready as u64));
+            }
+            batch = self.store.canary_origin_batch(
+                &lane.id,
+                &lane.capability,
+                &lane.environment,
+                ORIGINS,
+            )?;
         }
-        let (mut origins, unreadable) = self.store.canary_origin_batch(
-            &lane.id,
-            &lane.capability,
-            &lane.environment,
-            ORIGINS,
-        )?;
+        let (mut origins, unreadable) = batch;
+        let replace = if ready >= STOCK {
+            let waiting = lock(&self.formal_needs).waiting(&lane.id);
+            let Some(unused) = self.store.formal_canary_to_rotate(
+                &lane.id,
+                &lane.capability,
+                &lane.environment,
+                &waiting,
+            )?
+            else {
+                // A concurrent claim emptied the stock and will wake us.
+                return Ok(CanaryStock::Depleted);
+            };
+            Some(unused)
+        } else {
+            None
+        };
         let mut empty = if !origins.is_empty() {
             CanaryStock::IneligibleOrigins
         } else if unreadable > 0 {
@@ -99,9 +234,31 @@ impl CanaryDesk {
         origins.retain(|origin| origin.required_modules.is_empty());
         let mut random = OsRandom::default();
         let mut checked = 0;
-        while checked < FORGED_PER_ROUND && ready < STOCK && !origins.is_empty() {
+        let mut tried = BTreeSet::new();
+        while checked < FORGED_PER_ROUND {
+            // A page of unsuitable targeted jobs must not block ordinary
+            // warm-up for everyone else. Share the same checker and stock caps.
+            if supplement && (origins.is_empty() || checked + 1 == FORGED_PER_ROUND) {
+                supplement = false;
+                origins = self.store.canary_origins(
+                    &lane.id,
+                    &lane.capability,
+                    &lane.environment,
+                    ORIGINS,
+                )?;
+                origins.retain(|origin| {
+                    origin.required_modules.is_empty()
+                        && !tried.contains(&origin.request.request_id)
+                });
+            }
+            if origins.is_empty() {
+                break;
+            }
             let index = (random.next_u64() % origins.len() as u64) as usize;
             let origin = snapshot(origins.swap_remove(index));
+            if supplement {
+                tried.insert(origin.task.request.request_id.clone());
+            }
             let mut fresh = FreshVariantChecker {
                 checker,
                 store: &self.store,
@@ -128,7 +285,14 @@ impl CanaryDesk {
                 break;
             }
             match forged {
-                Ok(canary) if canaries.insert(canary.record())? => ready += 1,
+                Ok(canary) if canaries.stock_formal(canary.record(), replace.as_deref())? => {
+                    if replace.is_none() {
+                        ready += 1;
+                    }
+                    if ready >= STOCK {
+                        break;
+                    }
+                }
                 Ok(_) => empty = CanaryStock::DuplicateOrRejected,
                 Err(ForgeError::NoneConfirmed { .. }) if fresh.duplicate => {
                     empty = CanaryStock::DuplicateOrRejected;

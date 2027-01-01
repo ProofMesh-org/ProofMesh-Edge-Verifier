@@ -136,14 +136,17 @@ impl TrustRecord {
         (from != to).then_some(Transition { from, to })
     }
 
+    /// Shared minimum for a probation exit. This check does not grant a role.
+    pub fn qualifies_for_active(&self) -> bool {
+        self.canary_passed >= ACTIVE_MIN_CANARIES && self.score() >= 0.8
+    }
+
     /// 一次最多变动一级，升降门限错开以免来回跳动。
     fn reassess(&mut self) -> Option<Transition> {
         let score = self.score();
         let checks = self.canary_passed.saturating_add(self.spot_audit_passed);
         let to = match self.state {
-            TrustState::Probation if self.canary_passed >= ACTIVE_MIN_CANARIES && score >= 0.8 => {
-                TrustState::Active
-            }
+            TrustState::Probation if self.qualifies_for_active() => TrustState::Active,
             TrustState::Active if score < 0.75 => TrustState::Probation,
             TrustState::Active if checks >= HIGH_TRUST_MIN_CHECKS && score >= 0.95 => {
                 TrustState::HighTrust

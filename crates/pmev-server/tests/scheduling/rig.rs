@@ -21,6 +21,8 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
         extension_packs: vec![],
     };
     let edge = EdgeConfig {
+        draft_probation: false,
+        draft_probation_percent: 100,
         r2: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         environments: BTreeMap::from([("env-v1".to_owned(), environment)]),

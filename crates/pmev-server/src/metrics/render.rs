@@ -8,6 +8,36 @@ impl Metrics {
     pub fn render(&self, out: &mut String) {
         for (name, kind, help, value) in [
             (
+                "pmev_edge_claims_queued_total",
+                "counter",
+                "Worker polls queued for dispatch.",
+                self.edge_claims_queued.get(),
+            ),
+            (
+                "pmev_draft_probes_assigned_total",
+                "counter",
+                "Internal draft probes leased.",
+                self.draft_probes_assigned.get(),
+            ),
+            (
+                "pmev_draft_probes_promoted_total",
+                "counter",
+                "Workers admitted to ordinary drafts only.",
+                self.draft_probes_promoted.get(),
+            ),
+            (
+                "pmev_draft_probes_blocked_total",
+                "counter",
+                "Workers blocked from drafts after a confirmed false pass.",
+                self.draft_probes_blocked.get(),
+            ),
+            (
+                "pmev_draft_probes_deferred_total",
+                "counter",
+                "Draft probes not issued after an inconclusive central check.",
+                self.draft_probes_deferred.get(),
+            ),
+            (
                 "pmev_scheduler_backfill_dispatches_total",
                 "counter",
                 "Worker leases issued within a reserved start horizon.",

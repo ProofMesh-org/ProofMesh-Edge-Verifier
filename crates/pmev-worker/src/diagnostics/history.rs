@@ -215,6 +215,7 @@ pub(super) fn describe(bytes: &[u8], now_ms: u64, files_found: bool, allow_wait:
     ];
     if !conflict && complete && age.is_some() && reason != "heartbeat_failed" {
         lines.push("这份记录表明程序曾收到中心回复。".into());
+        lines.push("心跳和本机能力无法确认考核进度、草稿或正式接单资格。".into());
     }
     if !conflict && ability == Ability::Draft {
         lines.push("如需正式验证，请核对证明导出工具和运行账号对工具目录的访问权限。".into());

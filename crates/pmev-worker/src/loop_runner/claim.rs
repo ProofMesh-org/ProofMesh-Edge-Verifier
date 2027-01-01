@@ -219,6 +219,9 @@ impl<E: JobEngine> Runner<'_, E> {
                         (cap >= offer.cap_mb).then_some(MemoryClass::Whole)
                     };
                     let slot = self.reserve_for_claim(cap, reservation);
+                    if let Some(hint) = permit.note(true) {
+                        log!("{hint}");
+                    }
                     return Some(Pending {
                         assigned,
                         slot,
@@ -227,6 +230,9 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
                 Ok(None) => {
                     drop(guard);
+                    if let Some(hint) = permit.note(false) {
+                        log!("{hint}");
+                    }
                     if !offer.split {
                         lock(&self.running).partial_claims = 0;
                     }
@@ -238,7 +244,11 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.note_quarantine(&error);
                     drop(guard);
                     let wait = self.wait_after(&error, backoff);
-                    log!("claim failed: {error}; retrying in {}s", wait.as_secs());
+                    log!(
+                        "claim failed: {error}; retrying in {}s{}",
+                        wait.as_secs(),
+                        super::onboarding::refusal_hint(&error)
+                    );
                     self.pause(wait);
                 }
             }

@@ -434,3 +434,42 @@ fn missing_trust_root_fails_closed_when_center_requires_minimum_version() {
         });
     });
 }
+
+#[test]
+fn onboarding_snapshot_explains_capacity_without_claiming_qualification() {
+    for (ready, drain, reason, hint) in [
+        (false, false, "no_capability", "验证环境尚未就绪"),
+        (true, true, "draining", "中心要求暂停"),
+        (true, false, "ok", "心跳无法确认考核进度"),
+    ] {
+        let center = Center::new();
+        center.with(|inner| inner.drain = drain);
+        let mut engine = FakeEngine::new(|_, _| passed());
+        if !ready {
+            engine.capabilities.clear();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let settings = Settings {
+            status_file: Some(path.clone()),
+            ..quick()
+        };
+        drive(&center, &engine, &FakeHost::default(), settings, |_| {
+            wait_until("first status", PATIENCE, || path.is_file());
+            // 在请求退出之前核对，停机期间的心跳可能已经改报排空。
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(status["capacity_reason"], reason);
+            let saved = status["onboarding_hint"].as_str().unwrap();
+            assert!(saved.starts_with("上次心跳时") && saved.ends_with("当前状态待确认。"));
+            assert!(saved.contains(hint));
+            assert!(!status.to_string().contains(TOKEN));
+            if ready && !drain {
+                center.wait("second claim after empty answer", |inner| {
+                    inner.claims.len() >= 2
+                });
+            }
+        });
+        center.with(|inner| assert_eq!(inner.claims.is_empty(), !ready || drain));
+    }
+}

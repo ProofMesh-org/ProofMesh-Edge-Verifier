@@ -74,6 +74,8 @@ pub struct HostStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorker {
     pub record: WorkerRecord,
+    /// Effective member restriction, even for offline workers without an offer.
+    pub draft_blocked: bool,
     /// All active leases, including canary and DAG work that stays out of the
     /// public busy-slot total but still consumes a node slot.
     pub active_lease_count: u64,
@@ -84,6 +86,17 @@ pub struct HostWorker {
 pub struct HostCapacityWorker {
     pub worker_id: String,
     pub member_id: String,
+    pub trust_state: TrustState,
+    pub custody_failed: u32,
+    pub spot_audit_failed: u32,
+    pub draft_progress: crate::DraftProgress,
+    pub pending_draft_probe: bool,
+    /// At least one pending certificate or recent negative event. The
+    /// server must apply the actual member limits, including donor caps.
+    pub check_formal_limits: bool,
+    pub memory_tier: MemoryTier,
+    pub total_ram_mb: u32,
+    pub sandbox_cap_ram_mb: u32,
     pub cpu_logical_cores: u16,
     pub active_lease_count: u64,
     pub active_jobs: u64,

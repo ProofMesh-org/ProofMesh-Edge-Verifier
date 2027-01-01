@@ -1,5 +1,7 @@
 //! Claim eligibility, member limits and long polling for an offer.
 
+mod admission;
+
 use super::assign::{memory_cap_mb, MIN_MEMORY_CAP_MB};
 use super::dispatch::Demand;
 use super::prepare::Prepared;
@@ -8,7 +10,7 @@ use super::{blocking, Caller, Edge, EdgeError, Identity, Shared, LOG_TARGET, TRO
 use crate::http_util::stopped;
 use crate::metrics::FormalLimit;
 use crate::now_ms;
-use crate::scheduling::{fault_rate_exceeded, FAULT_WINDOW_MS};
+use admission::{Admission, Limits, Phase};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -16,10 +18,10 @@ use axum::response::Response;
 use pmev_contract::edge_v2::{
     ClaimRequest, MemoryClass, TrustState, ACCEPT_KPROOF_ENCODINGS_VALUE,
     HEADER_ACCEPT_KPROOF_ENCODING, HEADER_KPROOF_UPLOAD, HEADER_MEMORY_CLASS, HEADER_PRIVATE_PACKS,
-    KPROOF_UPLOAD_R2_PUT_V1, PRIVATE_PACKS_R2_GET_V1,
+    HEARTBEAT_INTERVAL_SECS, KPROOF_UPLOAD_R2_PUT_V1, PRIVATE_PACKS_R2_GET_V1,
 };
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use pmev_store::{ClaimFilter, StoreError};
+use pmev_store::{ClaimFilter, Store, StoreError};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -85,6 +87,16 @@ const MAX_ACTIVE_LEASES: u16 = 16;
 /// A role checked this recently is good enough to hand out a job.
 const DISPATCH_IDENTITY_AGE: Duration = Duration::from_secs(2);
 
+/// Use the same durable limits for a non-central member in host capacity
+/// statistics, including immediately after the center restarts.
+pub(crate) fn formal_limited(
+    store: &Store,
+    member_id: &str,
+    slots: u32,
+) -> Result<bool, StoreError> {
+    Ok(Limits::read(store, member_id, false, slots)?.limited())
+}
+
 pub(super) async fn claim(
     State(edge): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -95,102 +107,30 @@ pub(super) async fn claim(
     let request: ClaimRequest = edge
         .receive(&caller, body, |m: &ClaimRequest| &m.worker_id)
         .await?;
+    let poll = edge.dispatcher.begin_poll(&request.worker_id);
     if caller.identity.trusted {
         edge.metrics
             .node_toolchains(&caller.identity.worker_id, Some(&request.toolchains));
     }
     let started = Instant::now();
     let until = started + Duration::from_secs(u64::from(request.wait_secs.max(1)));
-    let (store, worker_id) = (edge.store.clone(), caller.identity.worker_id.clone());
-    let capacity_reports = edge.metrics.capacity_reports();
-    let member_id = caller.identity.member_id.clone();
     let central = edge.is_central(&caller.identity);
-    let (record, active, invalid, pending_certs, pending_certs_cap, faulty, slots) =
-        blocking(&edge.reads, move || {
-            let now = now_ms();
-            let record = store.worker(&worker_id)?.ok_or(StoreError::UnknownWorker)?;
-            let (capacity, blocked) = capacity_reports.for_claim(&worker_id, now);
-            let since = now.saturating_sub(INVALID_CERTIFICATE_WINDOW_MS);
-            let invalid = store.invalid_certificates(&member_id, since)?;
-            let pending_certs = store.pending_certificates(&member_id)?;
-            let since = now.saturating_sub(FAULT_WINDOW_MS);
-            // Wave 12 RT-1: pass `min_faults = 1` (0 extra SQL on the 99% clean path where
-            // `total_faults == 0`; indexed ~5.8 us covering scan only when `faults >= 1`) so
-            // ANY recent countable fault immediately revokes W8 adaptive `cap > 4` expansion
-            // without triggering D33 below `MIN_FAULTS = 5`.
-            let fault_status = store.member_fault_status(&member_id, since, 1)?;
-            let faulty = fault_status.unconfirmed_timeouts >= MAX_UNCONFIRMED_TIMEOUTS
-                || fault_status
-                    .faults
-                    .is_some_and(|recent| fault_rate_exceeded(recent.runs, recent.faults));
-            let has_recent_faults = fault_status.faults.is_some_and(|recent| recent.faults > 0);
-            let active = store.active_leases(&worker_id, now)?;
-            let cpu_slots = u32::from(record.profile.cpu_logical_cores.clamp(1, MAX_ACTIVE_LEASES));
-            let slots = if blocked {
-                0
-            } else {
-                capacity.map_or(cpu_slots, |capacity| {
-                    let effective = cpu_slots.min(u32::from(capacity.report.effective_slots));
-                    // The worker report is a snapshot. Discount leases acquired
-                    // after that snapshot, then use the remaining reported offer
-                    // as the center-side safety ceiling. This prevents a paused,
-                    // draining, or memory-starved worker from receiving a new
-                    // lease while retaining the independent CPU ceiling.
-                    let newly_active =
-                        u64::from(active).saturating_sub(u64::from(capacity.report.active_slots));
-                    let available = if capacity.report.capacity_reason != "ok" {
-                        0
-                    } else {
-                        u64::from(capacity.report.available_slots).saturating_sub(newly_active)
-                    };
-                    effective.min(
-                        u64::from(active)
-                            .saturating_add(available)
-                            .min(u64::from(u32::MAX)) as u32,
-                    )
-                })
-            };
-            let in_slow_or_cooldown =
-                invalid > 0 || faulty || fault_status.unconfirmed_timeouts > 0 || has_recent_faults;
-            // Zero-overhead fast path: 99%+ of claims have `pending_certs < 4` (or are
-            // central/small/cooldown) and run 0 extra SQLite queries. Only clean multi-slot
-            // untrusted donors reaching the base cap of 4 pay the indexed 24h check (<20 us).
-            let pending_certs_cap = if !central
-                && pending_certs >= BASE_MAX_PENDING_CERTS
-                && !in_slow_or_cooldown
-                && slots >= ADAPTIVE_MIN_SLOTS
-            {
-                let donor_since = now.saturating_sub(ADAPTIVE_DONOR_WINDOW_MS);
-                let invalid_24h = store.invalid_certificates(&member_id, donor_since)?;
-                let has_min_verified_24h = if invalid_24h == 0 {
-                    store.has_verified_accepted_certificates(
-                        &member_id,
-                        donor_since,
-                        ADAPTIVE_MIN_VERIFIED_ACCEPTED,
-                    )?
-                } else {
-                    false
-                };
-                pending_certificates_cap(
-                    slots,
-                    invalid_24h,
-                    has_min_verified_24h,
-                    in_slow_or_cooldown,
-                )
-            } else {
-                BASE_MAX_PENDING_CERTS
-            };
-            Ok((
-                record,
-                active,
-                invalid,
-                pending_certs,
-                pending_certs_cap,
-                faulty,
-                slots,
-            ))
-        })
-        .await?;
+    let admission = Admission::read(
+        &edge,
+        &caller.identity,
+        request.capabilities.contains(DRAFT_CAPABILITY),
+        Phase::Poll,
+    )
+    .await?;
+    let record = &admission.record;
+    let (active, slots) = (admission.active, admission.slots);
+    let Limits {
+        invalid,
+        invalid_limit,
+        pending_limit,
+        pending_certs_cap,
+        fault_limit,
+    } = admission.limits;
     if record.trust_state == TrustState::Quarantined {
         edge.p2p.remove(&caller.identity.worker_id);
         return Err(EdgeError::QUARANTINED);
@@ -202,9 +142,6 @@ pub(super) async fn claim(
             "central member exceeded invalid certificate threshold; keeping formal claims enabled"
         );
     }
-    let invalid_limit = !central && invalid >= MAX_INVALID_CERTIFICATES;
-    let pending_limit = !central && pending_certs >= pending_certs_cap;
-    let fault_limit = !central && faulty;
     let eligible = caller.identity.trusted && !invalid_limit && !fault_limit;
     let formal = eligible && !pending_limit;
     let limits = [
@@ -230,7 +167,7 @@ pub(super) async fn claim(
             tracing::warn!(target: LOG_TARGET, %member_id, ?reason, "a member gets no formal jobs for a while");
         }
     }
-    let profile = record.profile;
+    let profile = &record.profile;
     if profile.memory_tier != request.memory_tier {
         // The next heartbeat brings the new profile.
         return Err(EdgeError::busy(5));
@@ -240,7 +177,7 @@ pub(super) async fn claim(
     let idle_cap_mb = profile
         .sandbox_cap_ram_mb
         .min(profile.memory_tier.sandbox_ram_mb());
-    let memory_cap_mb = memory_cap_mb(&profile, request.free_ram_mb);
+    let memory_cap_mb = admission.memory_cap(request.free_ram_mb);
     // Capability negotiation only. Authentication and lane permissions still
     // apply even for workers that explicitly opt in.
     let private_packs = headers
@@ -257,12 +194,37 @@ pub(super) async fn claim(
     // the node idle for a full long poll if the queue contains only light work.
     let until = if memory_class == Some(MemoryClass::Whole) {
         until.min(Instant::now() + Duration::from_secs(1))
+    } else if admission.awaiting_report() {
+        // The first heartbeat negotiates the extension. Ask for a fresh
+        // claim after the next heartbeat, without polling the report cache.
+        until.min(started + Duration::from_secs(u64::from(HEARTBEAT_INTERVAL_SECS) + 1))
     } else {
         until
     };
-    let (filters, formal_lane) =
-        edge.filters(&caller, &request, formal, memory_cap_mb, private_packs);
-    let has_room = active < slots && memory_cap_mb >= MIN_MEMORY_CAP_MB;
+    let (mut filters, formal_lane) = edge.filters(
+        &caller,
+        &request,
+        formal,
+        memory_cap_mb,
+        private_packs,
+        &admission,
+    );
+    let probe = admission
+        .progress
+        .as_ref()
+        .filter(|_| admission.enrolled)
+        .and_then(|p| {
+            super::canary::draft::gate_drafts(
+                &mut filters,
+                admission.scope.as_deref(),
+                p,
+                record,
+                admission.idle(),
+            )
+        });
+    let has_room = active < slots
+        && memory_cap_mb >= MIN_MEMORY_CAP_MB
+        && (memory_class != Some(MemoryClass::Whole) || admission.idle());
     let recheck = has_room && eligible && pending_limit && formal_lane;
     let end_wait = || async {
         let mut shutdown = edge.shutdown.clone();
@@ -273,7 +235,7 @@ pub(super) async fn claim(
             () = edge.pending_slot(&caller.identity, pending_certs_cap, started, until), if recheck => {}
         }
     };
-    if !has_room || filters.is_empty() {
+    if !has_room || (filters.is_empty() && probe.is_none()) {
         // A formal-only poll at the cap has no place in the dispatch queue.
         end_wait().await;
         return Ok(no_content());
@@ -288,14 +250,24 @@ pub(super) async fn claim(
         active_leases: active,
         slots,
     });
-    while let Some(offer) = edge.dispatcher.wait(demand.clone(), end_wait()).await {
+    while let Some(offer) = edge
+        .dispatcher
+        .wait(
+            &poll,
+            &edge.metrics,
+            demand.clone(),
+            probe.clone(),
+            end_wait(),
+        )
+        .await
+    {
         // The wait may have been long. This applies to every job alike, so the check
         // reveals nothing about the job. An early return gives the lease back.
         let identity = edge
             .auth
             .verify_within(&caller.token, DISPATCH_IDENTITY_AGE)
             .await?;
-        if identity.trusted != caller.identity.trusted {
+        if identity != caller.identity || !poll.current() {
             return Ok(no_content());
         }
         let prepared = edge.prepare(&offer, profile.clone(), memory_cap_mb).await;
@@ -310,7 +282,21 @@ pub(super) async fn claim(
                 return Err(EdgeError::busy(TROUBLE_PAUSE_MS / 1000));
             }
             Ok(Prepared::Ready(assignment, grants)) => {
-                offer.keep();
+                // Preparing an assignment may itself take time. Check the
+                // actual lane and the latest heartbeat just before handoff.
+                let job = &offer.claimed.job;
+                let draft = job.request.capability == DRAFT_CAPABILITY;
+                let phase = if draft && job.schedule.canary_kind.is_some() {
+                    Phase::ProbeDelivery
+                } else {
+                    Phase::Delivery
+                };
+                let current = Admission::read(&edge, &identity, draft, phase).await?;
+                if !current.allows_delivery(&edge, &admission, &request, &demand, &offer.claimed)
+                    || !edge.dispatcher.deliver(&poll, offer)
+                {
+                    return Ok(no_content());
+                }
                 edge.metrics.r2_pack_grants.add(grants);
                 let mut response = answer(StatusCode::OK, assignment);
                 if edge.r2_uploads.is_some() && identity.trusted {
@@ -340,6 +326,7 @@ impl Edge {
         formal: bool,
         memory_cap_mb: u32,
         private_packs: bool,
+        admission: &Admission,
     ) -> (Vec<ClaimFilter>, bool) {
         let wanted = |name: &str| request.capabilities.contains(name);
         let mut formal_lane = false;
@@ -364,13 +351,16 @@ impl Edge {
             })
             .filter_map(|lane| {
                 let mut capabilities = Vec::new();
-                if wanted(&lane.capability) {
+                if !lane.kind.is_draft()
+                    && wanted(&lane.capability)
+                    && admission.allows_formal(self, lane)
+                {
                     formal_lane = true;
                     if formal {
                         capabilities.push(lane.capability.clone());
                     }
                 }
-                if lane.drafts && wanted(DRAFT_CAPABILITY) {
+                if lane.drafts && wanted(DRAFT_CAPABILITY) && admission.allows_draft(self, lane) {
                     capabilities.push(DRAFT_CAPABILITY.to_owned());
                 }
                 (!capabilities.is_empty()).then(|| ClaimFilter {

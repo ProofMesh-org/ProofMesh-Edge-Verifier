@@ -63,36 +63,38 @@ async fn draft_pilot_has_no_formal_origins_even_with_a_checker() {
     inventory(&rig, "no_formal_origins", 0).await;
 }
 
+fn seed_signed(rig: &Rig, sign: &ReceiptSigner, job: LeanPayload, worker: &str) {
+    rig.enqueue_as(job, JobSchedule::default());
+    let claimed = common::run_job(&rig.store, "L1", "lean4:l1", worker);
+    common::submit(
+        &rig.store,
+        &claimed,
+        WorkerReport::KproofUploaded {
+            sha256: sha(b"proof"),
+            size_bytes: 5,
+        },
+    );
+    let lease = &claimed.lease;
+    let receipt = Receipt::from_request_and_lease(
+        &claimed.job.request,
+        &lease.execution_lease(),
+        Outcome::Passed,
+        None,
+        true,
+        None,
+    );
+    let verdict = Verdict::Signed(sign.sign(&receipt).unwrap());
+    rig.store
+        .complete(&lease.lease_ref(), &lease.worker_id, verdict, now_ms())
+        .unwrap();
+}
+
 #[tokio::test]
 async fn unforgeable_signed_jobs_do_not_hide_an_eligible_origin() {
     let rig = rig().await;
     common::register(&rig.store, "seed");
     let sign = signer(&rig.dir);
-    let seed = |job| {
-        rig.enqueue_as(job, JobSchedule::default());
-        let claimed = common::run_job(&rig.store, "L1", "lean4:l1", "seed");
-        common::submit(
-            &rig.store,
-            &claimed,
-            WorkerReport::KproofUploaded {
-                sha256: sha(b"proof"),
-                size_bytes: 5,
-            },
-        );
-        let lease = &claimed.lease;
-        let receipt = Receipt::from_request_and_lease(
-            &claimed.job.request,
-            &lease.execution_lease(),
-            Outcome::Passed,
-            None,
-            true,
-            None,
-        );
-        let verdict = Verdict::Signed(sign.sign(&receipt).unwrap());
-        rig.store
-            .complete(&lease.lease_ref(), &lease.worker_id, verdict, now_ms())
-            .unwrap();
-    };
+    let seed = |job| seed_signed(&rig, &sign, job, "seed");
     for number in 0..6 {
         let mut job = real_job(number);
         job.request.request_id = format!("opaque-{number}");
@@ -104,6 +106,159 @@ async fn unforgeable_signed_jobs_do_not_hide_an_eligible_origin() {
     seed(real_job(0xab));
     rig.canaries.attach(ENVIRONMENT, Box::new(Kernel));
     inventory(&rig, "ready", 1).await;
+}
+
+fn distinct_job(number: u8) -> LeanPayload {
+    let mut job = real_job(number);
+    let name = format!("Demo.example{number}");
+    job.source = job.source.replace("Demo.ok", &name);
+    job.signatures[0] = job.signatures[0].replace("Demo.ok", &name);
+    job.request.content_sha256 = sha(job.source.as_bytes());
+    job
+}
+
+struct DistinctKernel;
+
+impl TrustedChecker for DistinctKernel {
+    fn environment_fingerprint(&self) -> String {
+        "distinct-snapshot".into()
+    }
+
+    fn check(&mut self, task: &EdgeTask) -> CheckVerdict {
+        let number = task
+            .request
+            .work_id
+            .strip_prefix("work-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        if task.source == distinct_job(number).source {
+            CheckVerdict::Accepted
+        } else {
+            CheckVerdict::Rejected {
+                errors: vec!["type mismatch".into()],
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unforgeable_member_origins_leave_budget_to_warm_the_lane() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let sign = signer(&rig.dir);
+    common::register(&rig.store, "1");
+    common::register(&rig.store, "other");
+    let mut anonymous = distinct_job(80);
+    anonymous.submitter_member_id = None;
+    seed_signed(&rig, &sign, anonymous, "other");
+    rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+    inventory(&rig, "no_formal_origins", 0).await;
+    rig.enqueue_as(distinct_job(81), JobSchedule::default());
+    assert!(!rig.behind(&node.begin().await).1);
+
+    // The waiting member saw 82. It cannot use 83 either because its ID
+    // cannot be imitated. Another member can still use a sample from 82.
+    seed_signed(&rig, &sign, distinct_job(82), "1");
+    let mut opaque = distinct_job(83);
+    opaque.request.request_id = "opaque-83".into();
+    seed_signed(&rig, &sign, opaque, "other");
+    rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+    inventory(&rig, "ready", 1).await;
+    let other = rig.node(2).await;
+    rig.enqueue_as(distinct_job(84), JobSchedule::default());
+    let (sample, canary) = rig.behind(&other.begin().await);
+    assert!(canary);
+    assert_eq!(
+        rig.store
+            .job("L1", &sample)
+            .unwrap()
+            .unwrap()
+            .request
+            .work_id,
+        "work-82"
+    );
+}
+
+#[tokio::test]
+async fn a_full_lane_of_seen_work_makes_room_for_an_independent_sample() {
+    let rig = rig().await;
+    let node = rig.node(1).await;
+    let sign = signer(&rig.dir);
+    // The same member performed all the signed jobs, on another device.
+    common::register(&rig.store, "1");
+    for number in 1..=64 {
+        seed_signed(&rig, &sign, distinct_job(number), "1");
+    }
+    let ready = || {
+        rig.store
+            .ready_canaries("L1", "lean4:l1", ENVIRONMENT, 64)
+            .unwrap()
+    };
+    for _ in 0..20 {
+        rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+        rig.eventually("finished a stock round", |rig| {
+            rig.rendered()
+                .contains(r#"pmev_canary_stock_status{lane="L1",reason="ready"} 1"#)
+        })
+        .await;
+        if ready().len() == 16 {
+            break;
+        }
+    }
+    let original = ready();
+    assert_eq!(original.len(), 16);
+    let real = distinct_job(90);
+    let request = real.request.request_id.clone();
+    rig.enqueue_as(real, JobSchedule::default());
+    assert_eq!(rig.behind(&node.begin().await), (request, false));
+    let worker = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert!(worker.canary_due && worker.canary_passed == 0);
+    rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+    inventory(&rig, "ready", 16).await;
+    assert_eq!(ready(), original, "no independent source, no withdrawal");
+
+    common::register(&rig.store, "independent");
+    seed_signed(&rig, &sign, distinct_job(91), "independent");
+    // The next 64 independent signatures are real but have unsupported IDs.
+    for number in 100..164 {
+        let mut opaque = distinct_job(number);
+        opaque.request.request_id = format!("opaque-{number}");
+        seed_signed(&rig, &sign, opaque, "independent");
+    }
+    // Advance a background round at a time with the same checker. The first
+    // page must leave all 16 intact, then the cursor must reach work-91 even
+    // under new arrivals. No trust edit, fake assignment or expiry is needed.
+    rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+    inventory(&rig, "ready", 16).await;
+    assert_eq!(ready(), original);
+    let mut late = distinct_job(164);
+    late.request.request_id = "opaque-late".into();
+    seed_signed(&rig, &sign, late, "independent");
+    rig.canaries.attach(ENVIRONMENT, Box::new(DistinctKernel));
+    inventory(&rig, "ready", 16).await;
+    let next = ready();
+    assert_eq!(next.len(), 16);
+    assert_eq!(next[1..], original[..15]);
+    let next_real = distinct_job(92);
+    let pending = next_real.request.request_id.clone();
+    rig.enqueue_as(next_real, JobSchedule::default());
+    let lease = node.begin().await;
+    assert_eq!(rig.behind(&lease), (next[0].request_id.clone(), true));
+    let sample = rig.store.job("L1", &next[0].request_id).unwrap().unwrap();
+    assert_eq!(sample.request.work_id, "work-91");
+    assert_eq!(rig.state(&pending), InternalJobState::Queued);
+    assert_eq!(
+        node.submit(&lease, failed("error: type mismatch"), &[])
+            .await
+            .0,
+        200
+    );
+    rig.eventually("formal canary judged", |rig| {
+        rig.metrics.canaries_caught.get() == 1
+    })
+    .await;
+    assert_eq!(rig.behind(&node.begin().await), (pending, false));
 }
 
 struct CountVariants(Arc<AtomicUsize>);

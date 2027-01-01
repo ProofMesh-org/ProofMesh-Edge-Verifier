@@ -1,9 +1,9 @@
 use super::{worker_record, HostCapacityWorker, HostStats, HostWorker, WORKER_COLUMNS};
 use crate::{
-    convert::{int, small, uint},
+    convert::{int, parse_enum, small, uint},
     dag_repo::DAG_MODULE_CAPABILITY,
     db::Store,
-    error::Result,
+    error::{Result, StoreError},
     job_repo::LaneStats,
 };
 use rusqlite::params;
@@ -102,13 +102,55 @@ impl Store {
             while let Some(r) = rows.next()? {
                 stats.workers.push(HostWorker {
                     record: worker_record(r)?,
+                    draft_blocked: false,
                     active_lease_count: uint(r.get("active_lease_count")?),
                     active_jobs: uint(r.get("active_jobs")?),
                 });
             }
+            // One batch covers all online workers and the bounded detail
+            // sample, which is ordered newest first and may include offline
+            // siblings. The source of a member block has no age cutoff.
+            let progress_since = stats.workers.last().map_or(online_since_ms, |w| {
+                online_since_ms.min(w.record.last_seen_at_ms)
+            });
+            let mut progress = crate::DraftProgress::load_recent(conn, int(progress_since)?)?;
+            for worker in &mut stats.workers {
+                worker.draft_blocked = progress
+                    .get(&worker.record.profile.worker_id)
+                    .is_some_and(|p| p.blocked);
+            }
             let mut stmt = conn.prepare_cached(&format!(
                 "WITH pool AS ({HOST_WORKER_LOAD})
                  SELECT w.worker_id, w.member_id, w.cpu_logical_cores, pool.active_lease_count,
+                        w.trust_state, w.custody_failed, w.spot_audit_failed,
+                        w.memory_tier, w.total_ram_mb, w.sandbox_cap_ram_mb,
+                        EXISTS (
+                            SELECT 1 FROM job_leases l INDEXED BY idx_leases_worker_active
+                            JOIN jobs j USING (job_id)
+                            WHERE l.worker_id = w.worker_id AND l.released_at_ms IS NULL
+                              AND l.lease_state IN ('claimed','started','submitted')
+                              AND j.canary_kind = 'draft_probe'
+                        ) AS pending_draft_probe,
+                        (EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.released_at_ms IS NULL AND l.lease_state = 'submitted'
+                              AND l.kproof_sha256 IS NOT NULL
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.evidence_rejected_at_ms >= ?7
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.hoarded AND l.released_at_ms >= ?7
+                         ) OR EXISTS (
+                            SELECT 1 FROM job_leases l
+                            WHERE l.member_id = w.member_id COLLATE NOCASE
+                              AND l.fault = 1 AND l.started_at_ms >= ?7
+                              AND l.reported_failure_class IS NOT 'resource_limit'
+                              AND l.ip_prefix_16 <> 'center'
+                         )) AS check_formal_limits,
                         pool.active_jobs, pool.ready, pool.owned
                  FROM pool JOIN workers w ON w.rowid = pool.worker_rowid
                  WHERE pool.seen_at >= ?6
@@ -120,12 +162,25 @@ impl Store {
                 DAG_MODULE_CAPABILITY,
                 idle_lane,
                 since,
-                online
+                online,
+                // A superset of both one-hour claim limit windows.
+                int(now_ms.saturating_sub(86_400_000))?
             ])?;
             while let Some(r) = rows.next()? {
+                let worker_id: String = r.get("worker_id")?;
                 stats.capacity_workers.push(HostCapacityWorker {
-                    worker_id: r.get("worker_id")?,
+                    draft_progress: progress.remove(&worker_id).unwrap_or_default(),
+                    pending_draft_probe: r.get("pending_draft_probe")?,
+                    check_formal_limits: r.get("check_formal_limits")?,
+                    worker_id,
                     member_id: r.get("member_id")?,
+                    trust_state: parse_enum(r.get("trust_state")?)?,
+                    custody_failed: small(r.get("custody_failed")?),
+                    spot_audit_failed: small(r.get("spot_audit_failed")?),
+                    memory_tier: super::MemoryTier::try_from(r.get::<_, u8>("memory_tier")?)
+                        .map_err(|_| StoreError::BadRecord("invalid memory tier".into()))?,
+                    total_ram_mb: small(r.get("total_ram_mb")?),
+                    sandbox_cap_ram_mb: small(r.get("sandbox_cap_ram_mb")?),
                     cpu_logical_cores: u16::try_from(small(r.get("cpu_logical_cores")?))
                         .unwrap_or(u16::MAX),
                     active_lease_count: uint(r.get("active_lease_count")?),
@@ -136,5 +191,44 @@ impl Store {
             }
             Ok(stats)
         })
+    }
+}
+
+#[cfg(test)]
+mod member_block {
+    use crate::{canary_repo::ensure_draft_storage, db::Durability, Store};
+
+    #[test]
+    fn old_block_covers_offline_details_and_online_capacity_without_local_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        store
+            .write(Durability::Full, |conn, _| {
+                ensure_draft_storage(conn)?;
+                conn.execute_batch(
+                    "INSERT INTO workers(worker_id, member_id, memory_tier, total_ram_mb,
+                         sandbox_cap_ram_mb, zram_cap_mb, cpu_logical_cores, nat_type,
+                         uplink_kbps, isp_region_tag, last_seen_at_ms) VALUES
+                     ('old', 'Member', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 1),
+                     ('offline', 'MEMBER', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 20),
+                     ('other', 'other', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 31),
+                     ('online', 'member', 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', 32);
+                     INSERT INTO draft_restrictions VALUES ('old', 1, NULL, 1, 0, 0, 0, 0, 0, 0, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = |limit| store.host_stats("L1", "L1", 40, 20, 30, limit).unwrap();
+        let mut stats = snapshot(3);
+        assert_eq!(stats.workers.len(), 3);
+        assert!(stats.workers[0].draft_blocked);
+        assert!(!stats.workers[1].draft_blocked);
+        assert_eq!(stats.workers[2].record.profile.worker_id, "offline");
+        assert!(stats.workers[2].draft_blocked);
+        assert_eq!(stats.capacity_workers.len(), 2);
+        assert!(stats.capacity_workers[0].draft_progress.blocked);
+        assert!(!stats.capacity_workers[1].draft_progress.blocked);
+        stats.workers.clear();
+        assert_eq!(snapshot(0), stats);
     }
 }
