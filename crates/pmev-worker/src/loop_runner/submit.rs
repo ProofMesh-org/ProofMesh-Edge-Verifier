@@ -1,10 +1,11 @@
 //! 结果提交、分块续传和 R2 上传。
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::FailureClass;
@@ -14,6 +15,44 @@ use crate::client::{CallError, ChunkSession, EncodedSubmission, QueuedFaultGuard
 
 const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too large";
 const UPLOAD_STOPPED: &str = "the worker shut down before the certificate was uploaded";
+
+/// 只描述本轮交卷的反馈，不据此推断此前是否已入账或证明是否通过。
+#[derive(Debug, PartialEq, Eq)]
+enum SubmitOutcome {
+    Reply,
+    Refused,
+    Unconfirmed,
+}
+
+impl SubmitOutcome {
+    fn for_error(error: &CallError) -> Self {
+        use EdgeErrorCode::*;
+        // 200 异版也会解码成 UnsupportedVersion，裸 401 也会产生 Unauthorized。
+        match error {
+            CallError::Edge(
+                InvalidRequest | WorkerQuarantined | StaleLease | NotStarted | IncompleteUpload
+                | PayloadTooLarge,
+            ) => Self::Refused,
+            _ => Self::Unconfirmed,
+        }
+    }
+}
+
+/// 这些类别仅帮助读日志。未知文本不原样输出，也不据此决定是否重发。
+fn retry_kind(error: &CallError) -> &'static str {
+    let CallError::Transient { reason, .. } = error else {
+        return "unknown";
+    };
+    match reason.as_str() {
+        "timed out" => "timeout",
+        "host not found" => "dns",
+        "upload aborted" => "aborted",
+        r if r.starts_with("server answered ") => "http",
+        r if r.starts_with("reading reply: ") => "reply_body",
+        r if r.starts_with("network error: ") => "io",
+        _ => "unknown",
+    }
+}
 
 /// 要分块发送的凭证。
 pub(super) struct ChunkedUpload {
@@ -201,7 +240,7 @@ impl<E: JobEngine> Runner<'_, E> {
                 });
             }
             let refused = self.submit_encoded(lease, control, &encoded);
-            // 被拒说明这次提交没有记录，可以换成别的内容。
+            // 仅在下列明确错误下补块或改交故障。
             let Some(code) = refused else { return };
             let certificate = matches!(*submission.result, EdgeResult::KproofUploaded(_));
             let (class, detail) = match (code, &mut chunks) {
@@ -231,13 +270,19 @@ impl<E: JobEngine> Runner<'_, E> {
         }
     }
 
-    /// 返回服务端明确拒绝时的错误码；送达或放弃时返回 `None`。
+    /// 返回客户端解析出的 Edge 错误码，其他情况返回 `None`。
     fn submit_encoded(
         &self,
         lease: &LeaseRef,
         control: &JobControl,
         encoded: &EncodedSubmission,
     ) -> Option<EdgeErrorCode> {
+        // 每份编码独立计时，含退避。调用耗时含排队，调用次数不代表实际发包数。
+        static NEXT_SUBMIT: AtomicUsize = AtomicUsize::new(1);
+        let seq = NEXT_SUBMIT.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let mut attempts = 0_u64;
+        let mut calls = Duration::ZERO;
         let mut backoff = self.backoff();
         let mut encoded = encoded.clone();
         encoded.compile_header = control
@@ -245,12 +290,16 @@ impl<E: JobEngine> Runner<'_, E> {
             .get()
             .and_then(|s| serde_json::to_string(s).ok());
         let give_up = || self.submission_over(control);
-        loop {
+        let (outcome, code) = 'submit: loop {
             if give_up() {
-                return None;
+                break (SubmitOutcome::Unconfirmed, None);
             }
+            attempts += 1;
             let began = crate::timing::begin();
+            let call = Instant::now();
             let result = self.client.submit(&encoded, &give_up);
+            let took = call.elapsed();
+            calls += took;
             crate::timing::emit(
                 "submit",
                 Some(&lease.lease_id),
@@ -260,29 +309,54 @@ impl<E: JobEngine> Runner<'_, E> {
             );
             match result {
                 Ok(reply) => {
-                    log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
-                    return None;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "pmev-worker: {}: submitted: {:?}",
+                        lease.lease_id,
+                        reply.disposition
+                    );
+                    if attempts == 1 {
+                        return None;
+                    }
+                    break (SubmitOutcome::Reply, None);
                 }
                 Err(error) if error.is_transient() => {
-                    log!("{}: submit failed: {error}", lease.lease_id);
-                    let until = Instant::now() + backoff.after(&error);
+                    let wait = backoff.after(&error);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "pmev-worker: submit failed: seq={seq} 第 {attempts} 次交卷未确认，若仍可提交，预计等 {} 毫秒后原样重试。kind={} call_ms={}",
+                        wait.as_millis(), retry_kind(&error), took.as_millis()
+                    );
+                    let until = Instant::now() + wait;
                     while Instant::now() < until {
                         if give_up() {
-                            log!("{}: gave up submitting", lease.lease_id);
-                            return None;
+                            break 'submit (SubmitOutcome::Unconfirmed, None);
                         }
                         thread::sleep(TICK);
                     }
                 }
                 Err(error) => {
-                    log!("{}: result refused: {error}", lease.lease_id);
-                    return match error {
+                    let outcome = SubmitOutcome::for_error(&error);
+                    let code = match error {
                         CallError::Edge(code) => Some(code),
                         _ => None,
                     };
+                    break (outcome, code);
                 }
             }
-        }
+        };
+        let (name, hint) = match outcome {
+            SubmitOutcome::Reply => ("reply", "中心已回复本次交卷的处理状态。"),
+            SubmitOutcome::Refused => ("refused", "最后一次交卷请求收到了拒收码。"),
+            SubmitOutcome::Unconfirmed => ("unconfirmed", "已停止本轮交卷，结果未确认。"),
+        };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "pmev-worker: submit_recovery outcome={name} attempts={attempts} elapsed_ms={} call_ms={} seq={seq} {hint}",
+            started.elapsed().as_millis(),
+            calls.as_millis()
+        );
+        code
     }
 
     fn submission_over(&self, control: &JobControl) -> bool {
@@ -442,6 +516,59 @@ impl<E: JobEngine> Runner<'_, E> {
             while Instant::now() < until && !halt() {
                 thread::sleep(TICK);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_diagnostics_emit_categories_only() {
+        for (reason, expected) in [
+            ("timed out", "timeout"),
+            ("reading reply: private details", "reply_body"),
+            ("server answered 503", "http"),
+            ("network error: private details", "io"),
+            ("private details", "unknown"),
+        ] {
+            let error = CallError::Transient {
+                reason: reason.into(),
+                retry_after: None,
+            };
+            assert_eq!(retry_kind(&error), expected);
+        }
+    }
+
+    #[test]
+    fn ambiguous_submit_errors_do_not_confirm_refusal() {
+        for error in [
+            CallError::Edge(EdgeErrorCode::UnsupportedVersion),
+            CallError::Edge(EdgeErrorCode::Unauthorized),
+            CallError::Edge(EdgeErrorCode::AlreadyStarted),
+            CallError::Protocol("unexpected reply".into()),
+            CallError::Transient {
+                reason: "upload aborted".into(),
+                retry_after: None,
+            },
+        ] {
+            assert_eq!(SubmitOutcome::for_error(&error), SubmitOutcome::Unconfirmed);
+        }
+    }
+
+    #[test]
+    fn explicit_submit_errors_refuse_the_last_request() {
+        use EdgeErrorCode::*;
+        for code in [
+            NotStarted,
+            StaleLease,
+            IncompleteUpload,
+            InvalidRequest,
+            PayloadTooLarge,
+        ] {
+            let error = CallError::Edge(code);
+            assert_eq!(SubmitOutcome::for_error(&error), SubmitOutcome::Refused);
         }
     }
 }

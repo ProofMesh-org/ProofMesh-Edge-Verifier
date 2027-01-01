@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -154,6 +155,57 @@ class EdgeHealthTest(unittest.TestCase):
         host, sample = health.parse_stats('{"online_workers":4,"workers":[{"status":"ONLINE"}]}')
         self.assertIsNone(sample["idle"])
         self.assertIsNone(host["draft_workers"])
+
+    def test_probing_explanation_is_visible_without_changing_counts_or_alerts(self):
+        # A saved PROBING row can still have a formal probation slot.
+        worker = {
+            "status": "PROBING", "last_seen": 1600000000, "active_jobs": 0,
+            "formal_probation": True, "available_probation_slots": 1, "capacity_reason": "ok",
+        }
+        metrics = self.write("metrics", 'pmev_workers_online{tier="1",trust="probation"} 2\n')
+        for name, stats, probing, partial in [
+            ("metrics", None, None, None),
+            ("legacy", {"total_workers": 2}, None, None),
+            ("empty", {"total_workers": 0, "workers": []}, 0, False),
+            ("clipped", {"total_workers": 2, "workers": []}, 0, True),
+            ("formal", {"total_workers": 2, "workers": [worker]}, 1, True),
+        ]:
+            with self.subTest(source=name):
+                args = ["--metrics", metrics] if stats is None else [
+                    "--stats", self.write(name + ".json", json.dumps(stats))
+                ]
+                output = self.root / (name + ".html")
+                text = self.invoke(*args, "--html", output)
+                html = output.read_text("utf-8")
+                self.assertNotRegex(text, r"(?m)^!")
+                self.assertNotIn('class="warning"', html)
+                shown = "n/a" if probing is None else str(probing)
+                for view in (text, re.sub(r"<[^>]+>", " ", html)):
+                    self.assertRegex(view, rf"\bPROBING(?:=|\s+){shown}\b")
+                    # The counter label alone is not an explanation.
+                    self.assertGreaterEqual(view.count("PROBING"), 2)
+                    words = view.lower()
+                    self.assertRegex(words, r"\bprobation\w*\b")
+                    # The unrelated "Stale roots" gauge must not satisfy this check.
+                    self.assertRegex(words, r"\b(stale|outdated|old)\b(?! roots)")
+                    self.assertRegex(words, r"\b(fresh|resample|refresh|again)\b")
+                    self.assertIn("heartbeat", words)
+                    self.assertIn("cannot tell", words)
+                    for concept in ("offline", "retested", "formal jobs"):
+                        self.assertIn(concept, words)
+
+                raw = self.invoke(*args, "--json")
+                self.assertNotIn("PROBING", raw)
+                report = json.loads(raw)
+                self.assertEqual(set(report), {
+                    "generated_utc", "source", "lane", "host", "sample", "admin", "delta", "reset_detected",
+                })
+                self.assertEqual(list(health.alerts(report)), [])
+                if probing is None:
+                    self.assertEqual(report["sample"], {})
+                else:
+                    self.assertEqual(report["sample"]["probing"], probing)
+                    self.assertIs(report["sample"]["truncated"], partial)
 
     def test_no_identifiers_raw_reasons_or_arbitrary_version_text(self):
         payload = 'pmt_secret</dd><script>alert(1)</script>'
