@@ -116,10 +116,16 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         .unwrap();
     assert_eq!(l1.enqueue(&payload("job")).await.0, 200);
     run_job(store, "L1", "lean4:l1", "busy");
-    let now = now_ms();
+    // Keep the 1 ms cutoff exact for store snapshots, but give the live HTTP
+    // clock room to step back while the synthetic pool is being populated.
+    let now = now_ms().saturating_sub(5_000);
     store.touch_worker("busy", now - 60_000).unwrap();
     register(store, "outside");
     store.touch_worker("outside", now - 86_400_001).unwrap();
+    let at_cutoff = store
+        .host_stats("L1", "L1", now - 1, now - 86_400_001, now - 120_001, 2_000)
+        .unwrap();
+    assert_eq!(at_cutoff.total_workers, 2);
 
     // Bulk-load the synthetic pool in the test database. Each group of five
     // has two ready workers, one probing, one quarantined and one offline.
@@ -161,6 +167,7 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         let snapshot = store
             .host_stats("L1", "L1", now, now - 86_400_000, now - 120_000, 2_000)
             .unwrap();
+        assert_eq!(snapshot.total_workers, size as u64);
         assert_eq!(snapshot.workers.len(), size.min(2_000));
         if size == 10_000 {
             assert!(snapshot

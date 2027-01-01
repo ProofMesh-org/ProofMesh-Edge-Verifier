@@ -12,6 +12,163 @@ async fn fill_pending_certificates(rig: &Rig, node: &Node<'_>) -> Vec<String> {
     leases
 }
 
+fn certificate_log() -> (
+    tempfile::NamedTempFile,
+    impl tracing::Subscriber + Send + Sync,
+) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(log.reopen().unwrap()))
+        .finish();
+    (log, subscriber)
+}
+
+fn assert_certificate_warnings(
+    log: &tempfile::NamedTempFile,
+    node: &Node<'_>,
+    expected: &[(bool, u32, u32)],
+) {
+    let events = std::fs::read_to_string(log.path()).unwrap();
+    let mut limits = events
+        .lines()
+        .filter(|line| line.split_whitespace().any(|s| s == "reason=Certificates"));
+    for &(pending_limit, cap, invalid) in expected {
+        let entry = limits.next().expect("missing certificate limit warning");
+        assert!(!entry.contains(&node.token));
+        for field in [
+            "WARN".to_owned(),
+            "member_id=member-1".to_owned(),
+            format!("pending_review_limit={pending_limit}"),
+            format!("pending_certs_cap={cap}"),
+            format!("invalid_limit={}", invalid >= 3),
+            format!("invalid_last_hour={invalid}"),
+            "invalid_cap=3".to_owned(),
+        ] {
+            assert!(
+                entry.split_whitespace().any(|s| s == field),
+                "missing {field}"
+            );
+        }
+    }
+    assert!(limits.next().is_none(), "repeated warning for a held limit");
+}
+
+#[tokio::test]
+async fn certificate_limit_log_distinguishes_pending_invalid_and_both() {
+    for (pending, invalid) in [(4, 0), (0, 3), (4, 3)] {
+        let (log, subscriber) = certificate_log();
+        let _capture = tracing::subscriber::set_default(subscriber);
+        let rig = rig().await;
+        let node = rig.stranger(1, "trusted_verifier");
+        let mut hb = heartbeat(&node.worker_id, true);
+        hb.profile.as_mut().unwrap().cpu_logical_cores = 8;
+        assert_eq!(node.json(PATH_HEARTBEAT, &hb).await.0, 200);
+
+        // Issue all leases before any result arrives, so both limits can apply together.
+        let mut leases = Vec::new();
+        for n in 0..pending + invalid {
+            rig.enqueue(&format!("cert-{n}"));
+            leases.push(node.begin().await);
+        }
+        let reject = |lease: &LeaseRef| {
+            let real = rig
+                .store
+                .find_lease(&lease.lease_id)
+                .unwrap()
+                .unwrap()
+                .lease;
+            rig.store
+                .reject_evidence(&real.lease_ref(), &node.worker_id, "forged", now_ms())
+                .unwrap();
+        };
+        let plain = kproof(100);
+        for (n, lease) in (0..).zip(&leases) {
+            let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+            let reply = node.submit(lease, pass, &[(PART_KPROOF, &plain)]).await;
+            assert_eq!(reply.0, 200);
+            if n < invalid {
+                reject(lease);
+            }
+        }
+
+        // Rejected jobs cannot go back to this member. Keep a fresh formal job eligible.
+        rig.enqueue("waiting");
+        let counts = || {
+            let since = now_ms() - 3_600_000;
+            (
+                rig.store.pending_certificates("member-1").unwrap(),
+                rig.store.invalid_certificates("member-1", since).unwrap(),
+            )
+        };
+        assert_eq!(counts(), (pending, invalid));
+        let first = (pending >= 4, 4, invalid);
+        let paused = || async {
+            assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+            assert!(rig.metrics.formal_limited("member-1"));
+            assert_eq!(rig.state("waiting"), InternalJobState::Queued);
+            assert_certificate_warnings(&log, &node, &[first]);
+        };
+        assert_certificate_warnings(&log, &node, &[]);
+        paused().await;
+        paused().await;
+        let draft = lean_payload("draft", DRAFT_CAPABILITY, GOOD);
+        rig.enqueue_as(draft, JobSchedule::default());
+        let reply = node.claim_for(5, DRAFT_CAPABILITY).await;
+        assert_eq!(reply.0, 200);
+        let assignment = ClaimAssignment::decode(&reply.1).unwrap();
+        assert_eq!(rig.behind(&lease_of(&assignment)).0, "draft");
+        assert_eq!(rig.state("waiting"), InternalJobState::Queued);
+        assert_certificate_warnings(&log, &node, &[first]);
+
+        if invalid == 0 {
+            reject(&leases[0]);
+        } else {
+            // Age only the selected rejection in this temporary rig, without a real hour's wait.
+            let age = |lease: &LeaseRef| {
+                let path = rig.dir.path().join("store/pmev.sqlite3");
+                let expired = i64::try_from(now_ms() - 7_200_000).unwrap();
+                let changed = rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE job_leases SET evidence_rejected_at_ms = ?2
+                         WHERE lease_id = ?1 AND evidence_rejected_at_ms IS NOT NULL",
+                        rusqlite::params![lease.lease_id, expired],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            };
+            age(&leases[0]);
+            if pending > 0 {
+                // Both -> pending only (4, 2) -> invalid only (3, 3) is one continuous pause.
+                assert_eq!(counts(), (4, 2));
+                paused().await;
+                reject(leases.last().unwrap());
+                assert_eq!(counts(), (3, 3));
+                paused().await;
+                age(&leases[1]);
+            }
+            assert_eq!(counts(), (pending.saturating_sub(1), 2));
+        }
+        let resumed = node.begin().await;
+        assert_eq!(rig.behind(&resumed).0, "waiting");
+        assert!(!rig.metrics.formal_limited("member-1"));
+        assert_certificate_warnings(&log, &node, &[first]);
+
+        if invalid == 0 {
+            // A new pause at (4, 1) must warn again, with the actual below-threshold count.
+            let pass = uploaded(&plain, &plain, BlobEncoding::Identity);
+            let reply = node.submit(&resumed, pass, &[(PART_KPROOF, &plain)]).await;
+            assert_eq!(reply.0, 200);
+            assert_eq!(counts(), (4, 1));
+            rig.enqueue("next");
+            assert_eq!(node.claim_for(1, "lean4:l1").await.0, 204);
+            assert_eq!(rig.state("next"), InternalJobState::Queued);
+            assert_certificate_warnings(&log, &node, &[first, (true, 4, 1)]);
+        }
+    }
+}
+
 async fn release_during_poll(
     node: &Node<'_>,
     request: &ClaimRequest,
@@ -178,6 +335,8 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         node
     }
 
+    let (log, subscriber) = certificate_log();
+    let _capture = tracing::subscriber::set_default(subscriber);
     let rig = rig().await;
     let plain = kproof(100);
 
@@ -197,6 +356,7 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
         syb_leases.push(lease.lease_id);
     }
     assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
+    assert_certificate_warnings(&log, &donor, &[(true, 4, 0)]);
 
     // Quadrant 2: Settle those 4 + 6 more (total = 10 centrally-verified accepted formal certs).
     // Clean 32-core donor (slots = 16) MUST expand cap to `clamp(16 * 2, 4, 16) = 16`.
@@ -255,6 +415,7 @@ async fn adaptive_donor_pending_cert_cap_4_quadrants_and_first_offense_breaker()
     .await;
     assert_eq!(rig.store.pending_certificates("member-1"), Ok(15));
     assert_eq!(donor.claim_for(1, "lean4:l1").await.0, 204);
+    assert_certificate_warnings(&log, &donor, &[(true, 4, 0), (true, 16, 0)]);
     for lid in &burst_leases[1..12] {
         settle_passed(&rig, lid);
     }

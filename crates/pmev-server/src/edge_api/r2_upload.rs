@@ -1,6 +1,10 @@
 //! Optional object transport for direct-size KProofs. The commit still uses
 //! check_submission, the attachment decoder, the vault and the review queue.
 //! The browser/worker never chooses a bucket key or supplies a URL to fetch.
+mod expiry;
+
+pub(super) use expiry::ExpiryFence;
+
 use super::{
     blocking, may_upload, message, submit_response, upload, Body, Checked, ConnectInfo, Duration,
     EdgeConfig, EdgeError, EdgeSetupError, Handles, HeaderMap, PartSpec, Path, Response, Shared,
@@ -12,6 +16,7 @@ use pmev_contract::edge_v2::{
     KproofUploadTicketResponse, EDGE_PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::time::timeout;
 
@@ -20,6 +25,7 @@ pub(super) struct Uploads {
     // Never use a Host, receipt or S3 key for the application's ticket MAC.
     tickets: Handles,
     client: reqwest::Client,
+    pub(super) expiry: Arc<ExpiryFence>,
 }
 
 impl Uploads {
@@ -45,6 +51,7 @@ impl Uploads {
             signer: r2.signer.clone(),
             tickets,
             client,
+            expiry: Arc::new(ExpiryFence::default()),
         }))
     }
 
@@ -178,6 +185,9 @@ pub(super) async fn ticket(
         if !may_upload(&shared.store, &lease.lease_id)? {
             return Err(pmev_store::StoreError::NotStarted.into());
         }
+        if shared.chunks.stalled(&lease.lease_id) {
+            return Err(EdgeError::STALE);
+        }
         Ok(request)
     })
     .await?;
@@ -189,6 +199,9 @@ pub(super) async fn ticket(
             &request.encoded_sha256,
         )
         .map_err(|_| EdgeError::INTERNAL)?;
+    transport
+        .expiry
+        .check_issue(&request.lease.lease_id, expires_at_ms, now_ms)?;
     let upload_id = transport.ticket_id(&request, expires_at_ms)?;
     let reply = message(&KproofUploadTicketResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
@@ -225,8 +238,10 @@ pub(super) async fn complete(
         encoded_sha256: completion.encoded_sha256,
     };
     let deadline = transport.check_id(&ticket, &completion.upload_id)?;
+    let meta = completion.submit.encode()?;
+    let verified_ticket = || Some((transport.expiry.clone(), deadline));
     let (_, checked) = edge
-        .check_submission(&caller, &completion.submit.encode()?)
+        .check_submission(&caller, &meta, verified_ticket())
         .await?;
     let submission = match checked {
         // A lost acknowledgement may be replayed after the transfer URL has
@@ -235,19 +250,37 @@ pub(super) async fn complete(
         Checked::New(submission) => submission,
     };
     let _slot = UploadSlot::take(&edge, &caller.identity).ok_or_else(|| EdgeError::busy(5))?;
-    let _permit = timeout(SLOT_WAIT, edge.uploads.acquire())
-        .await
-        .map_err(|_| EdgeError::busy(5))?
-        .map_err(|_| EdgeError::busy(5))?;
-    if now_ms() >= deadline {
-        return Err(EdgeError::INCOMPLETE);
-    }
+    let lease_id = &submission.lease.lease_id;
+    let _permit = match edge.uploads.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let permit = timeout(SLOT_WAIT, edge.uploads.acquire()).await;
+            transport
+                .expiry
+                .check_completion(lease_id, deadline, now_ms)?;
+            let permit = permit
+                .map_err(|_| EdgeError::busy(5))?
+                .map_err(|_| EdgeError::busy(5))?;
+            // A request that waited may outlive the lease and its sweep entry.
+            // Never fetch on a closed lease or on a concurrent replay.
+            if let (_, Checked::Known(reply)) = edge
+                .check_submission(&caller, &meta, verified_ticket())
+                .await?
+            {
+                return submit_response(reply);
+            }
+            permit
+        }
+    };
+    transport
+        .expiry
+        .check_completion(lease_id, deadline, now_ms)?;
     let part = transport.fetch(&ticket, &edge.staging).await?;
     let vault_hold = edge.keep_certificate(part, report).await?;
     // Store rechecks lease ownership and expiry atomically after the network
     // round trip. Only that successful commit may wake central review.
     let reply = edge
-        .commit_submission(*submission, Some(vault_hold))
+        .commit_submission(*submission, Some(vault_hold), &headers)
         .await?;
     if !reply.replayed {
         edge.metrics.r2_uploads_staged.add(1);

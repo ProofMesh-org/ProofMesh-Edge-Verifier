@@ -49,7 +49,39 @@ pub(crate) fn set_read_only(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // O_DIRECTORY | O_NOFOLLOW 在打开时检查末级目录，架构范围同 packfile::open_no_follow。
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    ))]
+    const FLAGS: i32 = 0o200_000 | 0o400_000;
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))]
+    const FLAGS: i32 = 0o40_000 | 0o100_000;
+
+    File::options()
+        .read(true)
+        .custom_flags(FLAGS)
+        .open(path)?
+        .sync_all()?;
+    #[cfg(test)]
+    super::tests::DIR_SYNCS.with(|n| n.set(n.get() + 1));
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }

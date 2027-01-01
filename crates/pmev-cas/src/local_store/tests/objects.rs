@@ -1,3 +1,101 @@
+#[cfg(target_os = "linux")]
+thread_local! {
+    pub(super) static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn installer_syncs_every_rename_in_bounded_batches_and_on_error() {
+    let (dir, cas) = store(4096);
+    let before = DIR_SYNCS.get();
+    let syncs = || DIR_SYNCS.get() - before;
+    let batch = ObjectWriter::DIR_BATCH;
+    let count = batch * 2 + 1;
+    let install = || -> Result<(), StoreError> {
+        let mut writer = cas.writer();
+        for i in 1..=count {
+            let data = i.to_le_bytes();
+            let hash = blake3::hash(&data);
+            let pin = writer.put_bytes(hash, &data)?;
+            assert_eq!(fs::read(pin.path())?, data);
+            assert!(fs::metadata(pin.path())?.permissions().readonly());
+            // 命中同一个对象不会新增改名，也不应额外同步目录。
+            assert!(pin.same_file(&writer.put_bytes(hash, &data)?));
+            assert_eq!(syncs(), (i / batch) * batch);
+        }
+        writer.put_bytes(blake3::hash(b"right"), b"wrong")?;
+        Ok(())
+    };
+    assert!(matches!(install(), Err(StoreError::HashMismatch)));
+    assert_eq!(syncs(), count);
+    assert_eq!(files_in(&cas.root().join(TMP_DIR)), 0);
+    assert_eq!(cas.usage().objects, count);
+    drop(cas);
+    let cas = LocalStore::open(dir.path().join("cas"), 4096).unwrap();
+    for i in 1..=count {
+        assert!(cas.scrub(&blake3::hash(&i.to_le_bytes())).unwrap());
+    }
+    // 单件发布必须在调用返回前完成目录同步。
+    let pin = put(&cas, b"standalone");
+    assert_eq!(syncs(), count + 1);
+    drop(pin);
+    assert_eq!(syncs(), count + 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn installer_syncs_distinct_objects_in_the_same_shard() {
+    let objects: Vec<_> = (0..=u16::MAX)
+        .map(u16::to_le_bytes)
+        .filter(|data| blake3::hash(data).as_bytes()[0] == 0)
+        .take(17)
+        .collect();
+    for count in [15, 16, 17] {
+        let (_dir, cas) = store(4096);
+        let before = DIR_SYNCS.get();
+        let mut writer = cas.writer();
+        for data in &objects[..count] {
+            writer.put_bytes(blake3::hash(data), data).unwrap();
+        }
+        assert_eq!(files_in(&cas.root().join("00")), count);
+        assert_eq!(DIR_SYNCS.get() - before, count / 16 * 16);
+        drop(writer);
+        assert_eq!(DIR_SYNCS.get() - before, count);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn installer_continues_after_a_shard_disappears() {
+    let (dir, cas) = store(4096);
+    let before = DIR_SYNCS.get();
+    let mut writer = cas.writer();
+    let [first, middle, last] =
+        [b"a", b"b", b"c"].map(|data| writer.put_bytes(blake3::hash(data), data).unwrap().path());
+    assert_ne!(first.parent(), last.parent());
+    fs::rename(middle.parent().unwrap(), dir.path().join("moved")).unwrap();
+    assert!(first.exists() && last.exists());
+    assert_eq!(DIR_SYNCS.get(), before);
+    drop(writer);
+    assert_eq!(DIR_SYNCS.get() - before, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_dir_counts_only_real_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    let link = dir.path().join("link");
+    fs::write(&file, b"").unwrap();
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let before = DIR_SYNCS.get();
+    assert!(sync_dir(&file).is_err());
+    assert!(sync_dir(&link).is_err());
+    assert_eq!(DIR_SYNCS.get(), before);
+    sync_dir(dir.path()).unwrap();
+    assert_eq!(DIR_SYNCS.get() - before, 1);
+}
+
 #[test]
 fn streamed_object_has_bounded_reads_exact_length_and_atomic_publication() {
     struct CountReads<'a>(&'a [u8], usize);

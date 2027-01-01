@@ -1,4 +1,41 @@
 #[test]
+fn status_metrics_use_first_start_and_only_the_current_lease() {
+    use pmev_contract::metrics::StatusMetrics;
+    let f = Fixture::new();
+    f.enqueue("r");
+    let first = f.run("a", T0 + 47);
+    let metrics = StatusMetrics {
+        compile_ms: Some(18),
+        queue_wait_ms: Some(9999),
+        ..Default::default()
+    };
+    let report = submission(&first, fault());
+    f.store
+        .submit_with_metrics(report.clone(), false, T0 + 70, Some(metrics))
+        .unwrap();
+    let f = f.reopen();
+    assert!(f.store.submit(report, T0 + 71).unwrap().replayed);
+    let read = || {
+        f.store
+            .job_status(LANE, "r")
+            .unwrap()
+            .unwrap()
+            .view
+            .metrics
+            .unwrap()
+    };
+    assert_eq!(read().queue_wait_ms, Some(47));
+    assert_eq!(read().compile_ms, Some(18));
+    let second = f.run("b", T0 + 98);
+    assert_eq!(read().compile_ms, None);
+    assert_eq!(read().queue_wait_ms, Some(47));
+    f.submit(&second, kproof(), T0 + 99).unwrap();
+    f.settle(&second, Outcome::Passed, None, T0 + 100).unwrap();
+    assert_eq!(read().compile_ms, None);
+    assert_eq!(read().queue_wait_ms, Some(47));
+}
+
+#[test]
 fn a_verified_proof_completes_once_and_never_changes() {
     let f = Fixture::new();
     f.enqueue("r");

@@ -17,7 +17,7 @@ use pmev_store::Store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 
 /// Buffered JSON bodies together, in KiB.
@@ -46,9 +46,14 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let staging = state_dir.join("edge").join("incoming");
     upload::clean_directory(&staging).map_err(EdgeSetupError::Io)?;
     let chunks = state_dir.join("edge").join("chunks");
-    let chunks = Chunks::open(chunks, CHUNKED_UPLOAD_BYTES, config.upload_stall, now_ms())
-        .map(Arc::new)
-        .map_err(EdgeSetupError::Io)?;
+    let chunks = Chunks::open(
+        chunks,
+        CHUNKED_UPLOAD_BYTES,
+        config.upload_stall,
+        Instant::now(),
+    )
+    .map(Arc::new)
+    .map_err(EdgeSetupError::Io)?;
     let vault = Vault::open(certificate_dir(state_dir)).map_err(EdgeSetupError::Io)?;
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
@@ -247,6 +252,7 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             store.clone(),
             vault.clone(),
             chunks,
+            edge.r2_uploads.as_ref().map(|r2| r2.expiry.clone()),
             p2p.clone(),
             shutdown.clone(),
         )),

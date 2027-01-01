@@ -217,6 +217,16 @@ pub(super) async fn claim(
     for (reason, limited) in limits {
         let member_id = &caller.identity.member_id;
         if caller.identity.trusted && edge.metrics.formal_limit(reason, member_id, limited) {
+            // Keep the aggregate metric and its warning cadence. A review backlog
+            // alone says nothing about the validity of a member's certificates.
+            if reason == FormalLimit::Certificates {
+                tracing::warn!(target: LOG_TARGET,
+                    %member_id, ?reason, pending_review_limit = pending_limit, pending_certs_cap,
+                    invalid_limit, invalid_last_hour = invalid, invalid_cap = MAX_INVALID_CERTIFICATES,
+                    "formal claims paused at a certificate limit"
+                );
+                continue;
+            }
             tracing::warn!(target: LOG_TARGET, %member_id, ?reason, "a member gets no formal jobs for a while");
         }
     }

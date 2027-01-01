@@ -144,6 +144,7 @@ pub struct EncodedSubmission {
     path: &'static str,
     content_type: String,
     segments: Arc<Vec<Vec<u8>>>,
+    pub(crate) compile_header: Option<String>,
     total_len: usize,
 }
 

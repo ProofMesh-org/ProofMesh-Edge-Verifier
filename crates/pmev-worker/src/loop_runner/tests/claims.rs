@@ -36,6 +36,38 @@ fn capacity_report_tracks_cpu_pause_and_drain_gates() {
     assert_eq!(draining.capacity_reason, "draining");
 }
 
+#[test]
+fn empty_capabilities_hide_available_slots_even_with_a_known_toolchain() {
+    // 只取内存快照，不启动假中心、心跳或领单循环。
+    let token = Token::parse(TOKEN).unwrap();
+    let client = Arc::new(EdgeClient::new("http://127.0.0.1:1", &token).unwrap());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(false);
+    let report_for = |engine: &FakeEngine| {
+        Runner::new(
+            Arc::clone(&client),
+            engine,
+            &host,
+            profile(),
+            Settings {
+                slots: 4,
+                ..quick()
+            },
+            &shutdown,
+        )
+        .capacity_report()
+    };
+
+    let mut engine = FakeEngine::new(|_, _| unreachable!());
+    assert!(report_for(&engine).available_slots > 1);
+    engine.capabilities.clear();
+    let report = report_for(&engine);
+    assert!(report.capabilities.is_empty());
+    assert!(report.toolchains.contains(TOOLCHAIN));
+    assert_eq!(report.available_slots, 0);
+    assert_ne!(report.capacity_reason, "ok");
+}
+
 // ---------------------------------------------------------------- 完整流程
 
 #[test]

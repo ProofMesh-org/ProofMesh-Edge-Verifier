@@ -59,6 +59,18 @@ impl Store {
         self.parse_payload(&sha256.ok_or(StoreError::UnknownJob)?)
     }
 
+    /// Return the deadline while an upload may still belong to the worker.
+    /// Release and slot reassignment are final. A UTC observation alone is not.
+    pub fn pending_upload_expiry(&self, lease_id: &str) -> Result<Option<u64>> {
+        self.read(|conn| {
+            Ok(Held::load(conn, lease_id)?
+                .filter(|h| {
+                    !h.released && !h.expired_at_claim && h.lease_state == LeaseState::Started
+                })
+                .map(|h| uint(h.expires_at_ms)))
+        })
+    }
+
     /// Payload for the holder of a running lease, without the submitter.
     pub fn leased_payload(
         &self,

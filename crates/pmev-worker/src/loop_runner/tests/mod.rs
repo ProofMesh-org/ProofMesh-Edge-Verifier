@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 mod capacity_refresh;
 mod http;
+#[cfg(windows)]
+pub(crate) mod order_math;
+#[cfg(windows)]
+mod orders;
 mod r2;
 
 use http::{header, read_request, serve};
@@ -45,6 +49,7 @@ pub(crate) struct Inner {
     pub declines: Vec<DeclineReason>,
     /// 原始请求体与解出的元数据。
     pub submissions: Vec<(Vec<u8>, SubmitResultRequest)>,
+    pub compile_headers: Vec<String>,
     /// 断网：不答复就关闭连接，也不处理请求。
     pub offline: bool,
     pub refused_connections: usize,

@@ -33,6 +33,7 @@ pub(super) fn find_candidates(
             let mut rows = stmt.query(named_params! {
                 ":request": filter.request_id,
                 ":profile": profile,
+                ":aged_through": policy.aged_through,
                 ":worker_tier": who.tier.as_u8(),
                 ":window": if matches!(capability.as_str(), DRAFT_CAPABILITY | DAG_MODULE_CAPABILITY) { 0 } else { policy.window_ms },
                 ":lane": filter.lane_id,
@@ -110,7 +111,7 @@ impl Store {
                 conn,
                 filter,
                 &who,
-                self.inner.resources,
+                self.resource_policy(),
                 now,
                 limit.clamp(1, 1_024),
             )

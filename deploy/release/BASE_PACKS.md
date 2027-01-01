@@ -59,14 +59,41 @@ pmev-pack merge roots - from-a from-b            # 得到 roots/root1；- 表示
        --relocator pmev-relocate --packer pmev-pack --epoch 7
    ```
 
-   如果要在已发布的基座包（或其它兄弟包）之上单独打包扩展包，用 `--reserve` 传入已有包的输出目录或 `slots.txt`（可重复），
-   底层会向 `pmev-relocate` 传递 `--reserve-slots` 锁定已有地址段而不写入扩展包自己的 `slots.txt`，保证 39-bit 地址池零碰撞：
+   **只打包 Mathlib、由矿机另行加载 Lean 标准库时**，用 `--reserve-lib` 指定目标矿机对应的工具链库目录。
+   普通编译可能在地址重叠时仍能通过，但读取编译快照时会失败。打包器从库文件头和长度取得要避开的地址，
+   不会把工具链文件或它们的地址表写进新包。以下示例假设本机 Lean 和目标矿机使用同一套工具链。
+
+   ```sh
+   python deploy/scripts/cook_base_pack.py --lib …/mathlib/lib/lean --out MATH_OUT \
+       --reserve-lib "$(lean --print-prefix)/lib/lean" \
+       --relocator pmev-relocate --packer pmev-pack --epoch 8
+   ```
+
+   每次打包都要覆盖该制品的所有目标平台，为每套单独加载的工具链各传一次 `--reserve-lib`，使用完整、固定的本地副本。
+   各库与打包输入的 Lean 版本、提交和格式标志须一致。省略此参数时沿用旧的分配方式。
+
+   新建或迁移时，用 `--reserve` 逐一传入所有共存包对应版本的输出目录或 `slots.txt`。同批分出的多个包共用一张表，只传一次。
+   这些地址不能移动。若已与工具链重叠，先重建有冲突的包，再用更新后的表做扩展。
 
    ```sh
    python deploy/scripts/cook_base_pack.py --lib …/ext/lib/lean --out EXT_OUT \
-       --reserve BASE_OUT/slots.txt --pack-prefix ext-e1 \
+       --reserve MATH_OUT/slots.txt --reserve-lib "$(lean --print-prefix)/lib/lean" \
+       --pack-prefix ext-e1 \
        --relocator pmev-relocate --packer pmev-pack --epoch 1
    ```
+
+   例如，将上面的扩展包迁移到同时支持 Linux 和 Windows 的布局，并保留基座和另一个兄弟包。
+   用 `--previous` 指定本包上次的输出目录或槽位表。仍放得下的组可沿用旧地址，若只与工具链冲突则换地址。
+
+   ```sh
+   python deploy/scripts/cook_base_pack.py --lib …/ext/lib/lean --out EXT_NEW \
+       --previous EXT_OUT --reserve MATH_OUT/slots.txt --reserve SIBLING_OUT \
+       --reserve-lib linux/lib/lean --reserve-lib windows/lib/lean \
+       --pack-prefix ext-e2 --relocator pmev-relocate --packer pmev-pack --epoch 2
+   ```
+
+   在发布记录中列出各目标平台、架构、Lean 版本、提交、工具链制品摘要和库目录，保存本包及所有共存包的版本与
+   `slots.txt` 的 SHA-256。槽位表和清单无法还原预留目录集合。升级或回滚时按版本核对整套表，重建的包须重新签名、核验。
 
 2. 把 `*.ltoc.draft` 交给各持钥人。每人在离线机器上签名：
 
@@ -91,6 +118,8 @@ pmev-pack merge roots - from-a from-b            # 得到 roots/root1；- 表示
    ```sh
    pmev-pack unpack 目录 临时输出目录 2 公钥A 公钥B 公钥C
    ```
+
+   对同一份解包结果，逐套核对目标工具链和共存包，确认新包与它们的地址重叠数均为零。
 
 ## 硬件密钥
 

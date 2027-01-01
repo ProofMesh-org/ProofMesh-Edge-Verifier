@@ -155,6 +155,7 @@ fn statements_on_mathlib_fit_the_default_limits() {
             fs::read_to_string(cases.join(name).with_extension(extension)).unwrap()
         };
         let guarded = guard(&GuardInput {
+            capability: "lean4:l1",
             source: &read("lean"),
             signatures: &[read("signature")],
             allowed_imports: &Default::default(),

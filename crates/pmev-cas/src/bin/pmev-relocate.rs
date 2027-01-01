@@ -1,6 +1,6 @@
 //! Relocates `.olean` groups into their address slots. Driven by `deploy/scripts/cook_base_pack.py`.
 //!
-//! `pmev-relocate [--reserve-slots PATH]... JOBS SLOTS_OUT [SLOTS_IN] < groups`
+//! `pmev-relocate [--reserve-slots PATH]... [--reserve-lib PATH]... JOBS SLOTS_OUT [SLOTS_IN] < groups`
 //!
 //! Each input line is tab separated: `olean|ir`, slot name, then an input and an output path for
 //! every part. Output files must not exist. Every group is relocated back and compared with its
@@ -8,6 +8,7 @@
 //!
 //! Any `--reserve-slots PATH` table keeps its address slots blocked in the allocator without
 //! copying them into `SLOTS_OUT`, so extension packs never collide with base or sibling packs.
+//! `--reserve-lib PATH` keeps an installed toolchain's lib/lean regions out of the allocator.
 #![forbid(unsafe_code)]
 
 use std::error::Error;
@@ -18,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use pmev_cas::relocator::{
-    check_module_parts, parse_header, relocate_group, Slot, SlotTable, MAX_PARTS, MAX_PART_BYTES,
-    REGION_ALIGN,
+    check_module_parts, parse_header, relocate_group, LibraryReservations, Slot, SlotTable,
+    MAX_PARTS, MAX_PART_BYTES, REGION_ALIGN,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -78,13 +79,16 @@ fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn cook(group: &Group, slot: Slot) -> Result<u64> {
+fn cook(group: &Group, slot: Slot, libraries: &LibraryReservations) -> Result<u64> {
     let inputs = group
         .paths
         .iter()
         .map(|(input, _)| read_bounded(input))
         .collect::<io::Result<Vec<_>>>()?;
     let parts: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+    for (index, bytes) in parts.iter().enumerate() {
+        libraries.check_version(&parse_header(bytes, index)?)?;
+    }
     let (moved, info) = relocate_group(&parts, slot.base)?;
     if group.olean {
         check_module_parts(&parts)?;
@@ -111,7 +115,7 @@ fn cook(group: &Group, slot: Slot) -> Result<u64> {
 }
 
 const USAGE: &str =
-    "usage: pmev-relocate [--reserve-slots PATH]... JOBS SLOTS_OUT [SLOTS_IN] < groups";
+    "usage: pmev-relocate [--reserve-slots PATH]... [--reserve-lib PATH]... JOBS SLOTS_OUT [SLOTS_IN] < groups";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Cli {
@@ -119,10 +123,12 @@ struct Cli {
     slots_out: PathBuf,
     slots_in: Option<PathBuf>,
     reserve_slots: Vec<PathBuf>,
+    reserve_libs: Vec<PathBuf>,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut reserve_slots = Vec::new();
+    let mut reserve_libs = Vec::new();
     let mut positional = Vec::new();
     let mut index = 0;
     let mut options_done = false;
@@ -134,17 +140,25 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
                 index += 1;
                 continue;
             }
-            if arg == "--reserve-slots" {
-                let path = args.get(index + 1).ok_or(USAGE)?;
-                reserve_slots.push(PathBuf::from(path));
-                index += 2;
-                continue;
-            }
-            if let Some(path) = arg.strip_prefix("--reserve-slots=") {
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+            if matches!(flag, "--reserve-slots" | "--reserve-lib") {
+                let path = match value {
+                    Some(path) => path,
+                    None => {
+                        index += 1;
+                        args.get(index).ok_or(USAGE)?.as_str()
+                    }
+                };
                 if path.is_empty() {
                     return Err(USAGE.into());
                 }
-                reserve_slots.push(PathBuf::from(path));
+                if flag == "--reserve-slots" {
+                    reserve_slots.push(PathBuf::from(path));
+                } else {
+                    reserve_libs.push(PathBuf::from(path));
+                }
                 index += 1;
                 continue;
             }
@@ -166,6 +180,7 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         slots_out,
         slots_in,
         reserve_slots,
+        reserve_libs,
     })
 }
 
@@ -192,7 +207,8 @@ fn main() -> Result<()> {
         .iter()
         .map(|group| Ok((group.name.clone(), span(group)?)))
         .collect::<Result<Vec<_>>>()?;
-    let table = SlotTable::plan_with_reserved(&previous, &reserved_refs, spans)?;
+    let libraries = LibraryReservations::read(&cli.reserve_libs)?;
+    let table = SlotTable::plan_with_libraries(&previous, &reserved_refs, &libraries, spans)?;
 
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -206,7 +222,7 @@ fn main() -> Result<()> {
                         return;
                     }
                     let slot = table.get(&group.name).ok_or("group has no slot".into());
-                    match slot.and_then(|slot| cook(group, slot)) {
+                    match slot.and_then(|slot| cook(group, slot, &libraries)) {
                         Ok(count) => {
                             pointers.fetch_add(count, Relaxed);
                         }
@@ -243,6 +259,28 @@ mod tests {
     }
 
     #[test]
+    fn accepts_repeated_fixed_libraries_only_with_nonempty_paths() {
+        let cli = parse_cli(&vec(&[
+            "--reserve-lib",
+            "linux/lib/lean",
+            "--reserve-lib=windows/lib/lean",
+            "1",
+            "out.txt",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cli.reserve_libs,
+            [
+                PathBuf::from("linux/lib/lean"),
+                PathBuf::from("windows/lib/lean")
+            ]
+        );
+        assert!(parse_cli(&vec(&["--reserve-lib"])).is_err());
+        assert!(parse_cli(&vec(&["--reserve-lib", "", "1", "out.txt"])).is_err());
+        assert!(parse_cli(&vec(&["--reserve-lib=", "1", "out.txt"])).is_err());
+    }
+
+    #[test]
     fn parses_legacy_and_reserve_slots_flags() {
         assert_eq!(
             parse_cli(&vec(&["4", "out.txt"])).unwrap(),
@@ -251,6 +289,7 @@ mod tests {
                 slots_out: PathBuf::from("out.txt"),
                 slots_in: None,
                 reserve_slots: Vec::new(),
+                reserve_libs: Vec::new(),
             }
         );
         assert_eq!(
@@ -268,6 +307,7 @@ mod tests {
                 slots_out: PathBuf::from("ext.txt"),
                 slots_in: Some(PathBuf::from("prev.txt")),
                 reserve_slots: vec![PathBuf::from("base.txt"), PathBuf::from("sib.txt")],
+                reserve_libs: Vec::new(),
             }
         );
         assert!(parse_cli(&vec(&["--reserve-slots"])).is_err());

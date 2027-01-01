@@ -66,6 +66,7 @@ impl EncodedSubmission {
             path,
             content_type: format!("multipart/form-data; boundary={boundary}"),
             segments: Arc::new(segments),
+            compile_header: None,
             total_len,
         }
     }
@@ -205,7 +206,10 @@ impl EdgeClient {
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
-                None,
+                encoded
+                    .compile_header
+                    .as_deref()
+                    .map(|v| (pmev_contract::metrics::COMPILE_HEADER, v)),
             )
         })
     }

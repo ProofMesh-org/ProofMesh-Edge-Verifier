@@ -149,7 +149,14 @@ impl EdgeClient {
             lease: lease.clone(),
             reason,
         };
-        self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
+        let reply = self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
+        // 退租的确认码只有 204。其他接口使用的 200 不表示已收回租约。
+        if reply.status != 204 {
+            return Err(CallError::Protocol(format!(
+                "unexpected decline status {}",
+                reply.status
+            )));
+        }
         Ok(())
     }
 }

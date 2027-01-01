@@ -1,6 +1,7 @@
 //! Opening, migrations, the writer thread and the reader pool.
 mod checkpoint;
 mod migrations;
+mod queue_age;
 mod readers;
 mod writer;
 
@@ -120,11 +121,13 @@ pub struct Store {
 pub(crate) struct ResourcePolicy {
     pub window_ms: i64,
     pub runtime: [u8; 32],
+    pub aged_through: i64,
 }
 
 pub(crate) struct Inner {
     pub uptime: bool,
     pub resources: ResourcePolicy,
+    queue_age: queue_age::QueueAge,
     readers: ReaderPool,
     pub payloads: PayloadStore,
     // Dropped before `writer` so the background checkpoint connection closes cleanly
@@ -185,15 +188,38 @@ impl Store {
             crate::uptime::initialize(&mut conn, now)?;
         }
 
-        let reserved: i64 = conn.query_row(
+        let watermark: i64 = conn.query_row(
             "SELECT value FROM meta WHERE key = 'lease_seq_reserved'",
             [],
             |row| row.get(0),
         )?;
-        let reserved = u64::try_from(reserved)
+        let reserved = u64::try_from(watermark)
             .ok()
             .filter(|v| *v >= 1)
             .ok_or_else(|| StoreError::DatabaseCorrupt("invalid lease watermark".into()))?;
+        // D64 permits switching binaries on this database. Every writer reserves
+        // a fresh lease block on its first write. Only a streak-aware binary
+        // advances both keys together. After an intervening legacy writer,
+        // revert to the original UTC rules for the now mixed history.
+        let tracked: Option<i64> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'resource_writer'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if tracked != Some(watermark) {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM meta WHERE key GLOB 'resource_streak:*' OR key GLOB 'resource_reset:*'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('resource_writer', ?1)",
+                [watermark],
+            )?;
+            tx.commit()?;
+        }
         let unsettled: i64 = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM jobs
                       WHERE state IN ('queued', 'awaiting_quorum') AND canary_kind IS NULL)
@@ -221,6 +247,9 @@ impl Store {
             unstarted_expiries: HashMap::new(),
         };
 
+        let existing = conn.query_row("SELECT coalesce(max(job_id), 0) FROM jobs", [], |r| {
+            r.get(0)
+        })?;
         let payloads = PayloadStore::open(dir)?;
         let readers = ReaderPool::open(&db_path, options.reader_connections.clamp(1, 64))?;
         let checkpointer = Checkpointer::spawn(&db_path)?;
@@ -231,7 +260,9 @@ impl Store {
                 resources: ResourcePolicy {
                     window_ms: options.resource_backoff_ms as i64,
                     runtime: options.resource_runtime,
+                    aged_through: 0,
                 },
+                queue_age: queue_age::QueueAge::new(existing),
                 readers,
                 payloads,
                 checkpointer,

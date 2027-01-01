@@ -221,16 +221,15 @@ impl LeanEngine {
             &extra_env,
         )?;
         if should_poison_pch_and_retry(&report, run.memory_bytes()) {
-            let key = snap.key();
             if let Some(cache) = &self.pch_cache {
-                cache.poison(&key);
+                cache.poison(&snap, &report);
             }
             drop(snap);
-            log!(
-                "PCH draft run failed abnormally ({:?}); poisoned snapshot and retrying cold",
-                report.termination
-            );
             if run.remaining() >= MIN_PID_RETRY_TIME {
+                log!(
+                    "PCH draft run failed abnormally ({:?}), retrying cold",
+                    report.termination
+                );
                 return self.run_lean_with_pid_retry(
                     run,
                     &prepared.workspace,
@@ -242,6 +241,10 @@ impl LeanEngine {
                     false,
                 );
             }
+            log!(
+                "PCH draft run failed abnormally ({:?}), too little time for cold retry",
+                report.termination
+            );
             return Ok(report);
         }
         if self.can_retry_serial(run, &report) {

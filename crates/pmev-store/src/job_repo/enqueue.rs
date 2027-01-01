@@ -338,7 +338,10 @@ impl Store {
             Ok((job, Err(existing)))
         })?;
         match existing {
-            Ok(job_id) => Ok(ack(&job, EnqueueStatus::Enqueued, job_id)),
+            Ok(job_id) => {
+                self.observe_enqueue(job_id);
+                Ok(ack(&job, EnqueueStatus::Enqueued, job_id))
+            }
             // Another thread was faster.
             Err(existing) => self.replay(&job, existing),
         }

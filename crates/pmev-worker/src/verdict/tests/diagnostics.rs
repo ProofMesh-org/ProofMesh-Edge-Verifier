@@ -1,6 +1,10 @@
 #[test]
 fn source_errors_need_exit_code_one() {
-    let lines = [message("warning", "w"), message("error", "type mismatch")];
+    let lines = [
+        message("information", "#check output"),
+        message("warning", "w"),
+        message("error", "type mismatch"),
+    ];
     match judge(&report(Termination::Exited(1), &lines)) {
         Verdict::Rejected(text) => assert_eq!(
             text,
@@ -30,6 +34,19 @@ fn a_missing_import_is_an_environment_fault() {
     let line = r#"{"caption":"","data":"object file '/x/Conj/P.olean' of module Conj.P does not exist","endPos":null,"fileName":"<stdin>","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#;
     let verdict = judge(&report(Termination::Exited(1), &[line.to_owned()]));
     assert_eq!(fault(verdict), FailureClass::Environment);
+    let lines = [
+        message("warning", &"deprecated".repeat(900)),
+        line.to_owned(),
+    ];
+    let Verdict::Fault(submission) = judge(&report(Termination::Exited(1), &lines)) else {
+        panic!("expected import fault");
+    };
+    let EdgeResult::InfraFault(fault) = *submission.result else {
+        panic!("expected environment fault");
+    };
+    let detail = fault.detail.unwrap();
+    assert!(detail.starts_with("<stdin>:1:0: error: object file"));
+    assert!(detail.len() <= MAX_DETAIL_LEN);
 }
 
 #[test]

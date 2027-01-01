@@ -2,6 +2,7 @@
 
 use super::{Held, LeaseState, SubmitOutcome, MIN_JOB_LIMIT_MS, NEVER, PRIORITY_TIMEOUT_RETRY};
 use crate::convert::{after, enum_text, int, uint};
+use crate::dag_repo::{DAG_CAPABILITY, DAG_MODULE_CAPABILITY};
 use crate::db::WriterCtx;
 use crate::error::Result;
 use pmev_contract::pm_v1::{DraftResult, FailureClass, InternalJobState, Outcome, SignedReceipt};
@@ -144,6 +145,7 @@ pub(crate) fn settle(
     now: i64,
 ) -> Result<()> {
     let winner = state == InternalJobState::Completed;
+    let definitive = matches!(verdict.outcome, Outcome::Passed | Outcome::Failed);
     // Credit the executing lease, never the canonical signer or a draft/canary.
     if ctx.uptime
         && winner
@@ -171,7 +173,7 @@ pub(crate) fn settle(
         ":state": enum_text(&state)?,
         ":outcome": enum_text(&verdict.outcome)?,
         ":class": verdict.failure_class.as_ref().map(enum_text).transpose()?,
-        ":trusted": signed.is_some() && matches!(verdict.outcome, Outcome::Passed | Outcome::Failed),
+        ":trusted": signed.is_some() && definitive,
         ":detail": verdict.detail,
         ":worker": winner.then_some(&verdict.worker_id),
         ":lease": winner.then_some(&held.lease.lease_id),
@@ -181,6 +183,17 @@ pub(crate) fn settle(
         ":kid": signed.and_then(|s| s.kid.as_ref()),
         ":now": now,
     })?;
+    if winner
+        && signed.is_some()
+        && held.is_formal()
+        && (definitive || verdict.failure_class == Some(FailureClass::ResourceLimit))
+        && !matches!(
+            held.capability.as_str(),
+            DAG_CAPABILITY | DAG_MODULE_CAPABILITY
+        )
+    {
+        super::resource::record(conn, held.job_id, definitive)?;
+    }
     if !held.canary {
         ctx.unsettled = ctx.unsettled.saturating_sub(1);
     }

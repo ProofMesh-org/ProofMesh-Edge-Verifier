@@ -219,9 +219,10 @@ fn source_and_signature_limits_are_exact() {
     );
 
     let source = format!("{GOAL} := trivial\n");
-    let huge = format!("theorem goal : {}", "x".repeat(MAX_SIGNATURE_BYTES));
+    let huge = "x".repeat(64 * 1024 + 1);
+    let wide = "x".repeat(16 * 1024 + 1);
     let many = vec![GOAL; MAX_SIGNATURES + 1];
-    for signatures in [&[][..], &[huge.as_str()], &many] {
+    for signatures in [&[][..], &[huge.as_str()], &[GOAL, wide.as_str()], &many] {
         refused(
             check(&source, signatures, &[], None),
             Environment,

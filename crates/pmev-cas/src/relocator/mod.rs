@@ -15,10 +15,12 @@
 
 use thiserror::Error;
 
+mod libraries;
 mod module_data;
 mod scan;
 mod slots;
 
+pub use libraries::LibraryReservations;
 pub use module_data::{check_module_parts, module_imports};
 use scan::scan;
 pub use slots::{Slot, SlotError, SlotTable};

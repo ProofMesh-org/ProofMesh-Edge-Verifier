@@ -172,3 +172,104 @@ fn a_stale_lease_at_start_runs_nothing() {
     assert_eq!(engine.live.load(Ordering::SeqCst), 0);
     center.with(|inner| assert!(inner.submissions.is_empty() && inner.declines.is_empty()));
 }
+
+#[test]
+fn upload_stop_order_keeps_the_first_reason_and_the_terminal_decision() {
+    for local in [Stop::Shutdown, Stop::LowBattery, Stop::HostBusy] {
+        for end in [Stop::Cancelled, Stop::LeaseLost] {
+            for [first, second] in [[local, end], [end, local]] {
+                let deadline = Instant::now() + PATIENCE;
+                let control = JobControl::new(deadline);
+                assert!(!control.lease_over());
+                control.stop(first);
+                assert!(control.cancelled());
+                assert_eq!(control.stop_reason(), Some(first));
+                assert_eq!(control.lease_over(), first == end);
+                control.stop(second);
+                assert!(control.lease_over(), "{first:?} then {second:?}");
+                control.stop(local);
+                assert!(control.lease_over());
+                assert_eq!(control.stop_reason(), Some(first));
+                assert!(Instant::now() < deadline);
+            }
+        }
+    }
+}
+
+#[test]
+fn upload_local_stops_do_not_end_a_live_lease() {
+    let live = JobControl::new(Instant::now() + PATIENCE);
+    live.stop(Stop::LowBattery);
+    live.stop(Stop::Shutdown);
+    assert!(live.cancelled());
+    assert_eq!(live.stop_reason(), Some(Stop::LowBattery));
+    assert!(!live.lease_over());
+
+    let expired = JobControl::new(Instant::now());
+    expired.stop(Stop::Shutdown);
+    assert!(expired.lease_over());
+}
+
+// 直接进入提交阶段，避免 drive 的提前丢弃掩盖真正的上传判定。
+#[test]
+fn upload_reports_a_local_stop_unless_the_lease_also_ended() {
+    let engine = FakeEngine::new(until_cancelled);
+    let host = FakeHost::default();
+    for local in [Stop::Shutdown, Stop::LowBattery] {
+        for end in [None, Some(Stop::Cancelled), Some(Stop::LeaseLost)] {
+            let center = Center::new();
+            let shutdown = AtomicBool::new(false);
+            let runner =
+                Runner::new(center.client(), &engine, &host, profile(), quick(), &shutdown);
+            let lease = job(1).lease.lease_ref();
+            let deadline = runner.client.start(&lease).unwrap();
+            let control = JobControl::new(deadline);
+            shutdown.store(local == Stop::Shutdown, Ordering::SeqCst);
+            control.stop(local);
+            if let Some(reason) = end {
+                control.stop(reason);
+            }
+            let report = infra_fault(FailureClass::Environment, local.as_str());
+            let expected = end.is_none().then(|| (*report.result).clone());
+            runner.submit(&lease, &control, Instant::now(), report, false);
+            assert!(Instant::now() < deadline);
+            assert_eq!(center.results(), expected.as_slice(), "{local:?} {end:?}");
+        }
+    }
+}
+
+// 开工前收到两个信号时，已终止的租约无需再拒单。
+#[test]
+fn upload_pre_start_lease_end_suppresses_only_the_obsolete_decline() {
+    for (local, decline) in [
+        (Stop::Shutdown, DeclineReason::ShuttingDown),
+        (Stop::LowBattery, DeclineReason::HostBusy),
+    ] {
+        for end in [None, Some(Stop::Cancelled), Some(Stop::LeaseLost)] {
+            let center = Center::new();
+            center.with(|s| s.jobs.push_back(job(1)));
+            let mut engine = FakeEngine::new(|_, _| passed());
+            let entered = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&entered);
+            engine.prepare = Box::new(move |control| {
+                control.stop(local);
+                if let Some(reason) = end {
+                    control.stop(reason);
+                }
+                seen.store(true, Ordering::SeqCst);
+                Err(DeclineReason::DependencyUnavailable)
+            });
+            drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+                center.wait("claim after giving back", |s| {
+                    entered.load(Ordering::SeqCst) && s.claims.len() >= 2
+                });
+            });
+            center.with(|s| {
+                let expected = end.is_none().then_some(decline);
+                assert_eq!(s.declines, expected.as_slice(), "{local:?} {end:?}");
+                assert!(s.starts.is_empty() && s.submissions.is_empty());
+            });
+            assert_eq!(engine.executed(), 0);
+        }
+    }
+}

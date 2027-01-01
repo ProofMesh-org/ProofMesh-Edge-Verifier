@@ -88,12 +88,29 @@ impl Stop {
     }
 }
 
+/// 本机停止计算时，租约仍可能允许上报。
+#[derive(Debug, Default)]
+struct StopState {
+    first: Option<Stop>,
+    terminal: Option<Stop>,
+}
+
+impl StopState {
+    fn record(&mut self, reason: Stop) {
+        self.first.get_or_insert(reason);
+        if matches!(reason, Stop::Cancelled | Stop::LeaseLost) {
+            self.terminal.get_or_insert(reason);
+        }
+    }
+}
+
 /// 一个任务的共享状态。
 #[derive(Debug)]
 pub struct JobControl {
     cancel: Arc<AtomicBool>,
-    stop: Mutex<Option<Stop>>,
+    stop: Mutex<StopState>,
     phase: Mutex<ExecutionPhase>,
+    pub(crate) compile: OnceLock<pmev_contract::metrics::CompileSample>,
     deadline: Mutex<Instant>,
     started: AtomicBool,
     done: AtomicBool,
@@ -148,6 +165,11 @@ pub enum PrewarmOutcome {
 pub trait JobEngine: Sync {
     /// 已就绪的工作区。丢弃它就会清理磁盘。
     type Prepared;
+
+    /// 复查本次启动的沙箱条件。返回 false 后本进程不再接单。
+    fn ready_for_claim(&self) -> bool {
+        true
+    }
 
     /// 本机现在确实能执行的能力。为空时不领单。
     fn capabilities(&self) -> BTreeSet<String>;
@@ -242,6 +264,8 @@ struct Admission {
     quarantined: bool,
     heartbeat_failed: bool,
     trust_root_outdated: bool,
+    /// 进程内单向关闭，心跳成功或解除暂停都不能恢复。
+    sandbox_unavailable: bool,
 }
 
 pub struct Runner<'a, E> {

@@ -55,7 +55,7 @@ pub(crate) struct Held {
     timeout_secs: u32,
     pub(super) expires_at_ms: i64,
     /// A later claim already counted this lease as expired.
-    expired_at_claim: bool,
+    pub(super) expired_at_claim: bool,
     pub(crate) released: bool,
 }
 

@@ -1,4 +1,4 @@
-use super::{ProtocolError, MAX_SIGNATURE_BYTES, MAX_URL_BYTES};
+use super::{ProtocolError, MAX_URL_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -84,9 +84,7 @@ pub(super) fn is_valid_artifact_url(value: &str) -> bool {
 
 /// Quoted Lean names such as `«a b»` may contain spaces.
 pub(super) fn is_valid_constant_name(name: &str) -> bool {
-    name.len() <= MAX_SIGNATURE_BYTES
-        && !name.trim().is_empty()
-        && !name.chars().any(char::is_control)
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
 
 pub(super) fn all_unique<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {

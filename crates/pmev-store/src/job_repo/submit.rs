@@ -9,7 +9,8 @@ use super::{
 use crate::convert::{after, check, int, small, uint};
 use crate::db::{Durability, Store, WriterCtx};
 use crate::error::{Result, StoreError};
-use pmev_contract::edge_v2::SubmitDisposition;
+use pmev_contract::edge_v2::{LeaseRef, SubmitDisposition};
+use pmev_contract::metrics::StatusMetrics;
 use pmev_contract::pm_v1::{is_valid_sha256_hex, FailureClass, Outcome};
 use pmev_contract::tier::MemoryTier;
 use rusqlite::{params, Connection};
@@ -85,7 +86,37 @@ fn check_report(report: &WorkerReport) -> Result<()> {
     }
 }
 
+impl Held {
+    fn recorded_reply(&self, digest: &str) -> Result<SubmitReply> {
+        let Some((stored, reply)) = &self.submission else {
+            return Err(StoreError::StaleLease("no recorded result"));
+        };
+        if stored != digest {
+            return Err(StoreError::StaleLease("a different result was submitted"));
+        }
+        let outcome = serde_json::from_str(reply)
+            .map_err(|_| StoreError::BadRecord("stored reply is invalid".into()))?;
+        Ok(SubmitReply {
+            outcome,
+            replayed: true,
+        })
+    }
+}
+
 impl Store {
+    /// Repeat an already recorded answer. Never accept a new report on the
+    /// replay path, even if a renewal or clock adjustment makes a lease live.
+    pub fn replay_submission(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        digest: &str,
+    ) -> Result<SubmitReply> {
+        check_lease(lease, worker_id)?;
+        check(is_valid_sha256_hex(digest), "invalid submission digest")?;
+        self.read(|conn| Held::fenced(conn, lease, worker_id)?.recorded_reply(digest))
+    }
+
     /// Record what a worker reports for a started lease and move the job on. The same
     /// report sent again, even after the lease ended, gets the same answer; another
     /// report for the same lease is a `StaleLease`.
@@ -103,6 +134,18 @@ impl Store {
         confirm_failure_at_center: bool,
         now_ms: u64,
     ) -> Result<SubmitReply> {
+        self.submit_with_metrics(submission, confirm_failure_at_center, now_ms, None)
+    }
+
+    /// Store the first accepted report's telemetry in the same transaction.
+    /// Replay ignores it, as do older readers of the tagged SubmitOutcome.
+    pub fn submit_with_metrics(
+        &self,
+        submission: Submission,
+        confirm_failure_at_center: bool,
+        now_ms: u64,
+        metrics: Option<StatusMetrics>,
+    ) -> Result<SubmitReply> {
         check_lease(&submission.lease, &submission.worker_id)?;
         check(
             is_valid_sha256_hex(&submission.digest),
@@ -112,16 +155,8 @@ impl Store {
         let now = int(now_ms)?;
         self.write(Durability::Full, move |conn, ctx| {
             let mut held = Held::fenced(conn, &submission.lease, &submission.worker_id)?;
-            if let Some((digest, reply)) = &held.submission {
-                if *digest != submission.digest {
-                    return Err(StoreError::StaleLease("a different result was submitted"));
-                }
-                let outcome = serde_json::from_str(reply)
-                    .map_err(|_| StoreError::BadRecord("stored reply is invalid".into()))?;
-                return Ok(SubmitReply {
-                    outcome,
-                    replayed: true,
-                });
+            if held.submission.is_some() {
+                return held.recorded_reply(&submission.digest);
             }
             held.running(now)?;
             if held.lease_state != LeaseState::Started {
@@ -150,8 +185,18 @@ impl Store {
                     )?;
                 }
             }
-            let reply = serde_json::to_string(&outcome)
-                .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
+            #[derive(serde::Serialize)]
+            struct StoredReply<'a> {
+                #[serde(flatten)]
+                outcome: &'a SubmitOutcome,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                metrics: Option<StatusMetrics>,
+            }
+            let reply = serde_json::to_string(&StoredReply {
+                outcome: &outcome,
+                metrics,
+            })
+            .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
             conn.prepare_cached(
                 "UPDATE job_leases SET submission_sha256 = ?2, submission_reply = ?3
                  WHERE lease_id = ?1",

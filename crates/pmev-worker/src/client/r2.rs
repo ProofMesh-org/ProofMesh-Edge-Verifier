@@ -155,6 +155,7 @@ impl EncodedSubmission {
             content_type: "application/json".into(),
             total_len: body.len(),
             segments: Arc::new(vec![body]),
+            compile_header: None,
         })
     }
 }

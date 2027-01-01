@@ -4,15 +4,25 @@
 mod client;
 mod config;
 mod diagnostics;
+#[cfg(all(windows, test))]
+mod home_cli_tests;
+#[cfg(windows)]
+mod home_compat;
+#[cfg(windows)]
+mod home_orders;
 mod host;
 mod kproof_exporter;
 mod lean_engine;
 mod loop_runner;
+#[cfg(windows)]
+mod order_args;
 mod p2p;
 mod pch_cache;
 mod preload;
 mod self_updater;
 mod verdict;
+#[cfg(any(windows, test))]
+mod windows_job_check;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -32,7 +42,9 @@ use pmev_sandbox::limits::{HostMemory, GIB, MIB};
 
 use client::EdgeClient;
 use config::{Config, Dirs, KproofExport, Token, TOKEN_ENV};
-use host::{Sandbox, SandboxRunner, SystemHost};
+#[cfg(not(windows))]
+use host::Sandbox;
+use host::{SandboxRunner, SystemHost};
 use kproof_exporter::ExportTool;
 use lean_engine::{EngineConfig, LeanEngine, Toolchain};
 use loop_runner::{Runner, Settings};
@@ -56,9 +68,37 @@ const USAGE: &str = "\
 令牌也可以放在环境变量 PMEV_WORKER_TOKEN 中。命令行不接受令牌。
 可选的 PMEV_R2_UPLOAD_ENDPOINT 指定允许直传凭证的 R2 HTTPS 源，不含桶名或密钥。";
 
+#[cfg(windows)]
+const ORDER_USAGE: &str = "\
+Windows 家用接单（可选，仅本次进程）
+  start --accept-ime-risk [--config 文件]
+      旧版 Windows 客户端仅在确认只缺输入法隔离后，才可用八项保护接单。
+      输入法组件可能进入算题程序并干扰结果。接受风险才用此选项。
+      支持九项时始终使用九项。不会保存选择，也不会增加接单权限。
+  windows-order-check --accept-ime-risk
+      安装前检查能否按上述条件启动，不连接中心，不运行 Lean。";
+
+#[cfg(windows)]
+const COMPAT_USAGE: &str = "\
+Windows 单次离线验证（不读配置，不接单）
+  windows-compat-check
+      只检查空 Job 的隔离设置，不运行 Lean，不接受参数。
+  windows-compat-benchmark --accept-ime-risk --lean-dir <本机目录的绝对路径>
+      只运行内置验证。指定可信、已获 PMEV 沙箱读取和执行权限的 Lean 4.36.0 专用目录。
+      首次安装被拦时可能只能检查原因。程序不会替 Lean 目录设置权限。
+      如果仅缺输入法（IME）限制，受限进程可能加载输入法模块。
+      每次都须用 --accept-ime-risk 确认接受此风险。系统支持九项限制时，始终全部启用。";
+
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 type Outcome = Result<(), String>;
+
+// 仅在明确确认且各项检查成功后持有当次执行器。不会保存到配置或自启动项。
+enum StartProtection {
+    Strict,
+    #[cfg(windows)]
+    Consented(home_orders::Prepared),
+}
 
 fn main() -> ExitCode {
     // args() 遇到无法解码的路径会 panic 并可能把原文写到终端。
@@ -79,7 +119,40 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(args: Vec<String>) -> Outcome {
-    let (command, config) = parse_args(args)?;
+    #[cfg(windows)]
+    if let Some(command) = parse_compat_args(&args)? {
+        return match command {
+            CompatCommand::Check => home_compat::check(),
+            CompatCommand::Benchmark(root) => home_compat::benchmark(&root),
+        };
+    }
+    #[cfg(windows)]
+    let (command, config, protection) = match order_args::parse(&args)? {
+        Some(order_args::Command::Check) => return home_orders::protocol(),
+        Some(order_args::Command::Start(path)) => {
+            // 在读配置、凭据、初始化客户端或启动网络任务之前核对本机条件。
+            let prepared = home_orders::accepted()?;
+            if prepared.reduced {
+                eprintln!("本次接单使用八项界面保护。缺少输入法隔离，受限进程可能加载输入法模块，隔离强度降低。仍须通过工具链、资源和中心资格检查。");
+            } else {
+                eprintln!("九项界面保护均可用，本次使用全部保护。");
+            }
+            (
+                "start".to_owned(),
+                path,
+                StartProtection::Consented(prepared),
+            )
+        }
+        None => {
+            let (command, config) = parse_args(args)?;
+            (command, config, StartProtection::Strict)
+        }
+    };
+    #[cfg(not(windows))]
+    let (command, config, protection) = {
+        let (command, config) = parse_args(args)?;
+        (command, config, StartProtection::Strict)
+    };
     // 升级器靠它核对候选程序，因此不读配置、不碰磁盘。
     if command == "self-check" {
         println!("{}", self_updater::self_check_line(&version()));
@@ -87,6 +160,16 @@ fn dispatch(args: Vec<String>) -> Outcome {
     }
     if command == "help" {
         println!("{USAGE}");
+        #[cfg(windows)]
+        println!(
+            "\nWindows 安装和更新检查命令\n  windows-job-check   离线核对任务隔离设置（不接受参数）\n\n{ORDER_USAGE}\n\n{COMPAT_USAGE}"
+        );
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if command == "windows-job-check" {
+        windows_job_check::checked_sandbox().map_err(|failure| failure.protocol())?;
+        println!("{}", windows_job_check::SUCCESS);
         return Ok(());
     }
     if command == "diagnose" {
@@ -104,7 +187,7 @@ fn dispatch(args: Vec<String>) -> Outcome {
     match command.as_str() {
         "enroll" => enroll(&dirs),
         "status" => status(&dirs),
-        "start" => start(&dirs, &load()?),
+        "start" => start(&dirs, &load()?, protection),
         "benchmark" => benchmark(&dirs, &load()?),
         "cache-clean" => cache_clean(&dirs, &load()?),
         "upgrade" => upgrade(&dirs, &load()?),
@@ -112,11 +195,60 @@ fn dispatch(args: Vec<String>) -> Outcome {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug, Eq, PartialEq)]
+enum CompatCommand {
+    Check,
+    Benchmark(PathBuf),
+}
+
+// 单次风险确认只在这个子命令的固定位置生效。解析失败时不能回到通用 --config 路径。
+#[cfg(windows)]
+fn parse_compat_args(args: &[String]) -> Result<Option<CompatCommand>, String> {
+    let Some((command, rest)) = args.split_first() else {
+        return Ok(None);
+    };
+    match (command.as_str(), rest) {
+        ("windows-compat-check", []) => Ok(Some(CompatCommand::Check)),
+        ("windows-compat-check", _) => Err("windows-compat-check 不接受参数".into()),
+        ("windows-compat-benchmark", [accept, option, root])
+            if accept == "--accept-ime-risk"
+                && option == "--lean-dir"
+                && compat_directory(root) =>
+        {
+            Ok(Some(CompatCommand::Benchmark(root.into())))
+        }
+        ("windows-compat-benchmark", _) => Err(format!("请按以下格式指定参数。\n{COMPAT_USAGE}")),
+        _ => Ok(None),
+    }
+}
+
+// 这里只检查路径写法，不访问文件系统。拒绝网络和设备前缀、盘符根目录及歧义片段。
+#[cfg(windows)]
+fn compat_directory(root: &str) -> bool {
+    let [letter, b':', b'\\' | b'/', ..] = root.as_bytes() else {
+        return false;
+    };
+    let path = &root[3..];
+    let path = path.strip_suffix(['\\', '/']).unwrap_or(path);
+    letter.is_ascii_alphabetic()
+        && path.split(['\\', '/']).all(|part| {
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part.contains([':', '"', '<', '>', '|', '*', '?'])
+                && !part.chars().any(char::is_control)
+        })
+}
+
 /// 报错不回显参数：有人可能误把令牌写在命令行上。
 fn parse_args(args: Vec<String>) -> Result<(String, Option<PathBuf>), String> {
     let mut args = args.into_iter();
     let command = match args.next().as_deref() {
         None | Some("help" | "--help" | "-h") => return Ok(("help".into(), None)),
+        #[cfg(windows)]
+        Some("windows-job-check") if !args.as_slice().is_empty() => {
+            return Err("windows-job-check 不接受参数".into());
+        }
         Some(command) => command.to_owned(),
     };
     match (args.next().as_deref(), args.next(), args.next()) {
@@ -176,7 +308,7 @@ fn status(dirs: &Dirs) -> Outcome {
 
 // ---------------------------------------------------------------- start
 
-fn start(dirs: &Dirs, config: &Config) -> Outcome {
+fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
     // 令牌读走后就从环境里去掉，升级自检等子进程不会继承。此时还没有其他线程。
     let from_env = std::env::var(TOKEN_ENV).ok();
     std::env::remove_var(TOKEN_ENV);
@@ -222,7 +354,7 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
 
     let store = open_store(dirs, config)?;
     let p2p = start_p2p(&config.p2p, store.clone());
-    let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    let (sandbox, toolchains) = ready_toolchains(dirs, config, protection);
     let profile = profile(config)?;
     let threads = lean_threads(config, profile.cpu_logical_cores);
     let limits = if config.constrained_unpack {
@@ -276,13 +408,16 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
     engine.enable_draft_auto_module(config.draft_auto_module);
     let idle = loop_runner::JobEngine::capabilities(&engine).is_empty();
     let export = config.kproof_export.as_ref().or(bundled.as_ref());
-    match export {
-        Some(_) if idle => {}
-        Some(export) => {
-            if let Err(error) = enable_export(&mut engine, export) {
-                log!("certificate export is unusable, accepting drafts only: {error}");
-            }
-        }
+    let export_check = export
+        .filter(|_| !idle)
+        .map(|export| enable_export(&mut engine, export));
+    check_startup_sandbox(&engine)?;
+    match export_check {
+        _ if idle => {}
+        Some(Ok(())) => {}
+        Some(Err(_)) if cfg!(windows) => log!("证明导出工具检查未通过，本机仅具备草稿验证能力。"),
+        Some(Err(error)) => log!("certificate export is unusable, accepting drafts only: {error}"),
+        None if cfg!(windows) => log!("没有证明导出工具，本机仅具备草稿验证能力。"),
         None => log!("no certificate export program: accepting drafts only"),
     }
     // 工具链被主人删掉时，干不了活不是新版的错。
@@ -303,8 +438,11 @@ fn start(dirs: &Dirs, config: &Config) -> Outcome {
             Err(error) => log!("cannot restore the old version: {error}"),
         }
     }
+    if idle && std::env::var("PMEV_REQUIRE_SANDBOX").as_deref() == Ok("1") {
+        return Err("no usable sandbox and toolchain".into());
+    }
     if idle {
-        log!("no usable sandbox and toolchain: staying online without claiming work");
+        log!("当前没有可用的沙箱与工具链组合，无法接单。将尝试连接中心进行维护。");
     }
 
     let probe = SystemHost {
@@ -411,10 +549,10 @@ fn recorded_capabilities(status: &Path) -> BTreeSet<String> {
 /// 完全不能干活，或导出程序本该可用却做不了正式档，才算新版的问题。`export_expected` 为假是
 /// 主人没装对应版本的工具链或自己改了配置，此时换回旧版会让这台机器再也升不上来。
 fn lost_ability(before: &BTreeSet<String>, now: &BTreeSet<String>, export_expected: bool) -> bool {
-    let lost: Vec<_> = before.difference(now).collect();
-    let regressed = !lost.is_empty() && (now.is_empty() || export_expected);
+    let lost = before.difference(now).count();
+    let regressed = lost > 0 && (now.is_empty() || export_expected);
     if regressed {
-        log!("the new version cannot do {lost:?} any more");
+        log!("the new version lost {lost} previously reported capabilities");
     }
     regressed
 }
@@ -471,31 +609,55 @@ fn open_store(dirs: &Dirs, config: &Config) -> Result<LocalStore, String> {
     open(room)
 }
 
-/// 沙箱或工具链不可用时返回空表，节点仍在线但不领单，也不会降级为无沙箱执行。
+/// 沙箱或工具链不可用时返回空表，不领单，也不会降级为无沙箱执行。
 fn ready_toolchains(
     dirs: &Dirs,
     config: &Config,
+    protection: StartProtection,
 ) -> (Box<dyn SandboxRunner>, BTreeMap<String, Toolchain>) {
     let mut ready = BTreeMap::new();
-    let sandbox: Box<dyn SandboxRunner> = match Sandbox::new() {
-        Ok(sandbox) => preload::with_mmap_lock(
-            Box::new(sandbox),
-            config.mmap_lock,
-            &dirs.cache.join("preload"),
-        ),
+    let checked: Result<Box<dyn SandboxRunner>, String> = match protection {
+        #[cfg(windows)]
+        StartProtection::Consented(prepared) => Ok(prepared.runner),
+        #[cfg(windows)]
+        StartProtection::Strict => windows_job_check::checked_sandbox()
+            .map(|sandbox| Box::new(sandbox) as Box<dyn SandboxRunner>)
+            .map_err(|failure| failure.message()),
+        #[cfg(not(windows))]
+        StartProtection::Strict => Sandbox::new()
+            .map(|sandbox| Box::new(sandbox) as Box<dyn SandboxRunner>)
+            .map_err(|error| error.to_string()),
+    };
+    let sandbox: Box<dyn SandboxRunner> = match checked {
+        Ok(sandbox) => {
+            preload::with_mmap_lock(sandbox, config.mmap_lock, &dirs.cache.join("preload"))
+        }
         Err(error) => {
             log!("sandbox unavailable: {error}");
             return (Box::new(NoSandbox), ready);
         }
     };
     if let Err(error) = host::allow_cas(&dirs.cache.join("cas")) {
-        log!("cannot make the cache readable for the sandbox: {error}");
+        if cfg!(windows) {
+            log!("未能为沙箱设置缓存读取权限。");
+        } else {
+            log!("cannot make the cache readable for the sandbox: {error}");
+        }
         return (sandbox, ready);
     }
     let scratch = dirs.cache.join("probe");
-    for (name, root) in &config.toolchains {
-        let checked = Toolchain::locate(name, root).and_then(|toolchain| {
-            host::allow_toolchain(&toolchain.root).map_err(|error| error.to_string())?;
+    for (index, (name, root)) in config.toolchains.iter().enumerate() {
+        let located = Toolchain::locate(name, root);
+        #[cfg(windows)]
+        let located = located.map_err(|_| "未能定位 Lean 工具链。".to_owned());
+        let checked = located.and_then(|toolchain| {
+            host::allow_toolchain(&toolchain.root).map_err(|error| {
+                if cfg!(windows) {
+                    "未能为沙箱设置工具链读取权限。".to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?;
             toolchain.probe(&*sandbox, &scratch)?;
             Ok(toolchain)
         });
@@ -503,10 +665,21 @@ fn ready_toolchains(
             Ok(toolchain) => {
                 ready.insert(name.clone(), toolchain);
             }
+            Err(error) if cfg!(windows) => log!("跳过第 {} 项 Lean 工具链。{error}", index + 1),
             Err(error) => log!("toolchain {name} is unusable: {error}"),
         }
     }
     (sandbox, ready)
+}
+
+// 工具链和导出探测本身也运行 Job，失败可能撤销整个兼容会话。
+// 在报告能力或确认新版之前，先排除已失效的执行器。
+fn check_startup_sandbox(engine: &LeanEngine) -> Outcome {
+    if loop_runner::JobEngine::ready_for_claim(engine) {
+        return Ok(());
+    }
+    engine.shutdown_p2p();
+    Err("启动检查期间 Windows 沙箱保护失效，已停止接单。请查明原因后手动重新启动矿机。".into())
 }
 
 fn enable_export(engine: &mut LeanEngine, export: &KproofExport) -> Outcome {
@@ -752,7 +925,7 @@ fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
     config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
     // 占住缓存目录，避免与正在运行的 worker 互相干扰。
     let _store = open_store(dirs, config)?;
-    let (sandbox, toolchains) = ready_toolchains(dirs, config);
+    let (sandbox, toolchains) = ready_toolchains(dirs, config, StartProtection::Strict);
     if toolchains.is_empty() {
         return Err("no usable sandbox and toolchain".into());
     }
@@ -818,13 +991,17 @@ mod tests {
     fn a_new_version_must_keep_the_abilities_of_the_old_one() {
         let set = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
         let (none, draft, formal) = (set(&[]), set(&["draft"]), set(&["draft", "formal"]));
+        let unknown = set(&["private-history-name"]);
         for (before, now, export_expected, lost) in [
+            (&unknown, &none, false, true),
             (&formal, &draft, true, true),
             (&draft, &none, true, true),
             (&draft, &formal, true, false),
             (&none, &none, true, false),
             (&formal, &draft, false, false),
             (&formal, &none, false, true),
+            (&draft, &none, false, true),
+            (&none, &none, false, false),
         ] {
             let result = lost_ability(before, now, export_expected);
             assert_eq!(result, lost, "{before:?} {now:?}");
@@ -873,10 +1050,38 @@ mod tests {
         assert!(!error.contains("pmt_secret"), "{error}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_check_takes_no_arguments() {
+        let check = "windows-job-check";
+        assert_eq!(args(&[check]).unwrap(), (check.into(), None));
+        for bad in [
+            &[check, "private-value"][..],
+            &[check, "--config"],
+            &[check, "--config", "private-value"],
+            &[check, "--config", "x", "private-value"],
+        ] {
+            assert!(!args(bad).unwrap_err().contains("private-value"));
+        }
+    }
+
+    #[test]
+    fn config_parsing_still_accepts_self_check_and_management_commands() {
+        for command in ["self-check", "diagnose", "upgrade", "status", "cache-clean"] {
+            assert_eq!(
+                args(&[command, "--config", "x.json"]).unwrap(),
+                (command.into(), Some("x.json".into()))
+            );
+        }
+    }
+
     #[test]
     fn self_check_line_names_the_build_version() {
         let line = self_updater::self_check_line(&version());
-        assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
+        assert_eq!(
+            line,
+            concat!("pmev-worker ", env!("CARGO_PKG_VERSION"), " self-check ok")
+        );
     }
 
     #[test]

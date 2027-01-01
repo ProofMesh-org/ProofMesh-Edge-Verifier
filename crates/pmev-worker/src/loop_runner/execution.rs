@@ -17,8 +17,9 @@ impl JobControl {
     pub fn new(deadline: Instant) -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
-            stop: Mutex::new(None),
+            stop: Mutex::default(),
             phase: Mutex::new(ExecutionPhase::FetchingDeps),
+            compile: Default::default(),
             deadline: Mutex::new(deadline),
             started: AtomicBool::new(false),
             done: AtomicBool::new(false),
@@ -34,9 +35,9 @@ impl JobControl {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// 只记第一个原因。
+    /// 保留首因，同时记住随后可能到达的取消或失租。
     pub fn stop(&self, reason: Stop) {
-        lock(&self.stop).get_or_insert(reason);
+        lock(&self.stop).record(reason);
         self.cancel.store(true, Ordering::SeqCst);
     }
 
@@ -44,7 +45,7 @@ impl JobControl {
     fn stop_before_start(&self, reason: Stop) {
         let mut stop = lock(&self.stop);
         if !self.started.load(Ordering::SeqCst) {
-            stop.get_or_insert(reason);
+            stop.record(reason);
             self.cancel.store(true, Ordering::SeqCst);
         }
     }
@@ -53,14 +54,21 @@ impl JobControl {
     fn begin_start(&self) -> bool {
         // 与 `stop_before_start` 共用一把锁，两者只有一个生效。
         let stop = lock(&self.stop);
-        if stop.is_none() {
+        if stop.first.is_none() {
             self.started.store(true, Ordering::SeqCst);
         }
-        stop.is_none()
+        stop.first.is_none()
     }
 
+    #[cfg(test)]
     pub fn stop_reason(&self) -> Option<Stop> {
-        *lock(&self.stop)
+        lock(&self.stop).first
+    }
+
+    /// 只在交卷和退单时优先看租约是否失效，诊断仍使用首因。
+    fn delivery_stop(&self) -> Option<Stop> {
+        let stop = lock(&self.stop);
+        stop.terminal.or(stop.first)
     }
 
     pub fn set_phase(&self, phase: ExecutionPhase) {
@@ -76,8 +84,21 @@ impl JobControl {
     }
 
     pub(super) fn lease_over(&self) -> bool {
-        Instant::now() >= self.deadline()
-            || matches!(self.stop_reason(), Some(Stop::LeaseLost | Stop::Cancelled))
+        Instant::now() >= self.deadline() || lock(&self.stop).terminal.is_some()
+    }
+
+    // A local stop still needs a decline. Only a terminal signal or expiry
+    // interrupts the backoff, including jobs with no watch thread.
+    fn wait_to_retry_decline(&self, delay: Duration) -> bool {
+        let until = Instant::now() + delay;
+        while !self.lease_over() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            thread::sleep(left.min(TICK));
+        }
+        false
     }
 
     fn set_deadline(&self, deadline: Instant) {
@@ -137,10 +158,14 @@ impl<E: JobEngine> Runner<'_, E> {
         let prepared = self.prepare(job, control)?;
         self.start(lease, control)?;
         let submission = catch_unwind(AssertUnwindSafe(|| {
+            // 开工请求在途时条件也可能改变。已计次的租约只能报故障。
+            if self.recheck_sandbox().is_err() {
+                return infra_fault(FailureClass::Environment, "sandbox recheck failed");
+            }
             self.engine.execute(prepared, job, control)
         }))
         .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
-        if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.stop_reason() {
+        if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.delivery_stop() {
             log!("{}: {}; result discarded", lease.lease_id, stop.as_str());
             return Ok(());
         }
@@ -216,6 +241,7 @@ impl<E: JobEngine> Runner<'_, E> {
             if self.host_hold_before_start() {
                 return Err(DeclineReason::HostBusy);
             }
+            self.recheck_sandbox()?;
             {
                 let _admission = self.admission_guard()?;
                 if !control.begin_start() {
@@ -248,7 +274,7 @@ impl<E: JobEngine> Runner<'_, E> {
 
     /// 开工前放弃任务。
     fn give_back(&self, lease: &LeaseRef, control: &JobControl, reason: DeclineReason) {
-        let reason = match control.stop_reason() {
+        let reason = match control.delivery_stop() {
             Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) => {
                 log!("{}: {}", lease.lease_id, stop.as_str());
                 return;
@@ -259,19 +285,19 @@ impl<E: JobEngine> Runner<'_, E> {
         };
         log!("{}: declining: {reason:?}", lease.lease_id);
         let mut backoff = self.backoff();
-        for _ in 0..3 {
+        for attempt in 1..=3 {
             let prompt = reason == DeclineReason::ShuttingDown || self.check_admission().is_err();
+            if control.lease_over() {
+                log!("{}: lease is over, skipping decline", lease.lease_id);
+                return;
+            }
             let reply = if prompt {
                 self.client.decline_promptly(lease, reason)
             } else {
                 self.client.decline(lease, reason)
             };
             match reply {
-                Err(error)
-                    if !prompt && error.is_transient() && Instant::now() < control.deadline() =>
-                {
-                    thread::sleep(backoff.next().min(Duration::from_secs(2)));
-                }
+                Ok(()) => return,
                 // `start` 其实成功了，只是响应丢失；此时只能如实报故障。
                 Err(CallError::Edge(EdgeErrorCode::AlreadyStarted)) => {
                     let fault = infra_fault(
@@ -281,7 +307,17 @@ impl<E: JobEngine> Runner<'_, E> {
                     self.submit(lease, control, Instant::now(), fault, false);
                     return;
                 }
-                _ => return,
+                Err(error) => {
+                    if !prompt
+                        && attempt < 3
+                        && error.is_transient()
+                        && control.wait_to_retry_decline(backoff.next().min(Duration::from_secs(2)))
+                    {
+                        continue;
+                    }
+                    super::claim::warn_return(lease, &error);
+                    return;
+                }
             }
         }
     }

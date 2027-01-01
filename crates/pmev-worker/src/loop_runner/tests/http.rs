@@ -107,6 +107,13 @@ fn answer(
     }
     let now = system_now_ms();
     let mut state = lock(inner);
+    if let Some(value) = header(headers, pmev_contract::metrics::COMPILE_HEADER) {
+        assert!(matches!(
+            path,
+            PATH_SUBMIT_RESULT | PATH_KPROOF_UPLOAD_COMPLETE
+        ));
+        state.compile_headers.push(value.to_owned());
+    }
     let expires_at_ms = now + state.lease_ms;
     let encoded = match path {
         PATH_HEARTBEAT => {

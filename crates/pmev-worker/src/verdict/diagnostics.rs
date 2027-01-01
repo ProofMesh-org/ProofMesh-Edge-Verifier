@@ -52,9 +52,15 @@ pub(super) fn render(messages: &[Message]) -> String {
 
 /// 失败时错误排在最前，截断后仍能看到原因。
 pub(super) fn diagnostics(messages: &[Message], redact: &Redactor) -> String {
+    // Keep axiom evidence where no error is present. Otherwise unlabelled
+    // information such as #check output can appear to continue an error.
+    let has_error = messages.iter().any(Message::is_error);
     let (errors, others): (Vec<_>, Vec<_>) = messages
         .iter()
-        .filter(|message| !message.data.starts_with(VERSION_MARKER))
+        .filter(|message| {
+            (!has_error || message.severity != "information")
+                && !message.data.starts_with(VERSION_MARKER)
+        })
         .cloned()
         .partition(Message::is_error);
     let text = render(&[errors, others].concat());

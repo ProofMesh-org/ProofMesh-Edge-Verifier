@@ -113,6 +113,7 @@ impl Lab {
 
 fn guarded(source: &str, signature: &str) -> GuardedSource {
     guard(&GuardInput {
+        capability: "lean4:l1",
         source,
         signatures: &[signature.to_owned()],
         allowed_imports: &["Lib.Macro", "Lib.Notation"].map(str::to_owned).into(),

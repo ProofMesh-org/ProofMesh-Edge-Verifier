@@ -1,3 +1,5 @@
+mod rollback;
+
 use super::*;
 use crate::edge_api::upload::StoredPart;
 use pmev_contract::edge_v2::{BlobEncoding, KPROOF_CHUNK_BYTES, MAX_DIRECT_KPROOF_BYTES};
@@ -41,11 +43,12 @@ fn is_busy(result: Result<Vec<u32>, EdgeError>) -> bool {
 fn unfinished_uploads_are_limited_per_node_and_together() {
     let dir = tempfile::tempdir().unwrap();
     let budget = 2 * (MAX_DIRECT_KPROOF_BYTES + 1);
-    let chunks = Chunks::open(dir.path().join("c"), budget, STALL, 0).unwrap();
+    let now = Instant::now();
+    let chunks = Chunks::open(dir.path().join("c"), budget, STALL, now).unwrap();
     let all = [0, 1, 2];
     assert_eq!(
         chunks
-            .begin("a", sender("w1"), &report('a'), 0, |_| true)
+            .begin("a", sender("w1"), &report('a'), || now, |_| true)
             .unwrap(),
         all
     );
@@ -53,12 +56,12 @@ fn unfinished_uploads_are_limited_per_node_and_together() {
         "b",
         sender("w1"),
         &report('b'),
-        0,
+        || now,
         |_| true
     )));
     assert_eq!(
         chunks
-            .begin("b", sender("w2"), &report('b'), 0, |_| true)
+            .begin("b", sender("w2"), &report('b'), || now, |_| true)
             .unwrap(),
         all
     );
@@ -66,14 +69,14 @@ fn unfinished_uploads_are_limited_per_node_and_together() {
         "c",
         sender("w3"),
         &report('c'),
-        0,
+        || now,
         |_| true
     )));
     // The lease of the first is over, which makes room.
     let alive = |id: &str| id != "a";
     assert_eq!(
         chunks
-            .begin("c", sender("w3"), &report('c'), 0, alive)
+            .begin("c", sender("w3"), &report('c'), || now, alive)
             .unwrap(),
         all
     );
@@ -85,13 +88,14 @@ fn unfinished_uploads_are_limited_per_node_and_together() {
 #[test]
 fn a_member_with_many_nodes_leaves_room_for_others() {
     let dir = tempfile::tempdir().unwrap();
-    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, 0).unwrap();
+    let now = Instant::now();
+    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, now).unwrap();
     let begin = |lease_id: &str, worker_id: &str, member_id: &str| {
         let sender = Sender {
             worker_id: worker_id.into(),
             member_id: member_id.into(),
         };
-        chunks.begin(lease_id, sender, &report('a'), 0, |_| true)
+        chunks.begin(lease_id, sender, &report('a'), || now, |_| true)
     };
     for n in 0..MAX_MEMBER_UPLOADS {
         begin(&format!("l{n}"), &format!("w{n}"), "m1").unwrap();
@@ -105,36 +109,41 @@ fn a_member_with_many_nodes_leaves_room_for_others() {
 #[test]
 fn waiting_for_the_server_is_no_stall() {
     let dir = tempfile::tempdir().unwrap();
-    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, 0).unwrap();
-    chunks.excuse("a", 0);
-    assert_eq!(chunks.time_left_ms("a", 0), None);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let chunks = Chunks::open(dir.path().join("c"), u64::MAX, STALL, start).unwrap();
+    chunks.excuse("a", || start);
+    assert_eq!(chunks.time_left_ms("a", start), None);
     chunks
-        .begin("a", sender("w1"), &report('a'), 0, |_| true)
+        .begin("a", sender("w1"), &report('a'), || start, |_| true)
         .unwrap();
-    chunks.excuse("a", 90);
-    assert_eq!(chunks.time_left_ms("a", 120), Some(70));
-    chunks.excuse("a", 50);
-    assert_eq!(chunks.time_left_ms("a", 120), Some(70));
+    chunks.excuse("a", || at(90));
+    assert_eq!(chunks.time_left_ms("a", at(120)), Some(70));
+    chunks.excuse("a", || at(50));
+    assert_eq!(chunks.time_left_ms("a", at(120)), Some(70));
 }
 
 #[test]
 fn only_new_chunks_give_an_upload_more_time() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
-    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, 0).unwrap();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, start).unwrap();
     let kproof = report('a');
     let block = vec![1; KPROOF_CHUNK_BYTES as usize];
-    let begin = |kproof: &KproofReport, now| chunks.begin("a", sender("w1"), kproof, now, |_| true);
-    let put = |index: u32, now| {
+    let begin =
+        |kproof: &KproofReport, ms| chunks.begin("a", sender("w1"), kproof, || at(ms), |_| true);
+    let put = |index: u32, ms| {
         let bytes = if index == 2 { &block[..1] } else { &block[..] };
         let chunk = part(dir.path(), bytes);
-        chunks.put("a", &kproof, index, chunk, now).unwrap();
-        chunks.time_left_ms("a", now)
+        chunks.put("a", &kproof, index, chunk, || at(ms)).unwrap();
+        chunks.time_left_ms("a", at(ms))
     };
-    assert_eq!(chunks.time_left_ms("a", 0), None);
+    assert_eq!(chunks.time_left_ms("a", start), None);
     begin(&kproof, 1_000).unwrap();
     begin(&kproof, 1_050).unwrap();
-    assert_eq!(chunks.time_left_ms("a", 1_050), Some(50));
+    assert_eq!(chunks.time_left_ms("a", at(1_050)), Some(50));
     assert_eq!(put(2, 1_060), Some(100));
     assert_eq!(put(2, 1_090), Some(70));
     // Starting over with something else is no progress before it gets further.
@@ -144,49 +153,52 @@ fn only_new_chunks_give_an_upload_more_time() {
     assert_eq!(put(0, 1_130), Some(100));
     assert_eq!(put(1, 1_140), Some(100));
     // Neither is a complete upload of something else than announced.
-    assert!(chunks.assemble("a", &kproof, dir.path()).is_err());
+    assert!(chunks
+        .assemble_with_clock("a", &kproof, dir.path(), || at(1_140))
+        .is_err());
     begin(&kproof, 1_150).unwrap();
     for index in 0..3 {
         assert_eq!(put(index, 1_150), Some(90));
     }
-    assert_eq!(chunks.time_left_ms("a", 1_240), Some(0));
-    assert_eq!(chunks.time_left_ms("a", u64::MAX), Some(0));
+    assert_eq!(chunks.time_left_ms("a", at(1_240)), Some(0));
+    assert_eq!(chunks.time_left_ms("a", at(u64::MAX)), Some(0));
 
     // The time without a server does not count, what was received does.
-    let again = Chunks::open(root, u64::MAX, STALL, 5_000).unwrap();
-    assert_eq!(again.time_left_ms("a", 5_000), Some(100));
+    let again = Chunks::open(root, u64::MAX, STALL, at(5_000)).unwrap();
+    assert_eq!(again.time_left_ms("a", at(5_000)), Some(100));
     let chunk = part(dir.path(), &block);
-    again.put("a", &kproof, 0, chunk, 5_010).unwrap();
-    assert_eq!(again.time_left_ms("a", 5_010), Some(90));
+    again.put("a", &kproof, 0, chunk, || at(5_010)).unwrap();
+    assert_eq!(again.time_left_ms("a", at(5_010)), Some(90));
     again.forget("a");
-    assert_eq!(again.time_left_ms("a", 5_010), None);
+    assert_eq!(again.time_left_ms("a", at(5_010)), None);
 }
 
 #[test]
 fn a_reopened_directory_continues_and_drops_what_makes_no_sense() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
-    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, 0).unwrap();
+    let now = Instant::now();
+    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, now).unwrap();
     let kproof = report('a');
     chunks
-        .begin("a", sender("w1"), &kproof, 0, |_| true)
+        .begin("a", sender("w1"), &kproof, || now, |_| true)
         .unwrap();
     let last = part(dir.path(), b"x");
-    assert_eq!(chunks.put("a", &kproof, 2, last, 0).unwrap(), [0, 1]);
+    assert_eq!(chunks.put("a", &kproof, 2, last, || now).unwrap(), [0, 1]);
     // Replaced by another announcement while this chunk was on its way.
     assert!(is_busy(chunks.put(
         "a",
         &report('b'),
         2,
         part(dir.path(), b"x"),
-        0
+        || now
     )));
     assert!(is_busy(chunks.put(
         "b",
         &kproof,
         2,
         part(dir.path(), b"x"),
-        0
+        || now
     )));
     drop(chunks);
     // A process that ended in the middle of starting an upload, or of writing.
@@ -195,29 +207,31 @@ fn a_reopened_directory_continues_and_drops_what_makes_no_sense() {
     fs::write(root.join("c").join(ANNOUNCED), b"{").unwrap();
     fs::write(root.join("a").join("0"), b"too short").unwrap();
 
-    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, 0).unwrap();
+    let chunks = Chunks::open(root.clone(), u64::MAX, STALL, now).unwrap();
     assert!(!root.join("b").exists() && !root.join("c").exists());
     assert_eq!(
         chunks
-            .begin("a", sender("w1"), &kproof, 0, |_| true)
+            .begin("a", sender("w1"), &kproof, || now, |_| true)
             .unwrap(),
         [0, 1]
     );
-    let early = chunks.assemble("a", &kproof, dir.path());
+    let early = chunks.assemble_with_clock("a", &kproof, dir.path(), || now);
     assert_eq!(early.err(), Some(EdgeError::INCOMPLETE));
 
     // Complete by size, but not what was announced: everything is dropped.
     let block = vec![1; KPROOF_CHUNK_BYTES as usize];
     for index in 0..2 {
         chunks
-            .put("a", &kproof, index, part(dir.path(), &block), 0)
+            .put("a", &kproof, index, part(dir.path(), &block), || now)
             .unwrap();
     }
-    assert!(chunks.assemble("a", &kproof, dir.path()).is_err());
+    assert!(chunks
+        .assemble_with_clock("a", &kproof, dir.path(), || now)
+        .is_err());
     assert!(!root.join("a").exists());
     assert_eq!(
         chunks
-            .begin("a", sender("w1"), &kproof, 0, |_| true)
+            .begin("a", sender("w1"), &kproof, || now, |_| true)
             .unwrap(),
         [0, 1, 2]
     );

@@ -190,12 +190,17 @@ impl<E: JobEngine> Runner<'_, E> {
         encoded: &EncodedSubmission,
     ) -> Option<EdgeErrorCode> {
         let mut backoff = self.backoff();
+        let mut encoded = encoded.clone();
+        encoded.compile_header = control
+            .compile
+            .get()
+            .and_then(|s| serde_json::to_string(s).ok());
         let give_up = || {
             let now = Instant::now();
             control.lease_over() || self.leave_by().is_some_and(|end| now >= end)
         };
         loop {
-            match self.client.submit(encoded, &give_up) {
+            match self.client.submit(&encoded, &give_up) {
                 Ok(reply) => {
                     log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
                     return None;

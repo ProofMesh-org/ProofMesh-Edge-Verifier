@@ -39,7 +39,7 @@ use header::{
 use tokens::{mask_placeholders, strict_lean_tokens};
 
 use pmev_contract::pm_v1::{
-    FailureClass, LeanPayload, MAX_DETAIL_LEN, MAX_SIGNATURES, MAX_SIGNATURE_BYTES,
+    valid_signature_sizes, FailureClass, LeanPayload, MAX_DETAIL_LEN, MAX_SIGNATURES,
 };
 use std::{collections::BTreeSet, fmt};
 
@@ -89,6 +89,7 @@ impl std::error::Error for GuardRejection {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct GuardInput<'a> {
+    pub capability: &'a str,
     pub source: &'a str,
     /// Frozen declarations from the Host, without the assignment.
     pub signatures: &'a [String],
@@ -104,6 +105,7 @@ impl<'a> GuardInput<'a> {
     pub fn from_payload(payload: &'a LeanPayload) -> Self {
         static EMPTY: BTreeSet<String> = BTreeSet::new();
         Self {
+            capability: &payload.request.capability,
             source: &payload.source,
             signatures: &payload.signatures,
             allowed_imports: payload.allowed_imports.as_ref().unwrap_or(&EMPTY),
@@ -183,11 +185,7 @@ pub enum AxiomParseError {
 /// Run every text rule and assemble the source to compile.
 pub fn guard(input: &GuardInput<'_>) -> Result<GuardedSource, GuardRejection> {
     if input.signatures.is_empty()
-        || input.signatures.len() > MAX_SIGNATURES
-        || input
-            .signatures
-            .iter()
-            .any(|s| s.len() > MAX_SIGNATURE_BYTES)
+        || !valid_signature_sizes(input.signatures, input.capability, input.target_module)
     {
         return Err(GuardRejection::environment(
             "invalid frozen declaration set",

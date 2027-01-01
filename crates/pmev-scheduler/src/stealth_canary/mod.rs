@@ -52,14 +52,13 @@ pub use trust::{canary_interval, Transition, TrustRecord};
 
 use pmev_contract::{
     lane::{valid_module_name, valid_required_modules, LeanLane},
-    pm_v1::Request,
+    pm_v1::{valid_signature_sizes, Request},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt};
 
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
 
 /// 由调用方注入的随机源。生产环境必须接操作系统的密码学随机数，否则抽检时机可被预测。
@@ -121,10 +120,12 @@ impl EdgeTask {
             return Err(invalid("content_sha256"));
         }
         if !lane.valid_target(self.target_module.as_deref(), &self.signatures)
-            || self
-                .signatures
-                .iter()
-                .any(|s| s.trim().is_empty() || s.len() > MAX_SIGNATURE_BYTES)
+            || !valid_signature_sizes(
+                &self.signatures,
+                &self.request.capability,
+                self.target_module.as_deref(),
+            )
+            || self.signatures.iter().any(|s| s.trim().is_empty())
         {
             return Err(invalid("signatures"));
         }

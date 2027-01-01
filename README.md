@@ -1,5 +1,7 @@
 # ProofMesh-Edge-Verifier（pm-aegis）
 
+- [Docker Compose 自愿试点](deploy/docker/README.md) · 准备专用令牌和内存上限，自动安装 Lean。原生部署仍为默认选项。
+
 ProofMesh 的下一代证明验证服务。边缘节点编译证明，中心锁定题面、使用官方 Lean 内核复核，再签发回执。可选接入第二内核，见 [D46](docs/DECISIONS.md)。对上游保持旧 verifier 的接口。
 
 **目前不能用于生产，也不能切流。** 0.4.0 小试点接手请先读 [12 月 28 日交接总览](docs/handoff-040/README.md)，再看 [项目状态](docs/STATUS.md) 和 [早期交接记录](docs/HANDOVER.md)。
@@ -33,3 +35,5 @@ cargo run -p xtask -- check-layers
 启用前确认 Points 以 Host 认证的 `member_id` 同时作为 `user_id` 和 `member_login`。从启用时开始采样，每个 UTC 整点和半点结算上一窗口。缺失的心跳按离线计。节点健康、工作量权重和重试规则见 [D67](docs/DECISIONS.md#d67-验证机半小时积分结算)。
 
 若日志持续出现 `Points settlement pending`，检查服务可用性、服务密钥、算力池余额和名单一致性。服务恢复后按原顺序补交。HTTP 409 或名单超过 2000 台需人工核对。请保留原 SQLite 库及 WAL，不要重置游标、拆分名单或更换幂等键。
+
+与 Host 代发交接时，同一账本的同一 UTC 半小时只能由一方申报。若已发生重叠，先按[积分交接与冲突恢复](docs/POINTS_HANDOFF.md)核对原流水和完整名单。`REJECTED_TARGET_ALREADY_SETTLED` 不能单独作为已付款证明。

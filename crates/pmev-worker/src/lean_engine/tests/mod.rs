@@ -1,6 +1,8 @@
 //! 用假沙箱检查引擎的编排与归类；真机测试需要 Lean 工具链。
 
 mod dependencies;
+#[cfg(windows)]
+mod home_orders;
 mod http;
 
 use self::dependencies::{

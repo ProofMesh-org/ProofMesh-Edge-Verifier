@@ -62,6 +62,18 @@ fn snapshot(prefix: &str, signature: &str, body: &str) -> TaskSnapshot {
     }
 }
 
+#[test]
+fn canary_uses_the_standalone_signature_budget() {
+    let signature = format!("theorem goal : {}1 = 1", " ".repeat(40 * 1024));
+    let mut task = snapshot("", &signature, "by exact rfl").task;
+    enumerate_mutations(&task).unwrap();
+    task.target_module = Some("Example".into());
+    assert!(matches!(
+        enumerate_mutations(&task),
+        Err(ForgeError::InvalidTask("signatures"))
+    ));
+}
+
 fn basic() -> TaskSnapshot {
     snapshot(
         "",

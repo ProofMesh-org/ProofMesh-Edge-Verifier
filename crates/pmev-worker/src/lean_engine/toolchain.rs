@@ -4,10 +4,29 @@ use std::fs;
 use std::path::Path;
 
 use pmev_sandbox::limits::{ExecSpec, MIB};
-use pmev_sandbox::outcome::ExecReport;
+use pmev_sandbox::outcome::{ExecReport, SandboxError};
 
 use super::{fresh_dir, sandbox_limits, simplified, Toolchain, PROBE_TIMEOUT};
 use crate::host::{base_environment, SandboxRunner};
+
+fn check_error(error: SandboxError) -> String {
+    #[cfg(windows)]
+    {
+        crate::windows_job_check::Failure::execution_message(error)
+    }
+    #[cfg(not(windows))]
+    {
+        error.to_string()
+    }
+}
+
+fn scratch_error(error: std::io::Error) -> String {
+    if cfg!(windows) {
+        "未能准备 Lean 检查目录。".into()
+    } else {
+        format!("probe directory: {error}")
+    }
+}
 
 impl Toolchain {
     pub fn locate(name: &str, root: &Path) -> Result<Self, String> {
@@ -34,11 +53,11 @@ impl Toolchain {
 
     /// 在沙箱里运行 `lean --version`，同时证明隔离可用、版本相符。
     pub fn probe(&self, sandbox: &dyn SandboxRunner, scratch: &Path) -> Result<(), String> {
-        fresh_dir(scratch).map_err(|error| format!("probe directory: {error}"))?;
+        fresh_dir(scratch).map_err(scratch_error)?;
         let spec = ExecSpec {
             program: self.lean.clone(),
             args: vec!["--version".into()],
-            env: base_environment(scratch).map_err(|error| error.to_string())?,
+            env: base_environment(scratch).map_err(check_error)?,
             read_only: vec![self.root.clone()],
             scratch: scratch.to_owned(),
             ..ExecSpec::default()
@@ -46,10 +65,12 @@ impl Toolchain {
         let limits = sandbox_limits(1024 * MIB, 0, PROBE_TIMEOUT, 64);
         let report = sandbox
             .run(&spec, &limits, &std::sync::atomic::AtomicBool::new(false))
-            .map_err(|error| error.to_string())?;
+            .map_err(check_error)?;
         let stdout = String::from_utf8_lossy(&report.stdout.bytes);
         if report.success() && stdout.starts_with(&format!("Lean (version {},", self.version)) {
             Ok(())
+        } else if cfg!(windows) {
+            Err(format!("Lean 版本检查未通过（{:?}）。", report.termination))
         } else {
             Err(format!(
                 "unexpected answer to --version ({:?}): {}",
@@ -69,11 +90,11 @@ impl Toolchain {
         threads: u16,
     ) -> Result<ExecReport, String> {
         const SOURCE: &str = "import Lean\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n";
-        fresh_dir(scratch).map_err(|error| format!("probe directory: {error}"))?;
+        fresh_dir(scratch).map_err(scratch_error)?;
         let spec = ExecSpec {
             program: self.lean.clone(),
             args: vec!["-j".into(), threads.to_string().into(), "--stdin".into()],
-            env: base_environment(scratch).map_err(|error| error.to_string())?,
+            env: base_environment(scratch).map_err(check_error)?,
             read_only: vec![self.root.clone()],
             scratch: scratch.to_owned(),
             stdin: SOURCE.into(),
@@ -82,7 +103,7 @@ impl Toolchain {
         let limits = sandbox_limits(4096 * MIB, 0, PROBE_TIMEOUT, 64);
         let report = sandbox
             .run(&spec, &limits, &std::sync::atomic::AtomicBool::new(false))
-            .map_err(|error| error.to_string())?;
+            .map_err(check_error)?;
         if report.success() {
             Ok(report)
         } else {

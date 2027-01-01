@@ -100,6 +100,157 @@ fn seen_hits_tracker_is_strictly_bounded() {
     assert!(cache.stats().tracked_headers_count <= 16);
 }
 
+fn conflict_cache(scratch: &Path, min_hits: u32, capacity: usize) -> PchCache {
+    fs::write(scratch.join(SNAP_OUTPUT_NAME), b"snapshot").unwrap();
+    fs::write(scratch.join(DEPS_OUTPUT_NAME), b"Init.olean\n").unwrap();
+    let mut cfg = PchCacheConfig::new(scratch.join("pch"));
+    cfg.max_bytes = MIB;
+    cfg.min_hits_to_build = min_hits;
+    cfg.max_tracked_headers = capacity;
+    PchCache::open(cfg).unwrap()
+}
+
+fn publish_snapshot(cache: &PchCache, scratch: &Path, key: Hash) -> Arc<SnapHandle> {
+    let PchPlan::Build(guard) = cache.lookup_or_plan(key) else {
+        panic!("expected fresh build");
+    };
+    let report = ok_report(vec![SNAP_OUTPUT_NAME.into(), DEPS_OUTPUT_NAME.into()]);
+    guard.publish_from_scratch(scratch, &report).unwrap()
+}
+
+fn conflict(snap: &SnapHandle) -> ExecReport {
+    let mut rep = ok_report(Vec::new());
+    rep.termination = Termination::Exited(1);
+    rep.stderr.bytes = format!(
+        "failed to read '{}': region_reader: dep regions have overlapping `base_addr` ranges\r\n",
+        snap.snap_path().display()
+    )
+    .into_bytes();
+    rep
+}
+
+#[test]
+fn pch_conflict_tracking_is_exact_generation_safe_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = conflict_cache(dir.path(), 1, 1);
+    let key = blake3::hash(b"header");
+    let build = || publish_snapshot(&cache, dir.path(), key);
+    let first = build();
+    let mut report = conflict(&first);
+    assert!(first.has_address_conflict(&report));
+    report.termination = Termination::Exited(2);
+    assert!(!first.has_address_conflict(&report));
+    report.termination = Termination::Exited(1);
+    report.stderr.truncated = true;
+    assert!(!first.has_address_conflict(&report));
+    report.stderr.truncated = false;
+    report.stdout.bytes = b"{}".to_vec();
+    assert!(!first.has_address_conflict(&report));
+    report.stdout.bytes.clear();
+    report.stderr.bytes.push(b'!');
+    assert!(!first.has_address_conflict(&report));
+    cache.poison(&first, &report);
+    let next = build();
+    assert!(!next.has_address_conflict(&conflict(&first)));
+    cache.poison(&first, &conflict(&first));
+    assert!(matches!(cache.lookup_or_plan(key), PchPlan::Use(_)));
+
+    let other_key = blake3::hash(b"another base");
+    assert!(matches!(cache.lookup_or_plan(other_key), PchPlan::Build(_)));
+    cache.poison(&next, &conflict(&next));
+    assert_eq!(cache.stats().tracked_headers_count, 1);
+    for _ in 0..3 {
+        assert!(matches!(cache.lookup_or_plan(key), PchPlan::Skip));
+    }
+    assert!(matches!(cache.lookup_or_plan(other_key), PchPlan::Build(_)));
+    assert_eq!(cache.stats().tracked_headers_count, 1);
+    drop(build());
+}
+
+#[test]
+fn pch_conflict_survives_either_order_of_same_generation_failures() {
+    for conflict_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = conflict_cache(dir.path(), 1, 1);
+        let key = blake3::hash(b"header");
+        let snap = publish_snapshot(&cache, dir.path(), key);
+        let PchPlan::Use(peer) = cache.lookup_or_plan(key) else {
+            panic!("expected a second reader");
+        };
+        let mut crash = ok_report(Vec::new());
+        crash.termination = Termination::Signaled(11);
+        let overlap = conflict(&snap);
+        let (first, second) = if conflict_first {
+            (&overlap, &crash)
+        } else {
+            (&crash, &overlap)
+        };
+        cache.poison(&snap, first);
+        cache.poison(&peer, second);
+        assert!(matches!(cache.lookup_or_plan(key), PchPlan::Skip));
+    }
+}
+
+#[test]
+fn pch_conflict_after_byte_eviction_only_applies_to_the_latest_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = conflict_cache(dir.path(), 2, 3);
+    // 加上 deps 后，1 MiB 的预算只够保留一份快照。
+    fs::write(dir.path().join(SNAP_OUTPUT_NAME), vec![b'S'; 512 * 1024]).unwrap();
+    let warm = |key| {
+        assert!(matches!(cache.lookup_or_plan(key), PchPlan::Skip));
+        publish_snapshot(&cache, dir.path(), key)
+    };
+    let a = blake3::hash(b"A");
+    let b = blake3::hash(b"B");
+    let old = warm(a);
+    let other = warm(b);
+    assert_eq!(cache.stats().entry_count, 1);
+
+    // 重建中的旧报告即使在构建随后放弃时也不得记为冲突。
+    let PchPlan::Build(rebuild) = cache.lookup_or_plan(a) else {
+        panic!("expected rebuild after byte eviction");
+    };
+    cache.poison(&old, &conflict(&old));
+    drop(rebuild);
+    let current = publish_snapshot(&cache, dir.path(), a);
+    cache.poison(&old, &conflict(&old));
+    assert!(matches!(cache.lookup_or_plan(a), PchPlan::Use(h) if Arc::ptr_eq(&h, &current)));
+
+    // B 被新版 A 挤出，仍是 B 的最近一代。连续两次查询都应跳过。
+    cache.poison(&other, &conflict(&other));
+    for _ in 0..2 {
+        assert!(matches!(cache.lookup_or_plan(b), PchPlan::Skip));
+    }
+
+    // 新版 A 也被挤出后，再报旧版 A 的冲突仍不应阻止下一次构建。
+    drop(warm(blake3::hash(b"C")));
+    cache.poison(&old, &conflict(&old));
+    assert!(matches!(cache.lookup_or_plan(a), PchPlan::Build(_)));
+}
+
+#[test]
+fn pch_conflict_is_newer_than_the_previous_header_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = conflict_cache(dir.path(), 2, 2);
+    let a = blake3::hash(b"A");
+    let b = blake3::hash(b"B");
+    let c = blake3::hash(b"C");
+    assert!(matches!(cache.lookup_or_plan(a), PchPlan::Skip));
+    let snap = publish_snapshot(&cache, dir.path(), a);
+    assert!(matches!(cache.lookup_or_plan(b), PchPlan::Skip));
+    let before = cache.state.lock().unwrap().tick;
+    cache.poison(&snap, &conflict(&snap));
+    assert!(cache.state.lock().unwrap().tick > before);
+    assert!(matches!(cache.lookup_or_plan(c), PchPlan::Skip));
+    assert_eq!(cache.stats().tracked_headers_count, 2);
+    // C 应挤掉 B 的首次命中，保留刚写入的 A 冲突。
+    for _ in 0..2 {
+        assert!(matches!(cache.lookup_or_plan(a), PchPlan::Skip));
+    }
+    assert!(matches!(cache.lookup_or_plan(b), PchPlan::Skip));
+}
+
 #[test]
 fn poison_classifier_distinguishes_crashes_from_user_proof_rejections() {
     let mut report = ok_report(Vec::new());

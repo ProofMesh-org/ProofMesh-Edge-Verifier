@@ -250,39 +250,7 @@ impl Updater {
         // 输出写文件而不是管道，候选程序不会因管道写满或孙进程占用而卡住这里。
         let output_path = self.config.state_dir.join("self-check.out");
         let output = File::create(&output_path).map_err(io_err("create self-check output"))?;
-        let mut attempts = 0;
-        let mut child = loop {
-            let stdout = output
-                .try_clone()
-                .map_err(io_err("clone self-check output"))?;
-            match Command::new(candidate)
-                .args(&self.self_check_args)
-                .stdin(Stdio::null())
-                .stdout(stdout)
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => break child,
-                // 其他线程此刻 fork 出的子进程可能短暂继承了写句柄（ETXTBSY）。
-                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
-                    attempts += 1;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(UpdateError::SelfCheckFailed(e.to_string())),
-            }
-        };
-        let deadline = Instant::now() + self.self_check_timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(io_err("wait for self-check"))? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(UpdateError::SelfCheckFailed("timed out".into()));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let status = self.run_check(candidate, &self.self_check_args, &output, None)?;
         drop(output);
         if !status.success() {
             return Err(UpdateError::SelfCheckFailed(status.to_string()));
@@ -301,6 +269,109 @@ impl Updater {
                 "program does not report the version in the manifest".into(),
             ));
         }
+        // 在备份、替换或写入待确认状态之前，还需由新版自己核对实际要求的隔离设置。
+        #[cfg(windows)]
+        super::windows_check::check(self, candidate)?;
         Ok(())
+    }
+
+    pub(super) fn run_check(
+        &self,
+        candidate: &Path,
+        args: &[std::ffi::OsString],
+        output: &File,
+        error: Option<&File>,
+    ) -> Result<std::process::ExitStatus> {
+        #[cfg(all(test, windows))]
+        if let Some(result) = self
+            .check_process
+            .and_then(|run| run(candidate, args, output, error))
+        {
+            return result;
+        }
+        #[cfg(windows)]
+        let deadline = Instant::now() + self.self_check_timeout;
+        let mut attempts = 0;
+        let mut child = loop {
+            let stdout = output
+                .try_clone()
+                .map_err(io_err("clone self-check output"))?;
+            let stderr = match error {
+                Some(file) => {
+                    Stdio::from(file.try_clone().map_err(io_err("clone self-check error"))?)
+                }
+                None => Stdio::null(),
+            };
+            match Command::new(candidate)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+            {
+                Ok(child) => break child,
+                // 其他线程此刻 fork 出的子进程可能短暂继承了写句柄（ETXTBSY）。
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(UpdateError::SelfCheckFailed(e.to_string())),
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            // 非 Windows 保留原有的子进程等待和回收方式。
+            let deadline = Instant::now() + self.self_check_timeout;
+            loop {
+                if let Some(status) = child.try_wait().map_err(io_err("wait for self-check"))? {
+                    return Ok(status);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(UpdateError::SelfCheckFailed("timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        #[cfg(windows)]
+        loop {
+            let result = child.try_wait();
+            match timely(result, Instant::now(), deadline) {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => std::thread::sleep(
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
+                Err(error) => {
+                    // 终止失败或进程迟迟未退出时也要停止换版，不能无限阻塞更新循环。
+                    stop_check(&mut child);
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+// 在读取状态之后看时间。睡眠或调度延迟期间结束的进程也不能越过截止时间。
+#[cfg(windows)]
+pub(super) fn timely<T>(
+    result: io::Result<Option<T>>,
+    observed: Instant,
+    deadline: Instant,
+) -> Result<Option<T>> {
+    if observed >= deadline {
+        return Err(UpdateError::SelfCheckFailed("timed out".into()));
+    }
+    result.map_err(io_err("wait for self-check"))
+}
+
+#[cfg(windows)]
+fn stop_check(child: &mut std::process::Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) && child.kill().is_ok() {
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

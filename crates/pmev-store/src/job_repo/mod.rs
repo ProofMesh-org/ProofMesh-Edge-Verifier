@@ -32,6 +32,7 @@ mod reaper;
 mod records;
 mod recovery;
 mod reports;
+mod resource;
 mod retention;
 mod submit;
 mod transitions;

@@ -103,6 +103,10 @@ impl Rig {
     }
 
     fn enqueue(&self, id: &str, submitter: &str, schedule: JobSchedule) {
+        self.enqueue_at(id, submitter, schedule, now_ms());
+    }
+
+    fn enqueue_at(&self, id: &str, submitter: &str, schedule: JobSchedule, at_ms: u64) {
         let source = "theorem Demo.ok : True := trivial\n";
         let mut payload = payload_for(id, "lean4:l1", "env-v1", source);
         payload["submitter_member_id"] = submitter.into();
@@ -112,7 +116,7 @@ impl Rig {
             request_envelope: None,
             schedule,
         };
-        self.store.enqueue(job, now_ms()).unwrap();
+        self.store.enqueue(job, at_ms).unwrap();
     }
 
     fn leaf(&self, id: &str) {

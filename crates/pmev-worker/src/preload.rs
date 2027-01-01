@@ -91,6 +91,10 @@ struct MmapLock {
 }
 
 impl SandboxRunner for MmapLock {
+    fn ready_for_claim(&self) -> bool {
+        self.sandbox.ready_for_claim()
+    }
+
     fn run(
         &self,
         spec: &ExecSpec,

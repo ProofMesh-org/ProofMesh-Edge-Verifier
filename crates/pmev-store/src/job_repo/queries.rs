@@ -9,6 +9,7 @@ use crate::dag_repo::DAG_MODULE_CAPABILITY;
 use crate::db::Store;
 use crate::error::{Result, StoreError};
 use pmev_contract::edge_v2::MAX_EDGE_TIMEOUT_SECS;
+use pmev_contract::metrics::StatusMetrics;
 use pmev_contract::pm_v1::{
     DraftResult, InternalJobState, JobState, Request, SignedReceipt, StatusView, DRAFT_CAPABILITY,
 };
@@ -108,7 +109,10 @@ impl Store {
         self.read_single(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT request_envelope, state, authoritative_attempts, outcome, failure_class,
-                        detail, winner_worker_id, signed_payload, signed_mac, signed_kid
+                        detail, winner_worker_id, signed_payload, signed_mac, signed_kid,
+                        created_at_ms, first_started_at_ms,
+                        (SELECT l.submission_reply FROM job_leases l
+                         WHERE l.job_id = jobs.job_id AND l.epoch = jobs.last_epoch)
                  FROM jobs
                  WHERE lane_id = ?1 AND request_id = ?2
                    AND canary_kind IS NULL AND capability <> ?3",
@@ -121,7 +125,7 @@ impl Store {
             let request = parse_envelope(&request_envelope)?;
             let state = JobState::from(parse_enum::<InternalJobState>(r.get(1)?)?);
             let attempts = small(r.get(2)?);
-            let view = if state != JobState::Completed {
+            let mut view = if state != JobState::Completed {
                 StatusView::unsettled(request, state, attempts)
             } else if request.capability == DRAFT_CAPABILITY {
                 let result = DraftResult {
@@ -139,6 +143,24 @@ impl Store {
                 };
                 StatusView::signed(request, attempts, signed)
             };
+            // One snapshot. Never borrow measurements from a previous attempt,
+            // even if both leases used the same authoritative attempt number.
+            #[derive(serde::Deserialize)]
+            struct StoredTelemetry {
+                metrics: StatusMetrics,
+            }
+            let mut metrics = r
+                .get::<_, Option<String>>(12)?
+                .and_then(|reply| serde_json::from_str::<StoredTelemetry>(&reply).ok())
+                .map(|entry| entry.metrics)
+                .unwrap_or_default();
+            let created = uint(r.get(10)?);
+            metrics.queue_wait_ms = r
+                .get::<_, Option<i64>>(11)?
+                .and_then(|start| uint(start).checked_sub(created));
+            if metrics != StatusMetrics::default() {
+                view.metrics = Some(metrics);
+            }
             Ok(Some(JobStatus {
                 request_envelope,
                 view,

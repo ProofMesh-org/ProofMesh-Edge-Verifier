@@ -16,6 +16,9 @@ Output:
 The order is fixed: relocate, pack, sign. The signed manifest records the final addresses.
 Releases are signed offline by separate key holders; see deploy/release/BASE_PACKS.md. For local
 tests, --key signs at once and writes OUT/packs instead. This script never opens the key files.
+
+When workers load Lean's libraries separately, pass the matching lib/lean directory
+with --reserve-lib. Its files keep their original addresses and are not added to OUT.
 """
 
 import argparse
@@ -110,7 +113,7 @@ def resolve_slots_path(path: Path) -> Path:
 
 def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = None,
          only: list[str] | None = None, jobs: int = 4,
-         reserve: list[Path] | None = None) -> dict:
+         reserve: list[Path] | None = None, reserve_libs: list[Path] | None = None) -> dict:
     if out.exists():
         raise CookError(f"{out} already exists")
     groups, (version, githash) = discover(libs, only or [])
@@ -126,6 +129,8 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
         command = [str(relocator)]
         for slots_path in reserved_slots:
             command.extend(["--reserve-slots", str(slots_path)])
+        for lib in reserve_libs or []:
+            command.extend(["--reserve-lib", str(lib)])
         command.extend([str(jobs), str(staging / "slots.txt")])
         if previous_slots:
             command.append(str(previous_slots))
@@ -180,6 +185,12 @@ def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 
     return out
 
 
+def nonempty_path(value: str) -> Path:
+    if value == "":  # Path("") would silently select the current directory.
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(value)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lib", type=Path, action="append", required=True,
@@ -189,6 +200,8 @@ def main() -> int:
     parser.add_argument("--previous", type=Path, help="earlier output or slots.txt whose addresses are kept")
     parser.add_argument("--reserve", type=Path, action="append", default=[],
                         help="cooked directory or slots.txt whose address slots stay reserved (for extension packs); repeatable")
+    parser.add_argument("--reserve-lib", type=nonempty_path, action="append", default=[],
+                        help="lib/lean directory loaded separately by workers; avoid its addresses without packing it; repeatable")
     parser.add_argument("--only", action="append", help="top-level module name to include; repeatable")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build packs")
@@ -209,7 +222,8 @@ def main() -> int:
         parser.error("--raw-limit must be positive")
     try:
         jobs = max(1, args.jobs)
-        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs, args.reserve)
+        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs,
+                        reserve=args.reserve, reserve_libs=args.reserve_lib)
         packs = args.packer and pack(
             args.out, args.packer, args.key, args.epoch, args.level,
             raw_limit=args.raw_limit, jobs=jobs, prefix=args.pack_prefix,

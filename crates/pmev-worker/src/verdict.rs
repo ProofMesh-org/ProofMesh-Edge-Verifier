@@ -12,7 +12,7 @@ mod limits;
 #[cfg(test)]
 mod tests;
 
-use diagnostics::{diagnostics, passed_text, render};
+use diagnostics::{diagnostics, passed_text};
 use limits::lean_limit;
 pub use limits::stopped_by_limits;
 use pmev_contract::edge_v2::{EdgeResult, FailedReport};
@@ -139,7 +139,7 @@ pub fn classify(report: &ExecReport, want: &Expectation<'_>, redact: &Redactor) 
         return Verdict::resource(detail);
     }
     if messages.iter().any(Message::is_import_failure) {
-        return Verdict::environment(&redact.clean(&render(&messages)));
+        return Verdict::environment(&diagnostics(&messages, redact));
     }
     match report.termination {
         Termination::Exited(0) => audit(&messages, want, redact),

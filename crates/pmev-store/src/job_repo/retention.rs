@@ -79,6 +79,7 @@ impl Store {
                         [row.0],
                     )?);
                 }
+                super::resource::prune(conn, row.0)?;
                 conn.prepare_cached("DELETE FROM jobs WHERE job_id = ?1")?
                     .execute([row.0])?;
             }

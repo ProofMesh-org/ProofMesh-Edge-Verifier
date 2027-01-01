@@ -28,7 +28,11 @@ impl<E: JobEngine> Runner<'_, E> {
         let mut refresh = None;
         while !self.stopping() {
             let early = refresh.is_some();
-            let capacity = refresh.take().unwrap_or_else(|| self.capacity_report());
+            let mut capacity = refresh.take().unwrap_or_else(|| self.capacity_report());
+            // 提前刷新也要复查。只在发心跳时探测，不在等待或写状态时重复调用。
+            if !capacity.capabilities.is_empty() && self.recheck_sandbox().is_err() {
+                capacity = self.capacity_report();
+            }
             let negotiated = self.client.accepts_capacity_report();
             let busy = negotiated
                 && capacity.capacity_reason == "slots_busy"

@@ -30,6 +30,7 @@ use filesystem::relative_path;
 pub(crate) use filesystem::{
     ensure_dir, has_other_links, hex_name, remove, set_read_only, sync_dir,
 };
+pub(crate) use objects::ObjectWriter;
 #[cfg(target_os = "linux")]
 use stamps::link_identity;
 use stamps::{verification_stamp, FileStamp, VerificationStamp};

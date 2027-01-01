@@ -1,0 +1,67 @@
+name: Docker sandbox
+on:
+  pull_request:
+    branches: [dev, main]
+    paths: ['deploy/docker/**', '.github/workflows/docker-worker.yml', 'crates/pmev-sandbox/**', 'crates/pmev-worker/**']
+  push:
+    tags: ['worker-compose-v*']
+permissions:
+  contents: read
+jobs:
+  nested:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      image: ${{ steps.test.outputs.image }}
+      image_id: ${{ steps.test.outputs.image_id }}
+      revision: ${{ steps.test.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: test
+        run: bash deploy/docker/ci.sh
+      - name: Archive and reload the tested image
+        env:
+          TESTED_IMAGE: ${{ steps.test.outputs.image }}
+          TESTED_ID: ${{ steps.test.outputs.image_id }}
+          TESTED_REVISION: ${{ steps.test.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect -f '{{.Id}}' "$TESTED_IMAGE")" = "$TESTED_ID"
+          docker save "$TESTED_IMAGE" > "${RUNNER_TEMP}/worker.tar"
+          docker image rm "$TESTED_IMAGE"
+          docker load -i "${RUNNER_TEMP}/worker.tar"
+          test "$(docker image inspect -f '{{.Id}}' "$TESTED_IMAGE")" = "$TESTED_ID"
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TESTED_IMAGE")" = "$TESTED_REVISION"
+      - if: startsWith(github.ref, 'refs/tags/worker-compose-v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker
+          path: ${{ runner.temp }}/worker.tar
+  publish:
+    if: startsWith(github.ref, 'refs/tags/worker-compose-v')
+    needs: nested
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TESTED_IMAGE: ${{ needs.nested.outputs.image }}
+          TESTED_ID: ${{ needs.nested.outputs.image_id }}
+          TESTED_REVISION: ${{ needs.nested.outputs.revision }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/proofmesh-org/pmev-worker
+          tag=${GITHUB_REF_NAME#worker-compose-v}
+          docker load -i worker.tar
+          test "$TESTED_REVISION" = "$GITHUB_SHA"
+          test "$(docker image inspect -f '{{.Id}}' "$TESTED_IMAGE")" = "$TESTED_ID"
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TESTED_IMAGE")" = "$TESTED_REVISION"
+          docker tag "$TESTED_ID" "$image:$tag"
+          test "$(docker image inspect -f '{{.Id}}' "$image:$tag")" = "$TESTED_ID"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$tag"
