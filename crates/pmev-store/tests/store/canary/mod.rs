@@ -11,6 +11,7 @@ use std::sync::{
 };
 
 mod draft;
+mod idle;
 
 fn canary(id: &str) -> NewCanary {
     let mut job = job(&format!("req-{id}"), FORMAL);

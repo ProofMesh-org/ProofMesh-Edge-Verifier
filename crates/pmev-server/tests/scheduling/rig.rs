@@ -22,6 +22,7 @@ async fn rig_in(dir: Arc<TempDir>, pack: Arc<Pack>) -> Rig {
     };
     let edge = EdgeConfig {
         formal_compute: false,
+        idle_formal_probation: false,
         formal_reviewer_worker: None,
         formal_callback: None,
         draft_probation: false,

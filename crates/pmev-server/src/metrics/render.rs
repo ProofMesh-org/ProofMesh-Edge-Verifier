@@ -14,6 +14,18 @@ impl Metrics {
                 self.edge_claims_queued.get(),
             ),
             (
+                "pmev_idle_formal_leases_total",
+                "counter",
+                "Formal probation leases claimed without a business pick, including retries.",
+                self.idle_formal_leases.get(),
+            ),
+            (
+                "pmev_idle_formal_no_sample_total",
+                "counter",
+                "Eligible idle checks without a usable question, by lane attempt.",
+                self.idle_formal_no_sample.get(),
+            ),
+            (
                 "pmev_draft_probes_assigned_total",
                 "counter",
                 "Internal draft probes leased.",

@@ -277,6 +277,18 @@ pub(super) async fn claim(
         end_wait().await;
         return Ok(no_content());
     }
+    // Only an existing formal verifier in probation can take a stock exam.
+    // A draft grant or a restricted permit never confers this authority.
+    let idle_member = (edge.config.idle_formal_probation
+        && formal
+        && formal_lane
+        && !central
+        && admission.idle()
+        && record.trust_state == TrustState::Probation
+        && super::canary::can_requalify(record)
+        && probe.is_none()
+        && grant.is_none())
+    .then_some(caller.identity.member_id.as_str());
     let demand = Arc::new(Demand {
         pilot_reviewer: edge
             .config
@@ -310,6 +322,7 @@ pub(super) async fn claim(
                 &edge.metrics,
                 demand.clone(),
                 probe.clone(),
+                idle_member,
                 end_wait(),
             )
             .await
@@ -376,6 +389,15 @@ pub(super) async fn claim(
                     }
                 }
                 let current = Admission::read(&edge, &identity, draft, phase).await?;
+                if offer.idle_formal
+                    && (!current.idle()
+                        || current.record.trust_state != TrustState::Probation
+                        || !super::canary::can_requalify(&current.record)
+                        || now_ms().saturating_sub(current.record.last_seen_at_ms)
+                            > crate::internal_api::ONLINE_WINDOW_MS)
+                {
+                    return Ok(no_content());
+                }
                 if !current.allows_delivery(&edge, &admission, &request, &demand, &offer.claimed)
                     || !edge.dispatcher.deliver(&poll, offer)
                 {

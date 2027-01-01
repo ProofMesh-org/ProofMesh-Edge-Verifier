@@ -16,6 +16,7 @@ use std::sync::Arc;
 const ENV: &str = "lean-test";
 const WORKER: &str = "edge-a";
 const MEMBER: &str = "member-a";
+mod acquire_idle;
 mod audits;
 struct Checker;
 impl TrustedChecker for Checker {

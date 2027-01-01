@@ -1,8 +1,9 @@
 //! Matches waiting long polls with jobs.
 //!
-//! A single business planner, with at most one background batch of draft probes.
+//! A single business planner, with at most one bounded background batch of exams.
 //! The scheduler says who gets what; the store has the last word.
 
+mod idle;
 mod probes;
 mod restricted;
 mod rotation;
@@ -70,6 +71,7 @@ impl Demand {
 /// the lease back, so a vanished client delays nothing.
 pub struct Offer {
     pub claimed: ClaimedJob,
+    pub(super) idle_formal: bool,
     store: Store,
     gate: BlockingGate,
     wake: Arc<Notify>,
@@ -135,6 +137,7 @@ impl Drop for Offer {
 struct Waiter {
     poll: Poll,
     probe: Option<Probe>,
+    idle_member: Option<String>,
     demand: Arc<Demand>,
     /// Not tried yet.
     fresh: bool,
@@ -158,6 +161,7 @@ struct Queue {
     polls: HashMap<String, Weak<AtomicBool>>,
     waiting: HashMap<String, Waiter>,
     turns: Rotation,
+    idle: idle::Turns,
 }
 
 impl Queue {
@@ -310,6 +314,7 @@ impl Dispatcher {
         metrics: &crate::metrics::Metrics,
         demand: Arc<Demand>,
         mut probe: Option<Probe>,
+        idle_member: Option<&str>,
         end_wait: impl std::future::Future<Output = ()>,
     ) -> Option<Offer> {
         let (reply, mut offer) = oneshot::channel();
@@ -328,6 +333,7 @@ impl Dispatcher {
                 Waiter {
                     poll: poll.clone(),
                     probe,
+                    idle_member: idle_member.map(str::to_ascii_lowercase),
                     demand,
                     fresh: true,
                     reply,
@@ -361,14 +367,9 @@ impl Dispatcher {
                 woken.set(self.wake.notified());
                 woken.as_mut().enable();
             }
-            let enabled = self.canaries.draft_enabled();
-            let due = enabled && background.is_empty() && Instant::now() >= next_batch;
-            let batch = self.pass(everyone, due).await;
-            if !batch.is_empty() {
-                background.spawn(self.clone().pass_probes(batch));
-            } else if due {
-                next_batch = Instant::now() + PROBE_INTERVAL;
-            }
+            let timer = self
+                .schedule(everyone, &mut background, &mut next_batch)
+                .await;
             everyone = tokio::select! {
                 biased;
                 () = stopped(&mut shutdown) => {
@@ -376,7 +377,7 @@ impl Dispatcher {
                     background.shutdown().await;
                     return;
                 }
-                all = probes::next_timer(&mut tick, &mut background, &mut next_batch, enabled) => all,
+                all = probes::next_timer(&mut tick, &mut background, &mut next_batch, timer) => all,
                 () = &mut woken => true,
                 mask = self.canaries.draft_wake() => {
                     self.lock().turns.restocked(mask);
@@ -387,33 +388,71 @@ impl Dispatcher {
         }
     }
 
-    async fn pass(&self, everyone: bool, probing: bool) -> Vec<Arc<Demand>> {
+    /// Return whether a batch deadline needs a wake of its own.
+    async fn schedule(
+        self: &Arc<Self>,
+        everyone: bool,
+        background: &mut JoinSet<Instant>,
+        next_batch: &mut Instant,
+    ) -> bool {
+        let drafts = self.canaries.draft_enabled();
+        let due = background.is_empty() && Instant::now() >= *next_batch;
+        let (batch, deferred_idle) = self.pass(everyone, due).await;
+        if !batch.is_empty() {
+            background.spawn(self.clone().pass_probes(batch));
+        } else if due {
+            // Bound assessment scans on arrivals even with drafts disabled.
+            *next_batch = Instant::now() + PROBE_INTERVAL;
+        }
+        // An idle-only queue needs no periodic 200 ms wake. Retry a poll
+        // that arrived in the gap before the next (possibly 1 s) timeout.
+        drafts || deferred_idle
+    }
+
+    async fn pass(&self, everyone: bool, probing: bool) -> (Vec<Arc<Demand>>, bool) {
         // Take one snapshot. A poll arriving during placement has neither
         // participated in business matching nor earned a probe this pass.
         // All reads in this pass schedule queue turns. Lease and permission
         // checks take their own wall time in the claim paths.
         use rotation::turn_ms as now_ms;
         let mut open = HashMap::new();
+        let mut idle_requested = false;
+        let mut deferred_idle = false;
         let mut batch = {
             let mut queue = self.lock();
             let now = now_ms();
             if everyone {
                 queue.polls.retain(|_, token| token.strong_count() > 0);
                 queue.turns.sweep(now);
+                queue.idle.sweep(now);
             }
+            // A full business scan may fall between two draft batches.
+            // Include due idle polls on the batch timer as well, or a poll
+            // whose fresh business attempt just missed it can wait forever.
+            let queue = &mut *queue;
+            let idle = &queue.idle;
             queue.waiting.retain(|worker, waiter| {
                 if waiter.reply.is_closed() {
                     return false;
                 }
-                if everyone || waiter.fresh {
+                if !probing && waiter.idle_member.is_some() && !waiter.demand.filters.is_empty() {
+                    deferred_idle = true;
+                }
+                let idle_due = probing
+                    && waiter
+                        .idle_member
+                        .as_deref()
+                        .is_some_and(|m| idle.due(m, now));
+                if everyone || waiter.fresh || idle_due {
                     waiter.fresh = false;
                     if !waiter.demand.filters.is_empty() {
+                        idle_requested |= idle_due;
                         open.insert(worker.clone(), waiter.demand.clone());
                     }
                 }
                 true
             });
-            if probing {
+            if probing && self.canaries.draft_enabled() {
                 queue.turns.batch(&queue.waiting, now)
             } else {
                 Vec::new()
@@ -438,12 +477,15 @@ impl Dispatcher {
                         queue.defer_mixed(d, now);
                     }
                     batch.retain(|d| d.filters.is_empty());
-                    break;
+                    return (batch, deferred_idle);
                 }
             }
         }
         batch.retain(|d| d.filters.is_empty() || open.contains_key(&d.worker_id));
-        batch
+        if idle_requested && !open.is_empty() {
+            self.lock().add_idle(&open, &mut batch, now_ms());
+        }
+        (batch, deferred_idle)
     }
 
     /// Carry out one plan. Says whether another one might place more jobs.
@@ -505,6 +547,7 @@ impl Dispatcher {
     fn offer(&self, claimed: ClaimedJob) -> Offer {
         Offer {
             claimed,
+            idle_formal: false,
             store: self.store.clone(),
             gate: self.gate.clone(),
             wake: self.wake.clone(),

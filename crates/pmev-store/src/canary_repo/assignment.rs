@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// The member of worker w has touched the work of job j, in any lane, on any
 /// device. Check this before limiting the sample and again at assignment.
-pub(super) const MEMBER_SAW_WORK: &str = "EXISTS (SELECT 1 FROM jobs seen
+pub(crate) const MEMBER_SAW_WORK: &str = "EXISTS (SELECT 1 FROM jobs seen
              WHERE seen.project_id = j.project_id AND seen.work_id = j.work_id
                AND (seen.submitter_member_id = w.member_id COLLATE NOCASE
                  OR EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = seen.job_id
@@ -26,7 +26,7 @@ const CANARY_COLUMNS: &str = "c.canary_id, c.record, j.request_id, j.state, c.wo
 /// A short retention window can remove the original execution history before
 /// the sample expires. Never infer independence from missing leases. The
 /// original also has to predate the sample, even if an ID was later reused.
-pub(super) const FORMAL_SOURCE_PRESENT: &str = "EXISTS (SELECT 1 FROM jobs origin
+pub(crate) const FORMAL_SOURCE_PRESENT: &str = "EXISTS (SELECT 1 FROM jobs origin
              WHERE origin.lane_id = j.lane_id AND origin.job_id < j.job_id
                AND origin.request_id = CASE WHEN json_valid(canaries.record)
                    THEN json_extract(canaries.record, '$.origin_request_id') END
@@ -92,7 +92,7 @@ pub(crate) fn probe_claim_allowed(
         .query_row(params![job_id, worker], |r| r.get(0))?)
 }
 
-pub(super) fn stored(r: &Row<'_>) -> Result<StoredCanary> {
+pub(crate) fn stored(r: &Row<'_>) -> Result<StoredCanary> {
     Ok(StoredCanary {
         canary_id: r.get(0)?,
         record: r.get(1)?,
@@ -373,16 +373,28 @@ impl Store {
     /// Retire stale stock only if nobody leased or submitted it between
     /// inspection of the record and this write.
     pub fn withdraw_queued_probe(&self, canary_id: &str, now_ms: u64) -> Result<bool> {
-        self.withdraw_queued(canary_id, now_ms, true)
+        self.withdraw_queued(canary_id, now_ms, true, false)
     }
 
     /// Retiring unusable restricted stock must never revoke a concurrently
     /// delivered lease or discard an answer already waiting for judgement.
     pub fn withdraw_queued_audit(&self, canary_id: &str, now_ms: u64) -> Result<bool> {
-        self.withdraw_queued(canary_id, now_ms, false)
+        self.withdraw_queued(canary_id, now_ms, false, false)
     }
 
-    fn withdraw_queued(&self, canary_id: &str, now_ms: u64, probe: bool) -> Result<bool> {
+    /// A stale internal formal sample may belong to a glue lane. The
+    /// transaction must still see an undelivered, non-probe question.
+    pub fn withdraw_queued_formal(&self, canary_id: &str, now_ms: u64) -> Result<bool> {
+        self.withdraw_queued(canary_id, now_ms, false, true)
+    }
+
+    fn withdraw_queued(
+        &self,
+        canary_id: &str,
+        now_ms: u64,
+        probe: bool,
+        all_formal: bool,
+    ) -> Result<bool> {
         let now = int(now_ms)?;
         let id = canary_id.to_owned();
         self.write(Durability::Normal, move |conn, _| {
@@ -393,9 +405,10 @@ impl Store {
                    AND ((?2 AND j.canary_kind = 'draft_probe' AND j.capability = 'lean4:l1-draft')
                      OR (?2 AND j.canary_kind = 'formal_probe' AND j.capability = 'lean4:l1')
                      OR (NOT ?2 AND j.canary_kind NOT IN ('draft_probe','formal_probe')
-                         AND j.capability = 'lean4:l1' AND j.lane_id = 'L1'))",
+                         AND ((j.capability = 'lean4:l1' AND j.lane_id = 'L1')
+                           OR (?3 AND j.capability IN ('lean4:l1','lean4:l1-glue')))))",
                 )?
-                .query_row(params![id, probe], |r| r.get(0))
+                .query_row(params![id, probe, all_formal], |r| r.get(0))
                 .optional()?;
             let Some(job_id) = job_id else {
                 return Ok(false);

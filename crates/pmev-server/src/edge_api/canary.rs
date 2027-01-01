@@ -1,13 +1,14 @@
 //! Runs the canary engine of `pmev-scheduler` on the store.
 //!
 //! Three separate activities: stock is forged in the background, because it needs
-//! kernel runs; a canary takes the place of a real job at the moment one would be
-//! handed out; results are judged after they were recorded. Without a trusted checker
+//! kernel runs. A canary can replace a real pick or occupy an idle probation
+//! poll. Results are judged after they were recorded. Without a trusted checker
 //! for an environment none of this happens there, and the metrics say so.
 
 pub(super) mod draft;
 mod eligibility;
 mod formal;
+mod idle;
 mod judge;
 mod lane_store;
 mod stock;

@@ -1,4 +1,18 @@
 #[test]
+fn idle_formal_probation_requires_explicit_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vars, _) = edge_fixture(&dir);
+    let key = "PM_VERIFY_EDGE_IDLE_FORMAL_PROBATION";
+    assert!(!load(&vars).unwrap().edge.unwrap().idle_formal_probation);
+    vars.insert(key.into(), "yes".into());
+    rejects(&vars, "0 or 1");
+    vars.insert(key.into(), "1".into());
+    let edge = load(&vars).unwrap().edge.unwrap();
+    assert!(edge.idle_formal_probation);
+    assert!(!edge.draft_probation && !edge.formal_compute);
+}
+
+#[test]
 fn formal_compute_is_separate_and_requires_draft_probation() {
     let dir = tempfile::tempdir().unwrap();
     let (mut vars, _) = edge_fixture(&dir);

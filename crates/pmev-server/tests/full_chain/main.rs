@@ -8,6 +8,7 @@ mod central_files;
 #[path = "../common/mod.rs"]
 mod common;
 mod formal_probation;
+mod idle_formal;
 mod mathlib_packs;
 mod node;
 #[allow(dead_code)] // The judge is copied whole.

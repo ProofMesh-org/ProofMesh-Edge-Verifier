@@ -18,6 +18,7 @@ const MAX_ENVIRONMENTS: usize = 256;
 pub(super) enum Probe<'a> {
     Draft(&'a DraftProgress),
     Formal,
+    Idle(Option<pmev_contract::edge_v2::MemoryClass>),
 }
 
 pub(super) fn find_candidates(
@@ -33,10 +34,11 @@ pub(super) fn find_candidates(
     let mut found = Vec::new();
     let environments = serde_json::to_string(&filter.environment_ids)
         .map_err(|_| StoreError::Invalid("invalid environment_ids"))?;
-    let sql = if probe.is_some() {
-        probe_sql(matches!(probe, Some(Probe::Formal)))
-    } else {
-        candidate_sql(filter.request_id.is_some())
+    let sql = match probe {
+        Some(Probe::Idle(class)) => super::idle::sql(class),
+        Some(Probe::Draft(_)) => probe_sql(false),
+        Some(Probe::Formal) => probe_sql(true),
+        None => candidate_sql(filter.request_id.is_some()),
     };
     let mut stmt = conn.prepare_cached(&sql)?;
     // Recheck in both the planning snapshot and the lease transaction. An
