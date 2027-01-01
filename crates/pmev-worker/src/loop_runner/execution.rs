@@ -15,6 +15,7 @@ use super::{
     TICK,
 };
 use crate::client::{Assigned, CallError};
+use crate::timing;
 
 impl JobControl {
     pub fn new(deadline: Instant) -> Self {
@@ -180,8 +181,17 @@ impl<E: JobEngine> Runner<'_, E> {
         r2_upload: bool,
     ) -> Result<(), DeclineReason> {
         let began = Instant::now();
-        let prepared = self.prepare(job, control)?;
+        let preparing = timing::begin();
+        let prepared = self.prepare(job, control);
+        let status = match &prepared {
+            Ok(_) => "ok",
+            Err(_) if control.cancelled() => "cancel",
+            Err(_) => "error",
+        };
+        timing::emit("prepare", Some(&lease.lease_id), preparing, status, None);
+        let prepared = prepared?;
         self.start(lease, control)?;
+        let exec_at = timing::begin();
         let submission = catch_unwind(AssertUnwindSafe(|| {
             // 开工请求在途时条件也可能改变。已计次的租约只能报故障。
             if self.recheck_sandbox().is_err() {
@@ -190,7 +200,9 @@ impl<E: JobEngine> Runner<'_, E> {
             self.engine.execute(prepared, job, control)
         }))
         .unwrap_or_else(|_| infra_fault(FailureClass::Environment, "internal worker error"));
+        let lean_ms = control.compile.get().map(|sample| sample.wall_ms);
         if let Some(stop @ (Stop::LeaseLost | Stop::Cancelled)) = control.delivery_stop() {
+            timing::emit("execute", Some(&lease.lease_id), exec_at, "cancel", lean_ms);
             log!("{}: {}; result discarded", lease.lease_id, stop.as_str());
             return Ok(());
         }
@@ -206,8 +218,29 @@ impl<E: JobEngine> Runner<'_, E> {
                 "result does not fit the capability",
             )
         };
-        self.submit(lease, control, began, submission, r2_upload);
+        // 正常判定无论通过或拒绝都表示执行完成，不记录证明判定结果。
+        let status = match &*submission.result {
+            _ if control.cancelled() => "cancel",
+            EdgeResult::OomExceededTier(_) | EdgeResult::InfraFault(_) => "error",
+            _ => "ok",
+        };
+        timing::emit("execute", Some(&lease.lease_id), exec_at, status, lean_ms);
+        self.timed_submit(lease, control, began, submission, r2_upload);
         Ok(())
+    }
+
+    fn timed_submit(
+        &self,
+        lease: &LeaseRef,
+        control: &JobControl,
+        began: Instant,
+        submission: super::Submission,
+        r2_upload: bool,
+    ) {
+        let start = timing::begin();
+        self.submit(lease, control, began, submission, r2_upload);
+        // 送达、拒绝和放弃都返回 ()。empty 只记录外层结束，送达须核对单次 submit。
+        timing::emit("submit_all", Some(&lease.lease_id), start, "empty", None);
     }
 
     pub(super) fn prepare(
@@ -329,7 +362,7 @@ impl<E: JobEngine> Runner<'_, E> {
                         FailureClass::Environment,
                         "the node gave up before running the job",
                     );
-                    self.submit(lease, control, Instant::now(), fault, false);
+                    self.timed_submit(lease, control, Instant::now(), fault, false);
                     return;
                 }
                 Err(error) => {

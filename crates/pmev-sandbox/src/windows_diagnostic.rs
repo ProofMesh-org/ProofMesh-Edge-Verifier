@@ -62,7 +62,12 @@ fn volume(letter: u8) -> io::Result<String> {
     Ok(name)
 }
 
-fn open_component(parent: Option<&File>, name: &str, directory: bool) -> io::Result<File> {
+fn open_component(
+    parent: Option<&File>,
+    name: &str,
+    directory: bool,
+    pin: bool,
+) -> io::Result<File> {
     let mut wide: Vec<_> = name.encode_utf16().collect();
     let length = u16::try_from(size_of_val(wide.as_slice())).map_err(|_| denied())?;
     let object_name = UNICODE_STRING {
@@ -95,7 +100,11 @@ fn open_component(parent: Option<&File>, name: &str, directory: bool) -> io::Res
             access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             &attrs,
             &mut IO_STATUS_BLOCK::default(),
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            if pin && !directory {
+                FILE_SHARE_READ
+            } else {
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            },
             kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
         )
     })?;
@@ -149,7 +158,7 @@ fn valid_component(part: &str) -> bool {
     })
 }
 
-fn open_checked(path: &Path, directory: bool) -> io::Result<File> {
+fn open_checked(path: &Path, directory: bool, pin: bool) -> io::Result<File> {
     let path = path.to_str().ok_or_else(denied)?;
     let [letter, b':', b'\\' | b'/', ..] = path.as_bytes() else {
         return Err(denied());
@@ -158,22 +167,32 @@ fn open_checked(path: &Path, directory: bool) -> io::Result<File> {
     if !letter.is_ascii_alphabetic() || !parts.clone().all(valid_component) {
         return Err(denied());
     }
-    let mut current = open_component(None, &volume(*letter)?, true)?;
+    let mut current = open_component(None, &volume(*letter)?, true, false)?;
     let mut parts = parts.peekable();
     while let Some(part) = parts.next() {
-        current = open_component(Some(&current), part, directory || parts.peek().is_some())?;
+        current = open_component(
+            Some(&current),
+            part,
+            directory || parts.peek().is_some(),
+            pin,
+        )?;
     }
     Ok(current)
 }
 
 /// Return the same read-only, single-link local file that passed the checks.
 pub fn open_local(path: &Path) -> io::Result<File> {
-    open_checked(path, false)
+    open_checked(path, false, false)
+}
+
+/// Keep the same checked file open for shared reading only, without reopening by name.
+pub fn open_pinned_local(path: &Path) -> io::Result<File> {
+    open_checked(path, false, true)
 }
 
 /// Query the caller's free bytes on the existing cache directory's volume.
 pub fn available_bytes(path: &Path) -> io::Result<u64> {
-    let dir = open_checked(path, true)?;
+    let dir = open_checked(path, true, false)?;
     let mut size = FILE_FS_FULL_SIZE_INFORMATION::default();
     // SAFETY: Synchronous directory handle, matching information class and buffer size.
     check(unsafe {
@@ -229,6 +248,12 @@ mod tests {
         let mut text = String::new();
         open_local(&path)?.read_to_string(&mut text)?;
         assert_eq!(text, "test");
+        let pinned = open_pinned_local(&path)?;
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(open_local(&path).is_ok());
+        drop(pinned);
+        fs::OpenOptions::new().write(true).open(&path)?;
         available_bytes(&dir)?;
         assert!(open_local(&dir).is_err());
         assert!(available_bytes(&path).is_err());

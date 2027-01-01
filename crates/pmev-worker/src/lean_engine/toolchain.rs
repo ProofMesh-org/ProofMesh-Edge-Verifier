@@ -104,6 +104,27 @@ impl Toolchain {
         threads: u16,
     ) -> Result<ExecReport, String> {
         const SOURCE: &str = "import Lean\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n";
+        self.run_sum(sandbox, scratch, threads, SOURCE)
+    }
+
+    // A minimal draft worker need only ship Init. Keep the original benchmark unchanged.
+    #[cfg(windows)]
+    pub(crate) fn startup_sum(
+        &self,
+        sandbox: &dyn SandboxRunner,
+        scratch: &Path,
+    ) -> Result<ExecReport, String> {
+        const SOURCE: &str = "import Init\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n";
+        self.run_sum(sandbox, scratch, 1, SOURCE)
+    }
+
+    fn run_sum(
+        &self,
+        sandbox: &dyn SandboxRunner,
+        scratch: &Path,
+        threads: u16,
+        source: &'static str,
+    ) -> Result<ExecReport, String> {
         fresh_dir(scratch).map_err(scratch_error)?;
         let spec = ExecSpec {
             program: self.lean.clone(),
@@ -111,7 +132,7 @@ impl Toolchain {
             env: base_environment(scratch).map_err(check_error)?,
             read_only: vec![self.root.clone()],
             scratch: scratch.to_owned(),
-            stdin: SOURCE.into(),
+            stdin: source.into(),
             ..ExecSpec::default()
         };
         let limits = sandbox_limits(4096 * MIB, 0, PROBE_TIMEOUT, 64);

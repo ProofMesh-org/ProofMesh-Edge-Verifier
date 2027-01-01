@@ -25,20 +25,24 @@ pub(super) async fn start(
     body: Body,
 ) -> Result<Response, EdgeError> {
     let caller = edge.admit(peer, &headers, Duration::ZERO).await?;
+    super::timing::mark("admitted");
     let request: StartRequest = edge
         .receive(&caller, body, |m: &StartRequest| &m.worker_id)
         .await?;
+    super::timing::mark("decoded");
     edge.authorize_lease(&caller, &request.lease).await?;
     let shared = edge.clone();
-    let expires_at_ms = blocking(&edge.writes, move || {
+    let (expires_at_ms, lease_id) = blocking(&edge.writes, move || {
         let lease = shared.resolve(&request.lease)?;
         let expires = shared
             .store
             .start(&lease, &request.worker_id, RUN_TTL_MS, now_ms())?;
         shared.extensions.renew(&lease.lease_id, expires);
-        Ok(expires)
+        Ok((expires, lease.lease_id))
     })
     .await?;
+    super::timing::mark("processed");
+    super::timing::bind(&lease_id);
     message(&StartResponse {
         protocol_version: EDGE_PROTOCOL_VERSION,
         expires_at_ms,

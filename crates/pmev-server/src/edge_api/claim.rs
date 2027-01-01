@@ -7,6 +7,7 @@ use super::assign::{memory_cap_mb, MIN_MEMORY_CAP_MB};
 use super::dispatch::{Demand, PilotReviewer};
 use super::prepare::Prepared;
 use super::protocol::{answer, no_content};
+use super::timing;
 use super::{blocking, Caller, Edge, EdgeError, Identity, Shared, LOG_TARGET, TROUBLE_PAUSE_MS};
 use crate::http_util::stopped;
 use crate::metrics::FormalLimit;
@@ -105,9 +106,11 @@ pub(super) async fn claim(
     body: Body,
 ) -> Result<Response, EdgeError> {
     let caller = edge.admit(peer, &headers, edge.config.auth_ttl).await?;
+    timing::mark("admitted");
     let request: ClaimRequest = edge
         .receive(&caller, body, |m: &ClaimRequest| &m.worker_id)
         .await?;
+    timing::mark("decoded");
     let poll = edge.dispatcher.begin_poll(&request.worker_id);
     let reports = edge.metrics.capacity_reports();
     if edge.config.formal_compute {
@@ -300,6 +303,7 @@ pub(super) async fn claim(
         active_leases: active,
         slots,
     });
+    timing::mark("ready");
     loop {
         let offer = if let Some(assessment) = assessment.take() {
             assessment
@@ -376,10 +380,15 @@ pub(super) async fn claim(
                     }
                 }
                 let current = Admission::read(&edge, &identity, draft, phase).await?;
+                let timing_id = timing::delivery_id(&offer.claimed.lease.lease_id);
                 if !current.allows_delivery(&edge, &admission, &request, &demand, &offer.claimed)
                     || !edge.dispatcher.deliver(&poll, offer)
                 {
                     return Ok(no_content());
+                }
+                if let Some(id) = timing_id {
+                    timing::bind(&id);
+                    timing::mark("delivered");
                 }
                 edge.metrics.r2_pack_grants.add(grants);
                 let mut response = answer(StatusCode::OK, assignment);

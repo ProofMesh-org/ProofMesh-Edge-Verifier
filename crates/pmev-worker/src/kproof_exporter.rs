@@ -26,6 +26,8 @@ const MIN_EXPORT_TIME: Duration = Duration::from_secs(1);
 /// 一个 `kproof-export` 程序。olean 格式随 Lean 版本变化，所以只能配同版本的工具链。
 #[derive(Debug)]
 pub struct ExportTool {
+    #[cfg(windows)]
+    _program_guard: Option<fs::File>,
     program: PathBuf,
     dir: PathBuf,
     lean_version: String,
@@ -48,6 +50,8 @@ impl ExportTool {
             return Err("export program does not match the configured SHA-256".into());
         }
         Ok(Self {
+            #[cfg(windows)]
+            _program_guard: None,
             program,
             dir,
             lean_version: lean_version.to_owned(),
@@ -56,6 +60,12 @@ impl ExportTool {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    #[cfg(windows)]
+    pub(super) fn keep_program(mut self, guard: Option<fs::File>) -> Self {
+        self._program_guard = guard;
+        self
     }
 }
 
