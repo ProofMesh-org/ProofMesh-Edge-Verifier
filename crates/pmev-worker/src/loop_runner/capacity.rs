@@ -11,11 +11,26 @@ use super::{
 
 const PREFERRED_SLOT_MB: u32 = 4 * 1024;
 
+/// 领单报价和本机提醒都先留出 15% 余量，再按家用机上限计算。两步分别向下取整。
+pub(super) fn steady_budget_mb(total: u32, free: u32) -> u32 {
+    let steady = u32::try_from(u64::from(free) * 85 / 100).unwrap_or(0);
+    home_sandbox_cap_mb(total, steady)
+}
+
 impl<E: JobEngine> Runner<'_, E> {
-    pub(super) fn free_memory_mb(&self) -> u32 {
-        self.host
-            .memory()
-            .map_or(0, |memory| to_mb(memory.available_bytes))
+    /// 保留原心跳读数。只有同一次采样的总量和档位仍适用时，才据此提示额度。
+    pub(super) fn reported_memory(&self) -> (u32, bool) {
+        let Some(host) = self.host.memory() else {
+            return (0, false);
+        };
+        let total = to_mb(host.total_bytes);
+        let free = to_mb(host.available_bytes);
+        let usable = free > 0
+            && host.available_bytes <= host.total_bytes
+            && total == self.profile.total_ram_mb
+            && MemoryTier::from_total_ram_mb(total)
+                .is_some_and(|tier| tier >= self.profile.memory_tier);
+        (free, usable)
     }
 
     /// 运行中 cgroup 可能缩容。注册时的档位失效后，不再按旧档位领单或开工。
@@ -52,10 +67,9 @@ impl<E: JobEngine> Runner<'_, E> {
             return ClaimOffer::default();
         };
         let total = to_mb(host.total_bytes);
-        // 商不超过原值，转换不会失败。
-        let steady = u32::try_from(u64::from(to_mb(host.available_bytes)) * 85 / 100).unwrap_or(0);
         // 对累计预留总和应用 min(空闲的 60%, 总内存 50%, max_memory_mb)（O3）。
-        let budget = home_sandbox_cap_mb(total, steady).min(self.reservation_limit_mb());
+        let budget =
+            steady_budget_mb(total, to_mb(host.available_bytes)).min(self.reservation_limit_mb());
         let room = budget.saturating_sub(running.memory_mb);
         let slots = self.effective_slots();
         if slots > 1 && running.jobs > 0 && room < HOME_LEAF_ESTIMATE_MB {
@@ -105,12 +119,18 @@ impl<E: JobEngine> Runner<'_, E> {
         }
     }
 
-    /// Capacity for ordinary leaves. A smaller idle node can still take one narrow job.
+    #[cfg(test)]
     pub(super) fn capacity(&self, running: Running) -> (u16, Option<ResourceConstraint>) {
+        let (offer, constraint) = self.offered_capacity(running);
+        (offer.available_slots, constraint)
+    }
+
+    /// Capacity for ordinary leaves. A smaller idle node can still take one narrow job.
+    fn offered_capacity(&self, running: Running) -> (ClaimOffer, Option<ResourceConstraint>) {
         let slots = self.effective_slots();
-        let available = self.offer_for(false, running).available_slots;
+        let offer = self.offer_for(false, running);
         let free = slots.saturating_sub(running.jobs);
-        let reason = if available < free {
+        let reason = if offer.available_slots < free {
             Some(ResourceConstraint::MemoryBound)
         } else if slots < self.settings.slots {
             Some(ResourceConstraint::ThreadBound)
@@ -119,7 +139,7 @@ impl<E: JobEngine> Runner<'_, E> {
         } else {
             None
         };
-        (available, reason)
+        (offer, reason)
     }
 
     pub(super) fn capacity_report(&self) -> CapacityReport {
@@ -130,11 +150,12 @@ impl<E: JobEngine> Runner<'_, E> {
     pub(super) fn capacity_snapshot(
         &self,
         running: Running,
-    ) -> (CapacityReport, Option<ResourceConstraint>) {
+    ) -> (CapacityReport, Option<ResourceConstraint>, u32) {
         let capabilities = self.engine.capabilities();
         let toolchains = self.engine.toolchains();
         let effective_slots = self.effective_slots();
-        let (mut available, constraint) = self.capacity(running);
+        let (offer, constraint) = self.offered_capacity(running);
+        let mut available = offer.available_slots;
         let admission = *lock(&self.admission);
         let reason = if self.stopping() || admission.draining || admission.quarantined {
             "draining"
@@ -173,7 +194,7 @@ impl<E: JobEngine> Runner<'_, E> {
             private_packs: true,
             capacity_reason: reason.into(),
         };
-        (report, constraint)
+        (report, constraint, offer.cap_mb)
     }
 
     #[cfg(test)]

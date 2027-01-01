@@ -49,6 +49,7 @@ impl<E: JobEngine> Runner<'_, E> {
     pub(super) fn note_quarantine(&self, error: &CallError) {
         if matches!(error, CallError::Edge(EdgeErrorCode::WorkerQuarantined)) {
             lock(&self.admission).quarantined = true;
+            self.invalidate_memory_notice(false);
         }
     }
 
@@ -148,6 +149,7 @@ impl<E: JobEngine> Runner<'_, E> {
                     // 响应可能跨过暂停或排空。拒单在领单锁外进行，且不占用槽位。
                     if let Err(reason) = self.may_claim() {
                         drop(permit);
+                        self.invalidate_memory_notice(false);
                         let lease = assigned.assignment.lease.lease_ref();
                         let _ = self.client.decline_promptly(&lease, reason);
                         drop(guard);
@@ -161,6 +163,7 @@ impl<E: JobEngine> Runner<'_, E> {
                         (cap >= offer.cap_mb).then_some(MemoryClass::Whole)
                     };
                     let slot = self.reserve_for_claim(cap, reservation);
+                    self.invalidate_memory_notice(true);
                     if let Some(hint) = permit.note(true) {
                         log!("{hint}");
                     }
