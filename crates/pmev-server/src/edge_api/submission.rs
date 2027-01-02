@@ -69,6 +69,7 @@ pub(super) async fn submit_result(
     body: Body,
 ) -> Result<Response, EdgeError> {
     let caller = edge.admit(peer, &headers, Duration::ZERO).await?;
+    super::timing::mark("admitted");
     let (meta, upload) = Upload::open(&headers, body, edge.config.upload_timeouts).await?;
     let (request, checked) = match edge.check_submission(&caller, &meta, None).await {
         Ok(checked) => checked,
@@ -77,8 +78,11 @@ pub(super) async fn submit_result(
             return Err(error);
         }
     };
+    super::timing::mark("decoded");
+    super::timing::bind(&request.lease.lease_id);
     let reply = match checked {
         Checked::Known(reply) => {
+            super::timing::mark("known");
             upload.discard().await;
             reply
         }
@@ -89,10 +93,12 @@ pub(super) async fn submit_result(
                     && pending.payload.request.capability != DRAFT_CAPABILITY,
             };
             let vault_hold = edge.receive_attachments(&caller, &request, upload).await?;
+            super::timing::mark("committing");
             edge.commit_submission(*pending, vault_hold, &headers)
                 .await?
         }
     };
+    super::timing::mark("processed");
     submit_response(reply)
 }
 

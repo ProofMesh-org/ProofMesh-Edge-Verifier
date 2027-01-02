@@ -63,7 +63,7 @@ async fn count(State(edge): State<Shared>, request: Request, next: Next) -> Resp
         PATH_SUBMIT_RESULT => "submit_result",
         _ => "other",
     };
-    let response = next.run(request).await;
+    let response = super::timing::observe(endpoint, next.run(request)).await;
     if edge.r2_uploads.is_some()
         && matches!(endpoint, "kproof_upload_ticket" | "kproof_upload_complete")
         && !response.status().is_success()

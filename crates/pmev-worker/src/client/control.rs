@@ -56,6 +56,23 @@ impl EdgeClient {
         memory_class: Option<MemoryClass>,
         abort: &AtomicBool,
     ) -> Result<Option<Assigned>, CallError> {
+        let began = crate::timing::begin();
+        let result = self.claim_once(request, memory_class, abort);
+        let (lease, status) = match &result {
+            Ok(Some(job)) => (Some(job.assignment.lease.lease_id.as_str()), "ok"),
+            Ok(None) => (None, "empty"),
+            Err(_) => (None, "error"),
+        };
+        crate::timing::emit("claim", lease, began, status, None);
+        result
+    }
+
+    fn claim_once(
+        &self,
+        request: &ClaimRequest,
+        memory_class: Option<MemoryClass>,
+        abort: &AtomicBool,
+    ) -> Result<Option<Assigned>, CallError> {
         let wait = Duration::from_secs(request.wait_secs.into()) + CLAIM_GRACE;
         let body = encode(request)?;
         let reply = self.post_reader(
@@ -85,6 +102,14 @@ impl EdgeClient {
     }
 
     pub fn start(&self, lease: &LeaseRef) -> Result<Instant, CallError> {
+        let began = crate::timing::begin();
+        let result = self.start_once(lease);
+        let status = if result.is_ok() { "ok" } else { "error" };
+        crate::timing::emit("start", Some(&lease.lease_id), began, status, None);
+        result
+    }
+
+    fn start_once(&self, lease: &LeaseRef) -> Result<Instant, CallError> {
         let request = StartRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: self.worker_id.clone(),

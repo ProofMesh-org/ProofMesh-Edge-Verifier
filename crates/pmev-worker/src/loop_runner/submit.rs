@@ -249,7 +249,16 @@ impl<E: JobEngine> Runner<'_, E> {
             if give_up() {
                 return None;
             }
-            match self.client.submit(&encoded, &give_up) {
+            let began = crate::timing::begin();
+            let result = self.client.submit(&encoded, &give_up);
+            crate::timing::emit(
+                "submit",
+                Some(&lease.lease_id),
+                began,
+                if result.is_ok() { "ok" } else { "error" },
+                None,
+            );
+            match result {
                 Ok(reply) => {
                     log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
                     return None;

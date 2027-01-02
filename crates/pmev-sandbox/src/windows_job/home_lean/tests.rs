@@ -102,14 +102,32 @@ fn requests() -> [ExecSpec; 2] {
 fn rejects(original: &ExecSpec, change: impl FnOnce(&mut ExecSpec)) {
     let mut spec = original.clone();
     change(&mut spec);
-    assert!(validate_fixed(&spec, &environment(&spec.scratch)).is_err());
+    for mode in [HomeUiSupport::Full, HomeUiSupport::ImeUnavailable] {
+        assert!(validate_fixed(&spec, &environment(&spec.scratch), mode).is_err());
+    }
 }
 
 #[test]
 fn accepts_the_version_probe_and_single_threaded_sum() {
     for spec in requests() {
-        validate_fixed(&spec, &environment(&spec.scratch)).unwrap();
+        for mode in [HomeUiSupport::Full, HomeUiSupport::ImeUnavailable] {
+            validate_fixed(&spec, &environment(&spec.scratch), mode).unwrap();
+        }
     }
+}
+
+#[test]
+fn startup_probe_accepts_only_the_fixed_init_sum_with_full_protection() {
+    let [_, mut sum] = requests();
+    sum.stdin =
+        "import Init\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n"
+            .into();
+    let env = environment(&sum.scratch);
+    validate_fixed(&sum, &env, HomeUiSupport::Full).unwrap();
+    assert!(validate_fixed(&sum, &env, HomeUiSupport::ImeUnavailable).is_err());
+    rejects(&sum, |s| s.args[1] = "2".into());
+    rejects(&sum, |s| s.stdin.push(b'\n'));
+    rejects(&sum, |s| s.stdin.extend_from_slice(b"#check Nat\n"));
 }
 
 #[test]

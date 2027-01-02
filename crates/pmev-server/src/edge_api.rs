@@ -40,6 +40,7 @@ pub(crate) mod settle;
 mod setup;
 pub mod strategy_b;
 mod submission;
+mod timing;
 mod upload;
 mod vault;
 

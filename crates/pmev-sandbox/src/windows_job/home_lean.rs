@@ -7,8 +7,39 @@ use crate::windows_diagnostic;
 // Keep this independent of the worker. A change to its benchmark requires a fresh review here.
 const SOURCE: &str =
     "import Lean\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n";
+const STARTUP_SUM: &str =
+    "import Init\nexample : (List.range 2000).foldl (· + ·) 0 = 1999000 := by decide +kernel\n";
 
 impl Sandbox {
+    /// The opt-in foreground worker must not run with an elevated process token.
+    /// The offline check remains usable from a non-interactive diagnostic session.
+    pub fn require_ordinary_process() -> Result<()> {
+        use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+        let fail = SandboxError::io("query foreground process elevation");
+        // SAFETY: The pseudo handle is only borrowed to query our own process token.
+        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).map_err(fail)?;
+        let mut info = TOKEN_ELEVATION::default();
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        let mut returned = 0;
+        // SAFETY: The class and size match the live, writable output structure.
+        check(unsafe {
+            GetTokenInformation(
+                raw(&token),
+                TokenElevation,
+                (&mut info as *mut TOKEN_ELEVATION).cast(),
+                size,
+                &mut returned,
+            )
+        })
+        .map_err(SandboxError::io("inspect foreground process elevation"))?;
+        if returned != size || info.TokenIsElevated != 0 {
+            return Err(SandboxError::invalid(
+                "ordinary foreground process required",
+            ));
+        }
+        Ok(())
+    }
+
     /// Run a version check or the single-threaded built-in sum after explicit local consent.
     /// Running without the IME restriction also requires a supported legacy Windows client.
     /// The caller must supply a trusted, dedicated Lean installation and check the 4.36.0
@@ -20,7 +51,7 @@ impl Sandbox {
         cancel: &AtomicBool,
         expected: HomeUiSupport,
     ) -> Result<ExecReport> {
-        validate_fixed(spec, &base_environment(&spec.scratch)?)?;
+        validate_fixed(spec, &base_environment(&spec.scratch)?, expected)?;
         validate_limits(spec, limits)?;
         require_local_access(spec)?;
         let mode = confirm_mode(expected, self.probe_home_job()?)?;
@@ -33,6 +64,12 @@ impl Sandbox {
         local_dir_key(root)?;
         windows_diagnostic::open_local(&root.join("bin/lean.exe"))
             .map_err(SandboxError::io("inspect local Lean installation"))?;
+        Self::check_existing_grant(root)
+    }
+
+    /// Require the exact existing directory grant. Do not install or expand an ACL.
+    pub fn check_existing_grant(root: &Path) -> Result<()> {
+        local_dir_key(root)?;
         let sid = path_capability(root)?;
         let path = verbatim(root).map_err(SandboxError::io("resolve Lean directory"))?;
         let acl = NamedSecurity::read(&path, DACL_SECURITY_INFORMATION)
@@ -57,7 +94,11 @@ fn confirm_mode(expected: HomeUiSupport, current: HomeUiSupport) -> Result<RunMo
     Ok(RunMode::Offline(current))
 }
 
-fn validate_fixed(spec: &ExecSpec, env: &BTreeMap<OsString, OsString>) -> Result<()> {
+fn validate_fixed(
+    spec: &ExecSpec,
+    env: &BTreeMap<OsString, OsString>,
+    expected: HomeUiSupport,
+) -> Result<()> {
     spec.validate()?;
     let [root] = spec.read_only.as_slice() else {
         return Err(SandboxError::invalid("expected one Lean installation"));
@@ -75,7 +116,11 @@ fn validate_fixed(spec: &ExecSpec, env: &BTreeMap<OsString, OsString>) -> Result
     let allowed = match spec.args.as_slice() {
         [version] => version == "--version" && spec.stdin.is_empty(),
         [jobs, count, input] => {
-            jobs == "-j" && count == "1" && input == "--stdin" && spec.stdin == SOURCE.as_bytes()
+            jobs == "-j"
+                && count == "1"
+                && input == "--stdin"
+                && (spec.stdin == SOURCE.as_bytes()
+                    || (expected == HomeUiSupport::Full && spec.stdin == STARTUP_SUM.as_bytes()))
         }
         _ => false,
     };

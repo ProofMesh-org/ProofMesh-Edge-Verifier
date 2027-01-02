@@ -3,10 +3,10 @@
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pmev_sandbox::limits::{ExecSpec, Limits, MIB};
-use pmev_sandbox::outcome::{ExecReport, SandboxError};
+use pmev_sandbox::outcome::{ExecReport, SandboxError, Termination};
 use pmev_sandbox::windows_diagnostic::{available_bytes, open_local};
 use pmev_sandbox::windows_job::HomeUiSupport;
 
@@ -41,6 +41,15 @@ fn check_message(support: HomeUiSupport) -> Result<&'static str, String> {
 struct HomeRunner<'a> {
     sandbox: &'a Sandbox,
     support: HomeUiSupport,
+    // 仅严格预检保留这个标志。工具链会将失败报告转换为字符串，不从字符串猜测退出码。
+    init_failed: Option<&'a AtomicBool>,
+}
+
+fn observe_init_failure(flag: Option<&AtomicBool>, termination: Termination) {
+    const STATUS_DLL_INIT_FAILED: i32 = 0xC000_0142_u32 as i32;
+    if let (Some(flag), Termination::Exited(STATUS_DLL_INIT_FAILED)) = (flag, termination) {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 impl SandboxRunner for HomeRunner<'_> {
@@ -53,6 +62,7 @@ impl SandboxRunner for HomeRunner<'_> {
         let report = self
             .sandbox
             .run_home_lean(spec, limits, cancel, self.support)?;
+        observe_init_failure(self.init_failed, report.termination);
         // 版本检查只读取输出开头，须在交给它之前排除截断及资源触顶。
         if !complete(&report) {
             return Err(SandboxError::invalid("incomplete offline Lean check"));
@@ -93,7 +103,7 @@ impl Preparation {
     }
 }
 
-fn prepare(root: &Path) -> Result<LocalLean, Preparation> {
+fn prepare(root: &Path, startup: bool) -> Result<LocalLean, Preparation> {
     use Preparation::LocalFiles;
     // 先用本机卷和逐级句柄检查，避免在网络映射盘或联接上直接调用 canonicalize。
     let denied = |_: std::io::Error| LocalFiles;
@@ -104,7 +114,8 @@ fn prepare(root: &Path) -> Result<LocalLean, Preparation> {
     let profile = std::env::var_os("USERPROFILE").ok_or(Preparation::UserProfile)?;
     available_bytes(Path::new(&profile)).map_err(|_| Preparation::UserProfile)?;
     open_local(&root.join("bin/lean.exe")).map_err(denied)?;
-    open_local(&root.join("lib/lean/Lean.olean")).map_err(denied)?;
+    let module = if startup { "Init.olean" } else { "Lean.olean" };
+    open_local(&root.join("lib/lean").join(module)).map_err(denied)?;
     let toolchain = Toolchain::locate("leanprover/lean4:v4.36.0", root).map_err(|_| LocalFiles)?;
     open_local(&toolchain.lean).map_err(denied)?;
     // 整个检查期间只允许共享读取，不允许写入或删除该程序。来源仍须事先可信。
@@ -158,8 +169,66 @@ fn evaluate<S, T>(
     Ok((support, report))
 }
 
+fn run_offline(
+    root: &Path,
+    check: impl FnOnce() -> Result<(Sandbox, HomeUiSupport), String>,
+    startup: Option<&AtomicBool>,
+) -> Result<(HomeUiSupport, ExecReport), String> {
+    evaluate(
+        check,
+        |_| prepare(root, startup.is_some()),
+        // Toolchain 会重建传入的目录，只给它本次新建临时目录下的两个独立子路径。
+        |sandbox, support, lean| {
+            lean.toolchain.probe(
+                &HomeRunner {
+                    sandbox,
+                    support,
+                    init_failed: startup,
+                },
+                &lean.scratch.path().join("version"),
+            )
+        },
+        |sandbox, support, lean, threads| {
+            let runner = HomeRunner {
+                sandbox,
+                support,
+                init_failed: startup,
+            };
+            let scratch = lean.scratch.path().join("sum");
+            if startup.is_some() {
+                lean.toolchain.startup_sum(&runner, &scratch)
+            } else {
+                lean.toolchain.benchmark(&runner, &scratch, threads)
+            }
+        },
+    )
+}
+
+pub(super) fn strict_preflight(root: &Path) -> Result<(), String> {
+    let init_failed = AtomicBool::new(false);
+    run_offline(
+        root,
+        || {
+            let (sandbox, support) = checked()?;
+            // 必须先通过九项检查。两次执行都要求沙箱重新确认 Full，不能降级。
+            check_message(support)?;
+            Ok((sandbox, HomeUiSupport::Full))
+        },
+        Some(&init_failed),
+    )
+    .map(|_| ())
+    .map_err(|reason| {
+        if init_failed.load(Ordering::Relaxed) {
+            "沙箱内 Lean 进程初始化失败（0xC0000142）。若在非交互式 SSH 中运行，请在同一账号已登录的 Windows 桌面终端复测。".into()
+        } else {
+            reason
+        }
+    })
+}
+
 pub(super) fn benchmark(root: &Path) -> Outcome {
-    let (support, report) = evaluate(
+    let (support, report) = run_offline(
+        root,
         || {
             let (sandbox, support) = checked()?;
             eprintln!("仅在本机离线运行可信的 Lean 4.36.0 专用副本，不会接单或更改接单条件。");
@@ -168,21 +237,7 @@ pub(super) fn benchmark(root: &Path) -> Outcome {
             }
             Ok((sandbox, support))
         },
-        |_| prepare(root),
-        // Toolchain 会重建传入的目录，只给它本次新建临时目录下的两个独立子路径。
-        |sandbox, support, lean| {
-            lean.toolchain.probe(
-                &HomeRunner { sandbox, support },
-                &lean.scratch.path().join("version"),
-            )
-        },
-        |sandbox, support, lean, threads| {
-            lean.toolchain.benchmark(
-                &HomeRunner { sandbox, support },
-                &lean.scratch.path().join("sum"),
-                threads,
-            )
-        },
+        None,
     )?;
     println!("{}", benchmark_message(support, &report));
     Ok(())
@@ -198,4 +253,24 @@ fn benchmark_message(support: HomeUiSupport, report: &ExecReport) -> String {
         report.wall_time.as_secs_f64(),
         report.peak_memory_bytes / MIB
     )
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_observed_dll_init_exit_code_sets_the_preflight_flag() {
+    use pmev_sandbox::outcome::KillReason;
+
+    let flag = AtomicBool::new(false);
+    for other in [
+        Termination::Exited(0),
+        Termination::Exited(1),
+        Termination::Exited(-1_073_741_503),
+        Termination::Signaled(-1_073_741_502),
+        Termination::Killed(KillReason::WallTimeout),
+    ] {
+        observe_init_failure(Some(&flag), other);
+        assert!(!flag.load(Ordering::Relaxed));
+    }
+    observe_init_failure(Some(&flag), Termination::Exited(-1_073_741_502));
+    assert!(flag.load(Ordering::Relaxed));
 }

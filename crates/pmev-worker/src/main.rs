@@ -20,9 +20,12 @@ mod p2p;
 mod pch_cache;
 mod preload;
 mod self_updater;
+mod timing;
 mod verdict;
 #[cfg(any(windows, test))]
 mod windows_job_check;
+#[cfg(windows)]
+mod windows_start;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -123,6 +126,10 @@ fn main() -> ExitCode {
 
 fn dispatch(args: Vec<String>) -> Outcome {
     #[cfg(windows)]
+    if let Some(request) = windows_start::parse(&args)? {
+        return windows_start::run(request);
+    }
+    #[cfg(windows)]
     if let Some(command) = parse_compat_args(&args)? {
         return match command {
             CompatCommand::Check => home_compat::check(),
@@ -167,6 +174,8 @@ fn dispatch(args: Vec<String>) -> Outcome {
         println!(
             "\nWindows 安装和更新检查命令\n  windows-job-check   离线核对任务隔离设置（不接受参数）\n\n{ORDER_USAGE}\n\n{COMPAT_USAGE}"
         );
+        #[cfg(windows)]
+        println!("\n{}", windows_start::USAGE);
         return Ok(());
     }
     #[cfg(windows)]
@@ -225,7 +234,7 @@ fn dispatch(args: Vec<String>) -> Outcome {
         )?
         .progress(),
         "status" => status(&dirs),
-        "start" => start(&dirs, &load()?, protection),
+        "start" => start(&dirs, &load()?, protection, false),
         "benchmark" => benchmark(&dirs, &load()?),
         "cache-clean" => cache_clean(&dirs, &load()?),
         "upgrade" => upgrade(&dirs, &load()?),
@@ -352,7 +361,12 @@ fn status(dirs: &Dirs) -> Outcome {
 
 // ---------------------------------------------------------------- start
 
-fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
+fn start(
+    dirs: &Dirs,
+    config: &Config,
+    protection: StartProtection,
+    require_sandbox: bool,
+) -> Outcome {
     // 令牌读走后就从环境里去掉，升级自检等子进程不会继承。此时还没有其他线程。
     let from_env = std::env::var(TOKEN_ENV).ok();
     std::env::remove_var(TOKEN_ENV);
@@ -396,7 +410,7 @@ fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
 
     let store = open_store(dirs, config)?;
     let p2p = start_p2p(&config.p2p, store.clone());
-    let (sandbox, toolchains) = ready_toolchains(dirs, config, protection);
+    let (sandbox, toolchains) = ready_toolchains(dirs, config, protection, require_sandbox);
     let profile = profile(config)?;
     let threads = lean_threads(config, profile.cpu_logical_cores);
     let limits = if config.constrained_unpack {
@@ -452,7 +466,7 @@ fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
     let export = config.kproof_export.as_ref().or(bundled.as_ref());
     let export_check = export
         .filter(|_| !idle)
-        .map(|export| enable_export(&mut engine, export));
+        .map(|export| enable_export(&mut engine, export, require_sandbox));
     check_startup_sandbox(&engine)?;
     match export_check {
         _ if idle => {}
@@ -480,7 +494,7 @@ fn start(dirs: &Dirs, config: &Config, protection: StartProtection) -> Outcome {
             Err(error) => log!("cannot restore the old version: {error}"),
         }
     }
-    if idle && std::env::var("PMEV_REQUIRE_SANDBOX").as_deref() == Ok("1") {
+    if idle && (require_sandbox || std::env::var("PMEV_REQUIRE_SANDBOX").as_deref() == Ok("1")) {
         return Err("no usable sandbox and toolchain".into());
     }
     if idle {
@@ -656,6 +670,7 @@ fn ready_toolchains(
     dirs: &Dirs,
     config: &Config,
     protection: StartProtection,
+    require_prepared: bool,
 ) -> (Box<dyn SandboxRunner>, BTreeMap<String, Toolchain>) {
     let mut ready = BTreeMap::new();
     let checked: Result<Box<dyn SandboxRunner>, String> = match protection {
@@ -693,7 +708,7 @@ fn ready_toolchains(
         #[cfg(windows)]
         let located = located.map_err(|_| "未能定位 Lean 工具链。".to_owned());
         let checked = located.and_then(|toolchain| {
-            host::allow_toolchain(&toolchain.root).map_err(|error| {
+            check_tool_access(&toolchain.root, require_prepared).map_err(|error| {
                 if cfg!(windows) {
                     "未能为沙箱设置工具链读取权限。".to_owned()
                 } else {
@@ -724,9 +739,36 @@ fn check_startup_sandbox(engine: &LeanEngine) -> Outcome {
     Err("启动检查期间 Windows 沙箱保护失效，已停止接单。请查明原因后手动重新启动矿机。".into())
 }
 
-fn enable_export(engine: &mut LeanEngine, export: &KproofExport) -> Outcome {
+fn check_tool_access(
+    root: &std::path::Path,
+    _prepared: bool,
+) -> Result<(), pmev_sandbox::outcome::SandboxError> {
+    #[cfg(windows)]
+    if _prepared {
+        return host::Sandbox::check_existing_grant(root);
+    }
+    host::allow_toolchain(root)
+}
+
+fn enable_export(
+    engine: &mut LeanEngine,
+    export: &KproofExport,
+    require_prepared: bool,
+) -> Outcome {
+    #[cfg(windows)]
+    let guard = if require_prepared {
+        if export.lean_version != "4.36.0" || !export.program.to_str().is_some_and(compat_directory)
+        {
+            return Err("请核对导出器的本机路径和 Lean 版本。".into());
+        }
+        Some(windows_start::pin(&export.program)?)
+    } else {
+        None
+    };
     let tool = ExportTool::locate(&export.program, &export.sha256, &export.lean_version)?;
-    host::allow_toolchain(tool.dir()).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let tool = tool.keep_program(guard);
+    check_tool_access(tool.dir(), require_prepared).map_err(|error| error.to_string())?;
     engine.enable_export(Box::new(tool))
 }
 
@@ -967,7 +1009,7 @@ fn benchmark(dirs: &Dirs, config: &Config) -> Outcome {
     config::create_private_dir(&dirs.cache).map_err(|error| format!("cache directory: {error}"))?;
     // 占住缓存目录，避免与正在运行的 worker 互相干扰。
     let _store = open_store(dirs, config)?;
-    let (sandbox, toolchains) = ready_toolchains(dirs, config, StartProtection::Strict);
+    let (sandbox, toolchains) = ready_toolchains(dirs, config, StartProtection::Strict, false);
     if toolchains.is_empty() {
         return Err("no usable sandbox and toolchain".into());
     }

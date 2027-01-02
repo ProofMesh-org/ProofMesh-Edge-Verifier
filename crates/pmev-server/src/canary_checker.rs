@@ -194,7 +194,38 @@ impl TrustedChecker for CenterCanaryChecker {
                 return CheckVerdict::Inconclusive;
             }
         };
+        #[cfg(windows)]
+        if initialization_failed(report.termination) {
+            // Report once per process, without a job, worker, path or stderr.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "PMEV_CANARY_WINDOWS_INIT_FAILED: 沙箱内 Lean 初始化失败（0xC0000142），可能无法准备考题。若使用非交互式 SSH，请在同一账号已登录的 Windows 桌面复核。"
+                );
+            });
+        }
         classify_report(&report, task.allow_sorry)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn initialization_failed(status: pmev_sandbox::outcome::Termination) -> bool {
+    use pmev_sandbox::outcome::Termination;
+    status == Termination::Exited(0xC000_0142_u32 as i32)
+}
+
+#[cfg(test)]
+#[test]
+fn only_dll_init_exit_enables_the_windows_hint() {
+    use pmev_sandbox::outcome::{KillReason, Termination};
+    assert!(initialization_failed(Termination::Exited(-1_073_741_502)));
+    for other in [
+        Termination::Exited(0),
+        Termination::Exited(-1_073_741_503),
+        Termination::Signaled(-1_073_741_502),
+        Termination::Killed(KillReason::WallTimeout),
+    ] {
+        assert!(!initialization_failed(other));
     }
 }
 
