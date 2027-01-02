@@ -1,6 +1,6 @@
 use super::{DagDriver, DagDriverError, DEFAULT_MAX_OPEN_DAGS_PER_PASS, LOG_TARGET};
 use crate::now_ms;
-use pmev_scheduler::dag_l2::{Plan, Progress, DAG_CAPABILITY};
+use pmev_scheduler::dag_l2::{ManifestError, Plan, Progress, DAG_CAPABILITY};
 use pmev_store::{Store, StoreError};
 use std::collections::BTreeMap;
 
@@ -43,6 +43,7 @@ impl DagDriver {
     ) -> Result<(), DagDriverError> {
         // Retire nothing until every page has been checked. A disabled lane
         // needs no toolchain, signer, or matching environment to protect work.
+        let mut over_budget = Vec::new();
         let mut stranded = store.submitted_dag_modules(lane)?;
         let limit = driver.map_or(DEFAULT_MAX_OPEN_DAGS_PER_PASS, |d| {
             d.config.max_open_dags_per_pass
@@ -54,12 +55,14 @@ impl DagDriver {
                 let dag = store
                     .dag(lane, request_id)?
                     .ok_or(DagDriverError::Config("cannot reload unfinished DAG"))?;
-                let plan = Plan::parse(&dag.payload.source)
+                let plan = Plan::parse_stored(&dag.payload.source)
                     .map_err(|_| DagDriverError::Config("invalid pending DAG manifest"))?;
                 let progress = Progress::from_json(&plan, &dag.progress)
                     .map_err(|_| DagDriverError::Config("invalid pending DAG progress"))?;
                 if let Some(driver) = driver {
-                    driver.validate_pending(&dag, &plan)?;
+                    if driver.validate_pending(&dag, &plan)? && progress.outcome(&plan).is_none() {
+                        over_budget.push(dag.payload.request.clone());
+                    }
                 }
                 if !stranded.is_empty() && progress.outcome(&plan).is_none() {
                     for id in Self::running_proof_ids(&dag.payload, &plan, &progress) {
@@ -76,17 +79,29 @@ impl DagDriver {
             }
             cursor = page.into_iter().last();
         }
+        // Only after the complete scan. Never compile oversized definitions
+        // or replace an outcome already persisted by the previous binary.
+        if let Some(driver) = driver {
+            for request in over_budget {
+                driver.settle_corrupt(
+                    &request,
+                    "definitions_budget_exceeded on upgrade",
+                    driver.now(),
+                )?;
+            }
+        }
         for module in stranded {
             store.conclude_dag_module(lane, &module, driver.map_or_else(now_ms, Self::now))?;
         }
         Ok(())
     }
 
+    /// Returns whether a validated historical order must stop before compilation.
     fn validate_pending(
         &self,
         dag: &pmev_store::DagRecord,
         plan: &Plan,
-    ) -> Result<(), DagDriverError> {
+    ) -> Result<bool, DagDriverError> {
         let request = &dag.payload.request;
         if request.capability != DAG_CAPABILITY || request.environment_id != self.environment_id() {
             return Err(DagDriverError::Config(
@@ -94,7 +109,9 @@ impl DagDriver {
             ));
         }
         self.check_order_scope(&dag.payload, dag.revision, false)?;
-        // Reapply current admission rules to orders persisted by earlier binaries.
+        if request.content_sha256 != plan.manifest_sha256() {
+            return Err(DagDriverError::Config("pending DAG digest mismatch"));
+        }
         let mut sources = BTreeMap::new();
         for module in plan.modules() {
             let digest = &module.source_sha256;
@@ -106,9 +123,13 @@ impl DagDriver {
                 entry.insert(raw);
             }
         }
-        plan.check_sources(&sources)
-            .map_err(|_| DagDriverError::Config("invalid pending DAG sources"))?;
+        let exceeded = match plan.check_stored_sources(&sources) {
+            Ok(()) => false,
+            Err(ManifestError::DefinitionsBudgetExceeded) => true,
+            Err(_) => return Err(DagDriverError::Config("invalid pending DAG sources")),
+        };
         crate::dag_api::mode_m::check(plan, &sources)
-            .map_err(|_| DagDriverError::Config("pending DAG violates current module policy"))
+            .map_err(|_| DagDriverError::Config("pending DAG violates current module policy"))?;
+        Ok(exceeded)
     }
 }

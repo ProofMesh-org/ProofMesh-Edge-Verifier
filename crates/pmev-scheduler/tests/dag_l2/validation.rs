@@ -201,7 +201,13 @@ fn limits_are_exact() {
     );
 
     let mut over_edges = chain(MAX_MODULES, 1);
-    while over_edges.modules.iter().map(|m| m.deps.len()).sum::<usize>() <= MAX_EDGES {
+    while over_edges
+        .modules
+        .iter()
+        .map(|m| m.deps.len())
+        .sum::<usize>()
+        <= MAX_EDGES
+    {
         over_edges.modules[0].deps.push("Big.M0".into());
     }
     assert_eq!(parse(&over_edges).unwrap_err(), ManifestError::TooManyEdges);
@@ -299,8 +305,8 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
     let remaining_user = MAX_USER_TOTAL_SOURCE_BYTES - defs_src.len();
     let user_proof_count = MAX_USER_MODULES - 1;
     for idx in 0..user_proof_count {
-        let target_len =
-            remaining_user / user_proof_count + usize::from(idx < remaining_user % user_proof_count);
+        let target_len = remaining_user / user_proof_count
+            + usize::from(idx < remaining_user % user_proof_count);
         let name = format!("Gray.P{idx}");
         let sig = format!("theorem {name}.ok : Big.two = 2");
         let head = format!("{sig} := rfl\n");
@@ -328,10 +334,7 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
     );
 
     let anchor_sig = "theorem PmSeal.Anchor.goal : Big.two = 2".to_owned();
-    let anchor_head = format!(
-        "{anchor_sig} := Gray.P{}.ok\n",
-        user_proof_count - 1
-    );
+    let anchor_head = format!("{anchor_sig} := Gray.P{}.ok\n", user_proof_count - 1);
     let anchor_code = format!(
         "{anchor_head}{}",
         " ".repeat(MAX_HOST_ANCHOR_HEADROOM_BYTES - anchor_head.len())
@@ -391,7 +394,10 @@ fn grayscale_dag_64_modules_16_mib_total_and_4_mib_single_module_boundaries() {
     // Pre-deduplication total > 16 MiB + 64 KiB via shared source_sha256 is also refused.
     let shared_code = format!("-- shared\n{}", " ".repeat(3_500_000));
     let shared_sha = sha(&shared_code);
-    let mut shared_map = BTreeMap::from([(sha(DEFS), DEFS.to_owned()), (shared_sha.clone(), shared_code)]);
+    let mut shared_map = BTreeMap::from([
+        (sha(DEFS), DEFS.to_owned()),
+        (shared_sha.clone(), shared_code),
+    ]);
     let mut shared_mods = vec![definitions("Gray.Defs", &[])];
     for idx in 0..5 {
         let name = format!("Gray.S{idx}");

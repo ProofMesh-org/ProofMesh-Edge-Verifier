@@ -4,7 +4,7 @@
 
 `crates/pmev-contract/src/pm_v1.rs` 与 `lane.rs` 移植自 ProofMesh-Verifier 提交 `8326f0fa2203b42ac2ff0449cdf1d2b36f32a991` 的 `src/protocol.rs` 与 `src/lean.rs`。验签裁判取自 ProofMesh 提交 `42f7ba38ac8bab770290655664d4553bd2bb08de` 的 `rust/crates/pm-service/src/verifier/client.rs`。
 
-按 ProofMesh-Verifier `423e815` 的 `valid_signature_sizes` 对齐冻结声明（#128）。仅 `lean4:l1` 和 `lean4:l1-glue` 未指定 `target_module` 且恰有一条声明时，允许该条占用最多 64 KiB（UTF-8 字节），以容纳父命题与全部子命题。其他情况（含草稿）每条最多 16 KiB，最多 128 条。仍须同时满足源码 2 MiB、`/v1/enqueue-lean` 请求体 2,621,440 字节或同机计划文件 2 MiB 的上限。v1 响应仍须小于 262,144 字节。
+按 ProofMesh-Verifier `423e815` 的 `valid_signature_sizes` 对齐冻结声明（#128）。仅 `lean4:l1` 和 `lean4:l1-glue` 未指定 `target_module` 且恰有一条声明时，允许该条占用最多 64 KiB（UTF-8 字节），以容纳父命题与全部子命题。其他情况（含草稿）每条最多 16 KiB，最多 128 条。灰测源码上限为 8 MiB，`/v1/enqueue-lean` 请求体上限为 12 MiB，同机计划文件含元数据最多 8 MiB。大单的内存和传输能力要求见[灰测上限](DAG_L2.md#上限)。v1 响应仍须小于 262,144 字节。
 
 ## D2 compat_pm_host_e2e 的位置
 

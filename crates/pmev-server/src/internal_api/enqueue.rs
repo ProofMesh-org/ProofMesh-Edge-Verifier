@@ -15,7 +15,7 @@ use pmev_contract::pm_v1::{
     DRAFT_CAPABILITY, LARGE_SINGLE_FILE_MIN_MEMORY_MB, LARGE_SINGLE_FILE_SOURCE_BYTES,
     MAX_LEAN_PAYLOAD_BYTES,
 };
-use pmev_contract::tier::{HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB, MemoryTier};
+use pmev_contract::tier::{MemoryTier, HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB};
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
 use pmev_store::admission::Admission;
 use pmev_store::{JobSchedule, NewJob, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL};
@@ -386,11 +386,11 @@ fn schedule(
             schedule.timeout_secs = large_leaf_timeout_secs;
         }
     }
-    if matches!(request.capability.as_str(), "lean4:l1" | DRAFT_CAPABILITY)
-        && payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES
-    {
+    if payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES {
         schedule.min_memory_tier = schedule.min_memory_tier.max(MemoryTier::T2_32G);
-        schedule.est_peak_ram_mb = schedule.est_peak_ram_mb.max(LARGE_SINGLE_FILE_MIN_MEMORY_MB);
+        schedule.est_peak_ram_mb = schedule
+            .est_peak_ram_mb
+            .max(LARGE_SINGLE_FILE_MIN_MEMORY_MB);
     }
     schedule
 }

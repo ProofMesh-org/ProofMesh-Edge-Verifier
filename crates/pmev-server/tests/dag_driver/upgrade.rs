@@ -322,3 +322,49 @@ fn expiry_during_review_preparation_skips_kernel_execution() {
     let receipt = parse_receipt_from_status(&store, &make_signer(state), "slow");
     assert_eq!(receipt.failure_class, Some(FailureClass::Timeout));
 }
+
+#[test]
+fn legacy_chain_reopens_and_dispatches_but_cannot_be_newly_admitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let open = || Store::open(&state.join("store"), StoreOptions::default()).unwrap();
+    // Share source digests so today's storage writer can seed an old 66-module graph.
+    let code = "theorem Legacy.M0.main : True := trivial\n";
+    let digest = sha(code.as_bytes());
+    let sources = BTreeMap::from([(digest.clone(), code.into())]);
+    let modules: Vec<_> = (0..66).map(|i| json!({
+        "module_name":format!("Legacy.M{i}"), "role":"proof", "source_sha256":digest,
+        "imports":["Init"], "deps":if i == 0 {vec![]} else {vec![format!("Legacy.M{}", i-1)]},
+        "signatures":[format!("theorem Legacy.M{i}.main : True")]
+    })).collect();
+    let manifest = json!({"schema_version":1, "modules":modules,"root":"Legacy.M65"}).to_string();
+    assert!(Plan::parse(&manifest).is_err());
+    let plan = Plan::parse_stored(&manifest).unwrap();
+    persist_dag(
+        &open(),
+        "legacy",
+        &manifest,
+        &sources,
+        "alice",
+        START,
+        &plan,
+    );
+    let store = open();
+    let driver = scoped_driver(
+        &store,
+        state,
+        "base",
+        &Arc::new(AtomicU64::new(START)),
+        Arc::new(ScriptedReviewer::pass_all()),
+    );
+    driver.check_recovery().unwrap();
+    driver.pass().unwrap();
+    let child = store
+        .bound_dag_modules(LANE, "legacy")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut payload = store.load_payload(LANE, &child).unwrap();
+    payload.submitter_member_id = None;
+    driver.checked_dispatch(&payload, "base").unwrap();
+}

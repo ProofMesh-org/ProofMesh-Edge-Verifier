@@ -41,8 +41,7 @@ pub const MAX_RESPONSE_BYTES: usize = 262_144;
 /// providing 1.5x JSON escape headroom over `MAX_SOURCE_BYTES`).
 pub const MAX_LEAN_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
-/// Ordinary single-file source ceiling (`2 MiB`). Single-file `lean4:l1` and
-/// `lean4:l1-draft` tasks exceeding this threshold require high-memory edge slots
+/// Source ceiling for ordinary jobs across all capabilities. Larger sources require high-memory edge slots
 /// (`>= 16 GiB` / `16_384 MiB`).
 pub const LARGE_SINGLE_FILE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const LARGE_SINGLE_FILE_MIN_MEMORY_MB: u32 = 16 * 1024;

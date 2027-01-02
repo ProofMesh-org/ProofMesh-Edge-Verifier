@@ -168,6 +168,8 @@ async fn grayscale_6_mib_single_file_skips_low_memory_workers_and_dispatches_to_
     // 3) High-memory T2/T3 workers offering >= 16 GiB (16_384 MiB) claim both 6 MiB jobs
     //    (formal and draft) and receive valid compressed 6 MiB assignments.
     let high_t2 = rig.node("high-t2", T2).await;
+    // The same T2 node without the transport opt-in cannot take the large job.
+    assert!(high_t2.takes(1).await.is_none());
     let (lease_formal, assignment_formal) = high_t2
         .offer(MemoryClass::Whole, 16_384)
         .await
@@ -183,6 +185,7 @@ async fn grayscale_6_mib_single_file_skips_low_memory_workers_and_dispatches_to_
     assert!(decoded.len() > 6 * 1024 * 1024);
 
     let mut draft_req = common::claim_request(&high_t2.worker_id, "lean4:l1-draft", 5);
+    draft_req.capabilities.insert(LARGE_SOURCE_CAPABILITY.into());
     draft_req.memory_tier = T2;
     draft_req.free_ram_mb = high_t2.ram_mb();
     draft_req.toolchains = [TOOLCHAIN.to_owned()].into();

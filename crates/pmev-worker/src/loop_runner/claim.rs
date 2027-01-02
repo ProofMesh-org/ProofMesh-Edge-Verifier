@@ -145,7 +145,7 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
                 whole = true;
             }
-            let capabilities = self.engine.capabilities();
+            let mut capabilities = self.engine.capabilities();
             if capabilities.is_empty() || self.may_claim().is_err() {
                 self.pause(self.settings.hold_poll);
                 continue;
@@ -190,6 +190,9 @@ impl<E: JobEngine> Runner<'_, E> {
             } else {
                 self.settings.claim_wait_secs
             };
+            if capabilities.len() < 16 {
+                capabilities.insert(LARGE_SOURCE_CAPABILITY.into());
+            }
             let request = ClaimRequest {
                 protocol_version: EDGE_PROTOCOL_VERSION,
                 worker_id: self.client.worker_id().to_owned(),

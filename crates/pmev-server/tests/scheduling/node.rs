@@ -102,6 +102,7 @@ impl Node<'_> {
     ) -> Option<(pmev_store::JobLease, ClaimAssignment)> {
         let mut request = common::claim_request(&self.worker_id, "lean4:l1", 1);
         request.memory_tier = self.tier;
+        request.capabilities.insert(LARGE_SOURCE_CAPABILITY.into());
         request.free_ram_mb = if self.tier == T4 {
             cap
         } else {

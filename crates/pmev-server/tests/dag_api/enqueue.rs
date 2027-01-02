@@ -256,8 +256,8 @@ async fn grayscale_dag_enforces_64_modules_16_mib_definitions_2_mib_and_module_4
     let remaining_user = MAX_USER_TOTAL_SOURCE_BYTES - DEFS.len();
     let user_proof_count = MAX_USER_MODULES - 1;
     for idx in 0..user_proof_count {
-        let target_len =
-            remaining_user / user_proof_count + usize::from(idx < remaining_user % user_proof_count);
+        let target_len = remaining_user / user_proof_count
+            + usize::from(idx < remaining_user % user_proof_count);
         let name = format!("Big.P{idx}");
         let sig = format!("theorem {name}.main : Big.two = 2");
         let head = format!("{sig} := rfl\n");
@@ -283,11 +283,8 @@ async fn grayscale_dag_enforces_64_modules_16_mib_definitions_2_mib_and_module_4
         MAX_USER_TOTAL_SOURCE_BYTES
     );
 
-    let anchor_sig = "theorem PmSeal.Anchor.goal : Big.two = 2";
-    let anchor_head = format!(
-        "{anchor_sig} := Big.P{}.main\n",
-        user_proof_count - 1
-    );
+    let anchor_sig = format!("{:<16384}", "theorem PmSeal.Anchor.goal : Big.two = 2");
+    let anchor_head = format!("{anchor_sig} := Big.P{}.main\n", user_proof_count - 1);
     let anchor_code = format!(
         "{anchor_head}{}",
         " ".repeat(MAX_HOST_ANCHOR_HEADROOM_BYTES - anchor_head.len())
@@ -324,6 +321,19 @@ async fn grayscale_dag_enforces_64_modules_16_mib_definitions_2_mib_and_module_4
         rig.store.open_dags(LANE, 10).unwrap(),
         ["dag-65-16m-anchor"]
     );
+
+    let mut oversized = ok_manifest.clone();
+    oversized["modules"][MAX_MODULES - 1]["signatures"][0] = json!(format!("{anchor_sig} "));
+    let (status, error) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("long-sig", &oversized, &sources),
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_eq!(error["error"], "manifest_rejected");
+    assert_eq!(rig.host.status("long-sig").await.0, 404);
 
     // 4) > 16 MiB + 64 KiB total source (422) and 66 modules (422) are rejected.
     let mut over_total_sources = sources.clone();

@@ -148,6 +148,18 @@ pub(super) fn enqueue_dag_for(
 ) {
     let plan = Plan::parse(manifest).unwrap();
     plan.check_sources(sources).unwrap();
+    persist_dag(store, request_id, manifest, sources, submitter, now, &plan);
+}
+
+pub(super) fn persist_dag(
+    store: &Store,
+    request_id: &str,
+    manifest: &str,
+    sources: &BTreeMap<String, String>,
+    submitter: &str,
+    now: u64,
+    plan: &Plan,
+) {
     let raw_payload = payload_for(request_id, DAG_CAPABILITY, ENV, manifest);
     let request = serde_json::from_value(raw_payload["request"].clone()).unwrap();
     let envelope = serde_json::to_string(&request).unwrap();
@@ -172,7 +184,7 @@ pub(super) fn enqueue_dag_for(
                     schedule: Default::default(),
                 },
                 sources: sources.values().cloned().collect(),
-                progress: Progress::new(&plan).to_json(),
+                progress: Progress::new(plan).to_json(),
             },
             now,
         )

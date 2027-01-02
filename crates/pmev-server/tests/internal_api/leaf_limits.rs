@@ -210,6 +210,14 @@ async fn grayscale_large_single_files_above_2_mib_require_16_gib_high_memory_slo
     ] {
         let mut source = "theorem Demo.ok : True := trivial\n".to_owned();
         source.push_str(&" ".repeat(size - source.len()));
+        if size > LARGE_SINGLE_FILE_SOURCE_BYTES {
+            let mut ax = payload_for(id, "lean4:axioms", "env-ax", &source);
+            ax["target_module"] = json!("Demo.ok");
+            assert_eq!(running.host("AXIOMS").enqueue(&ax).await.0, 200);
+            let job = running.store().job("AXIOMS", id).unwrap().unwrap();
+            assert_eq!(job.schedule.min_memory_tier, expected_tier);
+            assert_eq!(job.schedule.est_peak_ram_mb, expected_ram_mb);
+        }
         for capability in ["lean4:l1", "lean4:l1-draft"] {
             let req_id = format!("{id}-{capability}");
             let body = payload_for(&req_id, capability, "env-v1", &source);

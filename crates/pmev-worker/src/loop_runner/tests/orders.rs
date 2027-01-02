@@ -191,7 +191,9 @@ fn exercise(case: Case) {
         assert!((first.execution_spec.memory_cap_mb..=4_096)
             .contains(&center_cap(&node, claim.free_ram_mb)));
         assert_eq!(claim.worker_id, s.heartbeats[0].worker_id);
-        assert_eq!(claim.capabilities, engine.capabilities());
+        let mut expected = engine.capabilities();
+        expected.insert(pmev_contract::edge_v2::LARGE_SOURCE_CAPABILITY.into());
+        assert_eq!(claim.capabilities, expected);
         assert!(!claim.capabilities.contains(DRAFT_CAPABILITY));
         assert!(claim.toolchains.contains(TOOLCHAIN));
         if matches!(case, Case::DuringClaim | Case::DuringPrepare) {

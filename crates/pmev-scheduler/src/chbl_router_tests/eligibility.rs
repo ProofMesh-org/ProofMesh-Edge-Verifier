@@ -166,13 +166,13 @@ fn grayscale_large_single_file_requires_16gib_budget_while_small_workers_skip_to
     ));
 
     let mut large_6m = job(closure(0..4, 1));
-    large_6m.apply_grayscale_single_file_guard("lean4:l1", 6 * 1024 * 1024);
+    large_6m.apply_grayscale_single_file_guard(6 * 1024 * 1024);
     assert_eq!(large_6m.min_tier, T2);
     assert_eq!(large_6m.peak_ram_mb, 16_384);
 
     let mut normal_2m = job(closure(4..8, 1));
     normal_2m.peak_ram_mb = 3_072;
-    normal_2m.apply_grayscale_single_file_guard("lean4:l1", 2 * 1024 * 1024);
+    normal_2m.apply_grayscale_single_file_guard(2 * 1024 * 1024);
     assert_eq!(normal_2m.min_tier, T1);
     assert_eq!(normal_2m.peak_ram_mb, 3_072);
 
@@ -198,7 +198,7 @@ fn grayscale_large_single_file_requires_16gib_budget_while_small_workers_skip_to
     assert!(r.commit("high-16g"));
 
     let mut large_draft = job(closure(0..4, 1));
-    large_draft.apply_grayscale_single_file_guard("lean4:l1-draft", 6 * 1024 * 1024);
+    large_draft.apply_grayscale_single_file_guard(6 * 1024 * 1024);
     add(&mut r, "unrestricted-t3", T3, 1);
     assert_eq!(chosen(&mut r, &large_draft, u64::MAX), "unrestricted-t3");
 }

@@ -86,6 +86,7 @@ fn probe_sql(formal: bool) -> String {
 
 fn scoped_sql(index: &str, scope: &str) -> String {
     let gate = resource_gate();
+    let large = super::LARGE_PAYLOAD_FORMAT;
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
@@ -95,6 +96,7 @@ fn scoped_sql(index: &str, scope: &str) -> String {
          WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier
            AND j.est_peak_ram_mb <= :memory_cap
+           AND (:large_source OR j.payload_format != {large})
            AND (j.submitter_member_id IS NULL
                 OR j.submitter_member_id <> :member COLLATE NOCASE)
            AND j.isolated = 0 AND j.hold_until_ms <= :now

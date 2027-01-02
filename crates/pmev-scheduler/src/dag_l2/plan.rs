@@ -123,6 +123,15 @@ impl Module {
 
 impl Plan {
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
+        Self::parse_bounded(text, MAX_MODULES)
+    }
+
+    /// Existing v1 orders may predate the grayscale admission limits.
+    pub fn parse_stored(text: &str) -> Result<Self, ManifestError> {
+        Self::parse_bounded(text, 1_024)
+    }
+
+    fn parse_bounded(text: &str, max_modules: usize) -> Result<Self, ManifestError> {
         if text.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
@@ -132,7 +141,7 @@ impl Plan {
             return Err(ManifestError::UnsupportedVersion);
         }
         let modules = &manifest.modules;
-        if !(1..=MAX_MODULES).contains(&modules.len()) {
+        if !(1..=max_modules).contains(&modules.len()) {
             return Err(ManifestError::ModuleCount);
         }
         if modules.iter().map(|m| m.deps.len()).sum::<usize>() > MAX_EDGES {
@@ -226,12 +235,27 @@ impl Plan {
 
     /// 源码以 SHA-256 为键。每份都要被用到，且内容与键相符。
     pub fn check_sources(&self, sources: &BTreeMap<String, String>) -> Result<(), ManifestError> {
+        self.validate_sources(sources, false)
+    }
+
+    /// Check the complete source set against either valid v1 envelope. Never
+    /// combine the old module count with the new, larger per-module ceiling.
+    pub fn check_stored_sources(
+        &self,
+        sources: &BTreeMap<String, String>,
+    ) -> Result<(), ManifestError> {
+        self.validate_sources(sources, true)
+    }
+
+    fn validate_sources(
+        &self,
+        sources: &BTreeMap<String, String>,
+        stored: bool,
+    ) -> Result<(), ManifestError> {
         let unique_total = sources
             .values()
             .fold(0usize, |sum, s| sum.saturating_add(s.len()));
-        if unique_total > MAX_TOTAL_SOURCE_BYTES {
-            return Err(ManifestError::SourceTooLarge);
-        }
+        let mut legacy = stored && unique_total <= 32 * 1024 * 1024;
         let mut used = HashSet::new();
         let mut total_bytes = 0usize;
         let mut definitions_bytes = 0usize;
@@ -249,14 +273,9 @@ impl Plan {
                 return Err(ManifestError::SourceTooLarge);
             }
             total_bytes = total_bytes.saturating_add(source.len());
-            if total_bytes > MAX_TOTAL_SOURCE_BYTES {
-                return Err(ManifestError::SourceTooLarge);
-            }
+            legacy &= assembled_size <= 2 * 1024 * 1024;
             if module.role == Role::Definitions {
                 definitions_bytes = definitions_bytes.saturating_add(source.len());
-                if definitions_bytes > MAX_DEFINITIONS_SOURCE_BYTES {
-                    return Err(ManifestError::DefinitionsBudgetExceeded);
-                }
             }
             if used.insert(&module.source_sha256) {
                 if sha256_hex(source.as_bytes()) != module.source_sha256 {
@@ -267,8 +286,33 @@ impl Plan {
                 }
             }
         }
+        if !legacy
+            && (self.manifest.modules.len() > MAX_MODULES || total_bytes > MAX_TOTAL_SOURCE_BYTES)
+        {
+            return Err(ManifestError::SourceTooLarge);
+        }
+        if !stored {
+            // Only the Host root receives the extra slot and byte allowance.
+            let anchor = self.root().module_name == "PmSeal.Anchor";
+            if self.manifest.modules.len() > super::MAX_USER_MODULES + usize::from(anchor) {
+                return Err(ManifestError::ModuleCount);
+            }
+            let reserved = if anchor {
+                sources[&self.root().source_sha256].len()
+            } else {
+                0
+            };
+            if reserved > super::MAX_HOST_ANCHOR_HEADROOM_BYTES
+                || total_bytes - reserved > super::MAX_USER_TOTAL_SOURCE_BYTES
+            {
+                return Err(ManifestError::SourceTooLarge);
+            }
+        }
         if used.len() != sources.len() {
             return Err(ManifestError::UnusedSource);
+        }
+        if definitions_bytes > MAX_DEFINITIONS_SOURCE_BYTES {
+            return Err(ManifestError::DefinitionsBudgetExceeded);
         }
         Ok(())
     }

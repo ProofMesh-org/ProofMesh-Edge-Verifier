@@ -69,6 +69,15 @@ impl<'a> Eligibility<'a> {
         let Some(seeker) = self.offers.get(worker) else {
             return false;
         };
+        if job.large_source
+            && !seeker
+                .demand
+                .filters
+                .iter()
+                .any(|f| f.lane_id == lane && f.supports_large_source())
+        {
+            return false;
+        }
         let id = job.cursor.job_id;
         if let Some(owner) = self.reserved.get(&id) {
             if owner != worker {
@@ -244,7 +253,7 @@ impl Scheduler {
             if !lanes.contains(&filter.lane_id.as_str()) {
                 lanes.push(&filter.lane_id);
             }
-            for capability in &filter.capabilities {
+            for capability in filter.job_capabilities() {
                 let class = (filter.lane_id.as_str(), capability.as_str());
                 if !classes.contains(&class) {
                     classes.push(class);
@@ -318,7 +327,7 @@ impl Scheduler {
                     for id in &filter.environment_ids {
                         offer.environments |= environment_bit(id);
                     }
-                    for capability in &filter.capabilities {
+                    for capability in filter.job_capabilities() {
                         if (capability == DRAFT_CAPABILITY || seeker.demand.restricted.is_some())
                             && blocked.contains(id)
                         {

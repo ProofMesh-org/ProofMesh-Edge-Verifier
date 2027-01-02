@@ -45,7 +45,7 @@ pub(super) fn find_candidates(
         && filter.capabilities.iter().any(|c| c == DRAFT_CAPABILITY)
         && DraftProgress::member_blocked(conn, &who.member_id)?;
     // The center builds a DAG; no worker can take one as a whole.
-    for capability in filter.capabilities.iter().filter(|c| *c != DAG_CAPABILITY) {
+    for capability in filter.job_capabilities().filter(|c| *c != DAG_CAPABILITY) {
         if draft_blocked && capability == DRAFT_CAPABILITY {
             continue;
         }
@@ -60,6 +60,7 @@ pub(super) fn find_candidates(
                 ":capability": capability,
                 ":tier": min_memory_tier.as_u8(),
                 ":memory_cap": filter.memory_cap_mb,
+                ":large_source": filter.supports_large_source(),
                 ":member": who.member_id,
                 ":worker": filter.worker_id,
                 ":trusted": filter.trusted,
