@@ -11,9 +11,9 @@ use std::{
     },
 };
 
-/// Limit of one uncompressed payload. The largest accepted `LeanPayload` is
-/// 2,621,440 bytes.
-pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// Limit of one uncompressed payload. Accommodates the `12 MiB`
+/// `MAX_LEAN_PAYLOAD_BYTES` wire ceiling plus internal serialization headroom.
+pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Number of independent payload lock stripes. Power of two so FNV-1a maps digests
 /// with a bitmask; 16 stripes is the measured Pareto optimum under 128-row prune
 /// batches (~8 digests/stripe, 93.75% of concurrent `enqueue()` calls uncontended,

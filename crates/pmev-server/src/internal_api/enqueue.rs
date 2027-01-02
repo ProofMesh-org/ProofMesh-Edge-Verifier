@@ -12,9 +12,10 @@ use pmev_arbiter::guard_v2::{guard, GuardInput, GuardRejection};
 use pmev_contract::lane::LeanLane;
 use pmev_contract::pm_v1::{
     sanitize_detail, EnqueueAck, EnqueueStatus, FailureClass, LeanPayload, LeanPlan, Request,
-    DRAFT_CAPABILITY, MAX_LEAN_PAYLOAD_BYTES,
+    DRAFT_CAPABILITY, LARGE_SINGLE_FILE_MIN_MEMORY_MB, LARGE_SINGLE_FILE_SOURCE_BYTES,
+    MAX_LEAN_PAYLOAD_BYTES,
 };
-use pmev_contract::tier::{HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB};
+use pmev_contract::tier::{MemoryTier, HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB};
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
 use pmev_store::admission::Admission;
 use pmev_store::{JobSchedule, NewJob, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL};
@@ -199,7 +200,7 @@ impl LaneState {
 
     /// Blocking; invoked exclusively through `lane.gates.writes.run(...)`
     /// (`tokio::task::spawn_blocking`), so enqueue-time `guard_v2::guard()` source scans
-    /// (up to 2 MiB) never stall Tokio async worker threads.
+    /// (up to 8 MiB) never stall Tokio async worker threads.
     fn enqueue(
         &self,
         envelope: String,
@@ -384,6 +385,12 @@ fn schedule(
         if large && request.capability == "lean4:l1" {
             schedule.timeout_secs = large_leaf_timeout_secs;
         }
+    }
+    if payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES {
+        schedule.min_memory_tier = schedule.min_memory_tier.max(MemoryTier::T2_32G);
+        schedule.est_peak_ram_mb = schedule
+            .est_peak_ram_mb
+            .max(LARGE_SINGLE_FILE_MIN_MEMORY_MB);
     }
     schedule
 }

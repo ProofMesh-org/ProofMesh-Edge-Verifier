@@ -13,8 +13,10 @@ use crate::error::{Result, StoreError};
 use crate::payload::{relative_path, sha256_hex, MAX_PAYLOAD_BYTES};
 use pmev_contract::pm_v1::{
     is_valid_identifier, EnqueueAck, EnqueueStatus, FailureClass, LeanPayload, Outcome, Request,
-    DRAFT_CAPABILITY, MAX_ATTEMPTS_LIMIT,
+    DRAFT_CAPABILITY, LARGE_SINGLE_FILE_MIN_MEMORY_MB, LARGE_SINGLE_FILE_SOURCE_BYTES,
+    MAX_ATTEMPTS_LIMIT,
 };
+use pmev_contract::tier::MemoryTier;
 use rusqlite::{params, Connection, OptionalExtension};
 
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
@@ -46,7 +48,12 @@ fn find_existing(conn: &Connection, job: &PreparedJob) -> Result<Existing> {
         None if crate::admission::fenced(conn, &job.request.request_id)? => Existing::Conflict,
         None => Existing::Absent,
         Some((job_id, _, sha256)) if sha256 == job.sha256 => Existing::Same { job_id },
-        Some((_, format, _)) if format == i64::from(PAYLOAD_FORMAT) => Existing::Conflict,
+        Some((_, format, _))
+            if format == i64::from(PAYLOAD_FORMAT)
+                || format == i64::from(super::LARGE_PAYLOAD_FORMAT) =>
+        {
+            Existing::Conflict
+        }
         Some((job_id, _, sha256)) => Existing::OtherFormat { job_id, sha256 },
     })
 }
@@ -167,7 +174,11 @@ pub(crate) fn insert_job(
         r.environment_id,
         r.content_sha256,
         job.envelope,
-        PAYLOAD_FORMAT,
+        if job.payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES {
+            super::LARGE_PAYLOAD_FORMAT
+        } else {
+            PAYLOAD_FORMAT
+        },
         job.sha256,
         relative_path(&job.sha256),
         job.payload.submitter_member_id,
@@ -201,8 +212,14 @@ pub(crate) fn prepare_job(new: NewJob) -> Result<(PreparedJob, Vec<u8>)> {
         lane_id,
         payload,
         request_envelope,
-        schedule,
+        mut schedule,
     } = new;
+    if payload.source.len() > LARGE_SINGLE_FILE_SOURCE_BYTES {
+        schedule.min_memory_tier = schedule.min_memory_tier.max(MemoryTier::T2_32G);
+        schedule.est_peak_ram_mb = schedule
+            .est_peak_ram_mb
+            .max(LARGE_SINGLE_FILE_MIN_MEMORY_MB);
+    }
     check(is_valid_identifier(&lane_id), "invalid lane_id")?;
     check(payload.validate().is_ok(), "invalid payload")?;
     check(

@@ -568,8 +568,7 @@ fn claim_picked(
     let canary = if !pick.is_draft
         && reviewer.is_none()
         && filter
-            .capabilities
-            .iter()
+            .job_capabilities()
             .any(|capability| capability != DRAFT_CAPABILITY)
     {
         canaries.pick(&filter.lane_id, &filter.worker_id, demand.memory_cap_mb)
@@ -586,7 +585,9 @@ fn claim_picked(
         };
         if demand.restricted.is_some() {
             // A mixed poll must never reach the ordinary formal claim path.
-            named.capabilities.retain(|c| c == DRAFT_CAPABILITY);
+            named.capabilities.retain(|c| {
+                c == DRAFT_CAPABILITY || c == pmev_contract::edge_v2::LARGE_SOURCE_CAPABILITY
+            });
         }
         // A canary can replace a pick and a batch can wait on the writer.
         // Check the actual job at claim time. Never bypass a due canary

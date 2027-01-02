@@ -76,6 +76,9 @@ use pmev_contract::tier::MemoryTier;
 /// a test pins the digest of a sample. Stored payloads of another version are
 /// compared field by field instead of by digest.
 pub const PAYLOAD_FORMAT: u32 = 1;
+/// Extended source envelope. Same canonical JSON, but format 1 could never
+/// encode >2 MiB sources. Persist this distinction independently of OOM tiers.
+const LARGE_PAYLOAD_FORMAT: u32 = 2;
 
 /// Priority bands for `idx_jobs_waiting (lane_id, priority DESC, queue_at_ms)`.
 /// - `100` (`PRIORITY_GLUE`): Host-blocking glue checks.

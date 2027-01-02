@@ -108,7 +108,7 @@ impl DagDriver {
         }
 
         // 1. Parse Plan & Progress; on corrupt stored state, settle cleanly as InfraFault/Environment.
-        let plan = match Plan::parse(&record.payload.source) {
+        let plan = match Plan::parse_stored(&record.payload.source) {
             Ok(plan) => plan,
             Err(err) => {
                 tracing::error!(

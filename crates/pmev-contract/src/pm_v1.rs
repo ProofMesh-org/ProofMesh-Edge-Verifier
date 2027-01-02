@@ -32,21 +32,26 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 pub const MAX_ATTEMPTS_LIMIT: u32 = 32;
 pub const MAX_QUEUE_JOBS: usize = 4_096;
 pub const MAX_QUEUE_RECEIPTS: usize = 4_096;
-pub const MAX_QUEUE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_QUEUE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const LEASE_ID_PREFIX: &str = "lease-";
 pub const LEASE_ID_LEN: usize = 22;
 /// The Host rejects larger `/v1/*` answers.
 pub const MAX_RESPONSE_BYTES: usize = 262_144;
-/// Limit of an encoded [`LeanPayload`], and therefore of the request body.
-pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
-pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Limit of an encoded [`LeanPayload`], and therefore of the request body (`12 MiB`,
+/// providing 1.5x JSON escape headroom over `MAX_SOURCE_BYTES`).
+pub const MAX_LEAN_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+/// Source ceiling for ordinary jobs across all capabilities. Larger sources require high-memory edge slots
+/// (`>= 16 GiB` / `16_384 MiB`).
+pub const LARGE_SINGLE_FILE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub const LARGE_SINGLE_FILE_MIN_MEMORY_MB: u32 = 16 * 1024;
 pub const MAX_SIGNATURES: usize = 128;
 /// Per declaration, except for a single standalone formal L1 signature.
 pub const MAX_SIGNATURE_BYTES: usize = 16_384;
 pub const MAX_STANDALONE_L1_SIGNATURE_BYTES: usize = 64 * 1024;
 pub const MAX_ALLOWED_IMPORTS: usize = 256;
 /// Limit of a same-host plan file, including its final newline.
-pub const MAX_PLAN_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
 pub const DRAFT_CAPABILITY: &str = "lean4:l1-draft";
 
 /// Canonical capability matrix aligned with `ProofMesh-Bench-Lean4` and

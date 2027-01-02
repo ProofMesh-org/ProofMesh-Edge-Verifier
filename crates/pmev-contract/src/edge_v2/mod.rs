@@ -168,8 +168,10 @@ pub const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PACK_MANIFEST_BYTES: u32 = 8 * 1024 * 1024;
 /// Ceiling for one compressed source, and for its decompressed form. Receivers
 /// must stop decompressing at this size. Leaves room for the largest payload
-/// source, all of its signatures and the text wrapped around them.
-pub const MAX_EDGE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+/// source (`8 MiB`), all of its signatures and the text wrapped around them.
+pub const MAX_EDGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Claim-only transport opt-in, never a job capability or a permission.
+pub const LARGE_SOURCE_CAPABILITY: &str = "pmev:source-16mib";
 /// A payload may name one constant per signature.
 pub const MAX_TARGET_CONSTANTS: usize = MAX_SIGNATURES;
 /// Twice the text of the largest legal set of signatures.

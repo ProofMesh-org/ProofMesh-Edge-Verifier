@@ -210,7 +210,7 @@ impl DagDriver {
         {
             return Err(mismatch());
         }
-        let plan = Plan::parse(&record.payload.source).map_err(|_| mismatch())?;
+        let plan = Plan::parse_stored(&record.payload.source).map_err(|_| mismatch())?;
         let progress = Progress::from_json(&plan, &record.progress).map_err(|_| mismatch())?;
         if progress.outcome(&plan).is_some()
             || !progress.running(&plan).contains(&name.as_str())

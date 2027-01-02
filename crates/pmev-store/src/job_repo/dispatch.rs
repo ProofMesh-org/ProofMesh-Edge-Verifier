@@ -27,6 +27,20 @@ pub struct ClaimFilter {
     pub request_id: Option<String>,
 }
 
+impl ClaimFilter {
+    pub fn supports_large_source(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == pmev_contract::edge_v2::LARGE_SOURCE_CAPABILITY)
+    }
+
+    pub fn job_capabilities(&self) -> impl Iterator<Item = &String> {
+        self.capabilities
+            .iter()
+            .filter(|c| *c != pmev_contract::edge_v2::LARGE_SOURCE_CAPABILITY)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJob {
     pub lease: JobLease,
@@ -75,6 +89,7 @@ pub struct WaitingCursor {
 pub struct WaitingJob {
     /// Pass to [`Store::waiting_jobs`] to continue after this job.
     pub cursor: WaitingCursor,
+    pub large_source: bool,
     pub request_id: String,
     pub capability: String,
     pub environment_id: String,

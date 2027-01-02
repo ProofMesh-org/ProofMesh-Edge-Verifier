@@ -144,3 +144,61 @@ fn jobs_without_a_capable_node_do_not_block_the_others() {
     placed.sort_unstable();
     assert_eq!(placed, [100, 101, 102, 103]);
 }
+
+#[test]
+fn grayscale_large_single_file_requires_16gib_budget_while_small_workers_skip_to_normal_jobs() {
+    let mut r = Router::new();
+    add(&mut r, "low-t1", T1, 1);
+    assert!(r.set_offer(
+        "low-t1",
+        Offer {
+            memory_cap_mb: 8_192,
+            ..Offer::default()
+        }
+    ));
+    add(&mut r, "tight-t2", T2, 1);
+    assert!(r.set_offer(
+        "tight-t2",
+        Offer {
+            memory_cap_mb: 12_288,
+            ..Offer::default()
+        }
+    ));
+
+    let mut large_6m = job(closure(0..4, 1));
+    large_6m.apply_grayscale_single_file_guard(6 * 1024 * 1024);
+    assert_eq!(large_6m.min_tier, T2);
+    assert_eq!(large_6m.peak_ram_mb, 16_384);
+
+    let mut normal_2m = job(closure(4..8, 1));
+    normal_2m.peak_ram_mb = 3_072;
+    normal_2m.apply_grayscale_single_file_guard(2 * 1024 * 1024);
+    assert_eq!(normal_2m.min_tier, T1);
+    assert_eq!(normal_2m.peak_ram_mb, 3_072);
+
+    // Low-memory and <16 GiB workers skip the 6 MiB job at the head and claim the <=2 MiB job.
+    let placed = r.route_all(&[large_6m.clone(), normal_2m], 100);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].0, 1);
+    assert!(matches!(
+        placed[0].1.worker_id.as_str(),
+        "low-t1" | "tight-t2"
+    ));
+
+    // A high-memory worker (>= 16384 MiB, or unrestricted Offer::default() on T2+) claims the 6 MiB job.
+    add(&mut r, "high-16g", T2, 1);
+    assert!(r.set_offer(
+        "high-16g",
+        Offer {
+            memory_cap_mb: 16_384,
+            ..Offer::default()
+        }
+    ));
+    assert_eq!(chosen(&mut r, &large_6m, 100), "high-16g");
+    assert!(r.commit("high-16g"));
+
+    let mut large_draft = job(closure(0..4, 1));
+    large_draft.apply_grayscale_single_file_guard(6 * 1024 * 1024);
+    add(&mut r, "unrestricted-t3", T3, 1);
+    assert_eq!(chosen(&mut r, &large_draft, u64::MAX), "unrestricted-t3");
+}

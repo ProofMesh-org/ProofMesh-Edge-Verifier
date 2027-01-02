@@ -32,7 +32,7 @@ pub(super) fn waiting_sql(range: &str) -> String {
                 required_closure_id, minhash_a1, minhash_a2, minhash_a3, est_peak_ram_mb, deadline_ms,
                 min_memory_tier, infra_oom_escalations, escalation_allowed,
                 trusted_only OR center_only OR authoritative_attempts >= max_attempts,
-                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs, last_epoch
+                submitter_member_id, first_started_at_ms, preferred_tier, queue_at_ms, timeout_secs, last_epoch, payload_format
          FROM jobs {index}
          WHERE state = 'queued' AND canary_kind IS NULL AND lane_id = ?1
            AND NOT EXISTS (SELECT 1 FROM dags d WHERE d.job_id = jobs.job_id)
@@ -59,6 +59,7 @@ fn append_waiting(
         };
         out.push(WaitingJob {
             cursor,
+            large_source: r.get::<_, i64>(22)? == i64::from(super::LARGE_PAYLOAD_FORMAT),
             request_id: r.get(3)?,
             capability: r.get(4)?,
             environment_id: r.get(5)?,

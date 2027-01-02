@@ -277,6 +277,13 @@ pub(super) async fn claim(
         end_wait().await;
         return Ok(no_content());
     }
+    // Only augment filters which already passed lane and probation checks.
+    let large = pmev_contract::edge_v2::LARGE_SOURCE_CAPABILITY;
+    if request.capabilities.contains(large) {
+        for filter in &mut filters {
+            filter.capabilities.push(large.into());
+        }
+    }
     let demand = Arc::new(Demand {
         pilot_reviewer: edge
             .config
