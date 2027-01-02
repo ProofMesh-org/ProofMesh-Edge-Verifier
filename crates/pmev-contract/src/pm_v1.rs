@@ -50,7 +50,7 @@ pub const MAX_PLAN_BYTES: usize = 2 * 1024 * 1024;
 pub const DRAFT_CAPABILITY: &str = "lean4:l1-draft";
 
 /// Canonical capability matrix aligned with `ProofMesh-Bench-Lean4` and
-/// `ProofMesh-Bench-725`.
+/// `ProofMesh-Bench-LAMPAS`.
 pub const PARITY_CAPABILITIES: [&str; 7] = [
     "lean4:l1",
     "lean4:l1-glue",
