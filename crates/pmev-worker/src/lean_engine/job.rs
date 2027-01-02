@@ -19,6 +19,10 @@ use crate::loop_runner::{JobControl, JobEngine, PrewarmOutcome, Submission};
 impl JobEngine for LeanEngine {
     type Prepared = PreparedJob;
 
+    fn ready_for_claim(&self) -> bool {
+        self.sandbox.ready_for_claim()
+    }
+
     fn capabilities(&self) -> BTreeSet<String> {
         if self.toolchains.is_empty() {
             return BTreeSet::new();

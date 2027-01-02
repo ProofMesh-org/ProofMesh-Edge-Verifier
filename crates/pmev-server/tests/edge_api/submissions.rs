@@ -1,4 +1,57 @@
 #[tokio::test]
+async fn compile_metrics_follow_the_accepted_lease_and_survive_replay() {
+    use pmev_contract::metrics::COMPILE_HEADER;
+    let rig = rig().await;
+    let node = rig.stranger(1, "draft_verifier");
+    assert_eq!(node.heartbeat(true).await.0, 200);
+    rig.enqueue_as(
+        lean_payload("draft", DRAFT_CAPABILITY, GOOD),
+        JobSchedule::default(),
+    );
+    let view = || rig.store.job_status("L1", "draft").unwrap().unwrap().view;
+    assert_eq!(view().metrics, None);
+    let answer = node.claim_for(5, DRAFT_CAPABILITY).await;
+    let lease = lease_of(&ClaimAssignment::decode(&answer.1).unwrap());
+    assert_eq!(node.start(&lease).await.0, 200);
+    let running = view().metrics.unwrap();
+    assert!(running.queue_wait_ms.is_some());
+    assert_eq!(running.compile_ms, None);
+
+    let pass = EdgeResult::DraftPassed(DraftPassedReport { diagnostics: None });
+    let body = form(&submission(&node.worker_id, &lease, pass.clone()), &[]);
+    let response = node
+        .post(PATH_SUBMIT_RESULT)
+        .header("content-type", form_type())
+        .header(
+            COMPILE_HEADER,
+            json!({
+                "wall_ms": 82, "peak_bytes": 17 * 1048576 + 524288,
+                "limit_bytes": 512 * 1048576, "stop": "memory_limit"
+            })
+            .to_string(),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let completed = view();
+    let status: Value = serde_json::from_slice(&completed.encode().unwrap()).unwrap();
+    assert_eq!(
+        status["metrics"],
+        json!({
+            "queue_wait_ms": running.queue_wait_ms,
+            "compile_ms": 82, "peak_rss_mb": 17.5, "memory_limit_mb": 512.0
+        })
+    );
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["signed"], Value::Null);
+    // Same result with its advisory header stripped in transit.
+    assert_eq!(node.submit(&lease, pass, &[]).await.0, 200);
+    assert_eq!(view(), completed);
+}
+
+#[tokio::test]
 async fn bad_uploads_leave_nothing_behind_and_can_be_repeated() {
     let rig = rig().await;
     let node = rig.node(1).await;

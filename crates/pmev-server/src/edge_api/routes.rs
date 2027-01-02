@@ -4,6 +4,7 @@ use super::attachments::kproof_chunk;
 use super::claim::claim;
 use super::heartbeat::heartbeat;
 use super::leases::{decline, renew, start};
+use super::progress::{me, PATH_ME};
 use super::submission::submit_result;
 use super::{r2_upload, EdgeError, Shared};
 use axum::extract::{Request, State};
@@ -36,6 +37,7 @@ pub(super) fn router(edge: Shared) -> Router {
     }
     routes
         .route(PATH_HEARTBEAT, post(heartbeat).fallback(no_method))
+        .route(PATH_ME, post(me).fallback(no_method))
         .route(PATH_CLAIM, post(claim).fallback(no_method))
         .route(PATH_START, post(start).fallback(no_method))
         .route(PATH_RENEW, post(renew).fallback(no_method))
@@ -50,6 +52,7 @@ pub(super) fn router(edge: Shared) -> Router {
 async fn count(State(edge): State<Shared>, request: Request, next: Next) -> Response {
     let endpoint = match request.uri().path() {
         PATH_HEARTBEAT => "heartbeat",
+        PATH_ME => "me",
         PATH_CLAIM => "claim",
         PATH_START => "start",
         PATH_RENEW => "renew",

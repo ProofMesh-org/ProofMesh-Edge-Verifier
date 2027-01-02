@@ -18,6 +18,11 @@ use crate::loop_runner::{Hold, HostProbe};
 
 /// 在沙箱里运行一个命令。测试用替身实现它。
 pub trait SandboxRunner: Send + Sync {
+    /// 需要持续核对运行条件的沙箱在这里复查，实际执行仍由 run 独立把关。
+    fn ready_for_claim(&self) -> bool {
+        true
+    }
+
     fn run(
         &self,
         spec: &ExecSpec,

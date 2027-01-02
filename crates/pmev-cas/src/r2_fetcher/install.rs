@@ -11,7 +11,7 @@ use blake3::Hash;
 use super::admission::{MAX_SLOTS, MIN_PARALLEL_FILES, RANGES, SMALL_FILE_BYTES, WRITERS};
 use super::{FetchError, Group, HttpFetcher, InstallPlan, InstalledModule, PackSource};
 use crate::bao_verify::{Outboard, VerifiedRange};
-use crate::local_store::{LocalStore, Pinned, StoreError};
+use crate::local_store::{LocalStore, ObjectWriter, Pinned, StoreError};
 use crate::packfile::{ModuleEntry, PackError, Unpacker, VerifiedManifest};
 
 // 每个小文件批次在压缩包内最多跨 4 MiB（另加首尾 bao 对齐）。
@@ -74,6 +74,7 @@ impl HttpFetcher {
             }
         }
         if let Some(cold) = store.cold().filter(|_| manifest.uses_oleanz()) {
+            let mut writer = store.writer();
             let mut unpacker =
                 Unpacker::from_root_with_limits(manifest.lcas_root, None, self.limits)?;
             for group in std::mem::take(&mut plan.missing) {
@@ -110,7 +111,7 @@ impl HttpFetcher {
                 // A Bao-authenticated frame with invalid signed metadata will
                 // fail identically at origin. Never mask a resource failure.
                 let decoded = unpacker.extract_group(group.files, &data)?;
-                for pin in self.publish_group(store, group, decoded)? {
+                for pin in self.publish_group(&mut writer, group, decoded)? {
                     plan.pins.insert(pin.hash(), pin);
                 }
             }
@@ -121,7 +122,7 @@ impl HttpFetcher {
 
     pub(super) fn publish_group(
         &self,
-        store: &LocalStore,
+        writer: &mut ObjectWriter<'_>,
         group: Group<'_>,
         decoded: Vec<Vec<u8>>,
     ) -> Result<Vec<Pinned>, FetchError> {
@@ -131,7 +132,7 @@ impl HttpFetcher {
             .zip(decoded)
             .map(|(file, bytes)| {
                 self.check_cancel()?;
-                Ok(store.put_bytes(file.hash, &bytes)?)
+                Ok(writer.put_bytes(file.hash, &bytes)?)
             })
             .collect()
     }
@@ -262,7 +263,10 @@ impl HttpFetcher {
             std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SLOTS))
         };
         let slots = WRITERS.acquire(requested, large, &self.cancel)?;
-        let write = |worker: &mut Unpacker, group: &Group<'_>| -> Result<Vec<Pinned>, FetchError> {
+        let write = |worker: &mut Unpacker,
+                     writer: &mut ObjectWriter<'_>,
+                     group: &Group<'_>|
+         -> Result<Vec<Pinned>, FetchError> {
             let structured = group.leader().codec.is_oleanz_leader();
             let _permit = self.gate.materialize(
                 group.raw_len,
@@ -271,7 +275,7 @@ impl HttpFetcher {
                 &self.cancel,
             )?;
             let decoded = worker.extract_group(group.files, data)?;
-            let published = self.publish_group(store, *group, decoded)?;
+            let published = self.publish_group(writer, *group, decoded)?;
             if let Some(cold) = store.cold().filter(|_| structured) {
                 let key = crate::cold_tier::key(
                     pack.manifest,
@@ -280,6 +284,7 @@ impl HttpFetcher {
                 );
                 let span = pack.outboard.align(group.stored_range())?;
                 if let Some(bytes) = data.slice(span) {
+                    self.check_cancel()?;
                     // Optional cache failures never undo a verified hot install.
                     let _ = cold.put(key, bytes);
                 }
@@ -287,9 +292,13 @@ impl HttpFetcher {
             Ok(published)
         };
         if large || slots.count == 1 {
-            for group in files {
-                for pin in write(unpacker, group)? {
-                    pins.insert(pin.hash(), pin);
+            // Linux 上 writer 析构时会同步尾批目录，收尾后再检查取消。
+            {
+                let mut writer = store.writer();
+                for group in files {
+                    for pin in write(unpacker, &mut writer, group)? {
+                        pins.insert(pin.hash(), pin);
+                    }
                 }
             }
             return self.check_cancel();
@@ -298,12 +307,13 @@ impl HttpFetcher {
         let next = AtomicUsize::new(0);
         let failure = OnceLock::new();
         let run = |worker: &mut Unpacker| {
+            let mut writer = store.writer();
             let mut done = Vec::new();
             while failure.get().is_none() {
                 let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                match write(worker, file) {
+                match write(worker, &mut writer, file) {
                     Ok(group) => done.extend(group),
                     Err(error) => {
                         let _ = failure.set(error);

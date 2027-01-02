@@ -373,6 +373,20 @@ impl CenterCompiler {
 }
 
 impl StatementCompiler for CenterCompiler {
+    fn compile_submission(
+        &self,
+        environment: &str,
+        source: &pmev_arbiter::guard_v2::GuardedSource,
+    ) -> Result<KProof, String> {
+        let install = self
+            .installs
+            .get(environment)
+            .ok_or("no center toolchain for this submission")?;
+        // The frozen statement cache is never a substitute for compiling a proof body.
+        let _turn = self.wait_for_turn()?;
+        self.build(install, environment, &source.assembled)
+    }
+
     fn compile(
         &self,
         environment_id: &str,

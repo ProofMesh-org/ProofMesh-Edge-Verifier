@@ -30,6 +30,7 @@ use filesystem::relative_path;
 pub(crate) use filesystem::{
     ensure_dir, has_other_links, hex_name, remove, set_read_only, sync_dir,
 };
+pub(crate) use objects::ObjectWriter;
 #[cfg(target_os = "linux")]
 use stamps::link_identity;
 use stamps::{verification_stamp, FileStamp, VerificationStamp};
@@ -101,7 +102,7 @@ struct Inner {
     cold: Option<crate::cold_tier::ColdTier>,
     root: PathBuf,
     /// 持有期间独占整个目录，防止另一个进程淘汰本进程正在用的对象。
-    _lock: File,
+    _lock: open::StoreLock,
     state: Mutex<State>,
 }
 

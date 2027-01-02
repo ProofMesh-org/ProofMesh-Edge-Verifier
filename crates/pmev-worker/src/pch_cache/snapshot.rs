@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use pmev_cas::Hash;
-use pmev_sandbox::outcome::ExecReport;
+use pmev_sandbox::outcome::{ExecReport, Termination};
 
 use super::files::{copy_regular_nofollow, remove_cached_file, set_file_read_only};
 use super::{BuildGuard, SnapHandle, DEPS_OUTPUT_NAME, MAX_SINGLE_SNAP_BYTES, SNAP_OUTPUT_NAME};
@@ -17,6 +17,27 @@ impl SnapHandle {
 
     pub fn snap_path(&self) -> &Path {
         &self.snap_path
+    }
+
+    /// Lean 4.36 的专用诊断只出现在 stderr，必须完整匹配当前 --incr-load 的路径。
+    pub(super) fn has_address_conflict(&self, report: &ExecReport) -> bool {
+        if report.termination != Termination::Exited(1)
+            || report.stdout.truncated
+            || !report.stdout.bytes.is_empty()
+            || report.stderr.truncated
+        {
+            return false;
+        }
+        let expected = format!(
+            "failed to read '{}': region_reader: dep regions have overlapping `base_addr` ranges",
+            self.snap_path.display()
+        );
+        let line = report.stderr.bytes.as_slice();
+        let line = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line);
+        line == expected.as_bytes()
     }
 
     #[cfg(test)]

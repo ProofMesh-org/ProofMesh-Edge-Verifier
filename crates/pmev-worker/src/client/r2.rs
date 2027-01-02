@@ -148,13 +148,21 @@ impl UploadTarget {
 }
 
 impl EncodedSubmission {
-    fn json(path: &'static str, message: &impl EdgeMessage) -> Result<Self, CallError> {
+    fn json(
+        path: &'static str,
+        message: &impl EdgeMessage,
+        slot: Option<&LeaseRef>,
+    ) -> Result<Self, CallError> {
         let body = encode(message)?;
         Ok(Self {
             path,
+            chunk_session: None,
+            queued_fault_guard: None,
+            slot_lease: slot.map(|lease| lease.lease_id.clone()),
             content_type: "application/json".into(),
             total_len: body.len(),
             segments: Arc::new(vec![body]),
+            compile_header: None,
         })
     }
 }
@@ -186,7 +194,7 @@ impl EdgeClient {
             kproof: report.clone(),
             encoded_sha256: digest.to_owned(),
         };
-        let ticket = EncodedSubmission::json(PATH_KPROOF_UPLOAD_TICKET, &request)?;
+        let ticket = EncodedSubmission::json(PATH_KPROOF_UPLOAD_TICKET, &request, None)?;
         let reply = self.upload(&ticket, KproofUploadTicketResponse::MAX_BYTES, abort)?;
         let grant = decode::<KproofUploadTicketResponse>(&reply)?;
         let ttl = target.check_url(&grant.put_url)?;
@@ -201,6 +209,7 @@ impl EdgeClient {
                 upload_id: grant.upload_id,
                 encoded_sha256: request.encoded_sha256.clone(),
             },
+            Some(&submit.lease),
         )?;
         let body = Arc::clone(body);
         let target = target.clone();

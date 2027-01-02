@@ -68,6 +68,7 @@ fn delta_s11_1hop_roundtrip_beats_standalone_and_zero_reencode_from_appendpack()
         )
         .unwrap();
     v1_pack.seal_index().unwrap();
+    drop(v1_pack); // Release the writer lock before reopening on Windows.
 
     let ro_v1 = OleanzAppendPack::open_readonly(&pack_path, PackLimits::default()).unwrap();
     let gate = InflightRawGate::default_gate();

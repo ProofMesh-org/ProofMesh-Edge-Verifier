@@ -67,6 +67,69 @@ async fn stats_describe_queue_and_workers() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn stats_do_not_turn_newcomer_exams_into_leased_business_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = Running::start(config(&vars(dir.path()))).await;
+    let store = running.store();
+    register(store, "newcomer");
+    let draft = pmev_contract::pm_v1::DRAFT_CAPABILITY;
+    let probe = pmev_store::NewCanary {
+        canary_id: "exam".into(),
+        record: "test".into(),
+        job: NewJob {
+            lane_id: "L1".into(),
+            payload: serde_json::from_value(payload_for(
+                "exam-1",
+                draft,
+                "env-v1",
+                "theorem Demo.ok : True := trivial\n",
+            ))
+            .unwrap(),
+            request_envelope: None,
+            schedule: JobSchedule {
+                canary_kind: Some("draft_probe".into()),
+                max_attempts: 1,
+                ..Default::default()
+            },
+        },
+    };
+    assert!(store.insert_canary(probe, now_ms()).unwrap());
+    let job = store
+        .claim_draft_probe(
+            ClaimFilter {
+                lane_id: "L1".into(),
+                worker_id: "newcomer".into(),
+                capabilities: vec![draft.into()],
+                ip_prefix_16: "203.0".into(),
+                environment_ids: vec!["env-v1".into()],
+                start_ttl_ms: 30_000,
+                trusted: false,
+                memory_cap_mb: 8_192,
+                request_id: Some("exam-1".into()),
+            },
+            &Default::default(),
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .start(&job.lease.lease_ref(), "newcomer", 60_000, now_ms())
+        .unwrap();
+    let stats = read_stats(&running.host("L1")).await;
+    assert_eq!(stats["busy_slots"], 0);
+    assert_eq!(stats["leased_jobs"], 0);
+    assert_eq!(stats["workers"][0]["active_jobs"], 0);
+    assert_eq!(store.active_leases("newcomer", now_ms()).unwrap(), 1);
+    submit(store, &job, WorkerReport::DraftPassed { detail: None });
+    let now = now_ms();
+    let stats = store
+        .host_stats("L1", "L1", now, now - 86_400_000, now - 120_000, 2_000)
+        .unwrap();
+    assert!(stats.capacity_workers[0].pending_draft_probe);
+    running.stop().await;
+}
+
 #[test]
 fn stats_contract_sample_is_checked_in_and_has_the_v1_shape() {
     let sample: Value =
@@ -116,10 +179,16 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         .unwrap();
     assert_eq!(l1.enqueue(&payload("job")).await.0, 200);
     run_job(store, "L1", "lean4:l1", "busy");
-    let now = now_ms();
+    // Keep the 1 ms cutoff exact for store snapshots, but give the live HTTP
+    // clock room to step back while the synthetic pool is being populated.
+    let now = now_ms().saturating_sub(5_000);
     store.touch_worker("busy", now - 60_000).unwrap();
     register(store, "outside");
     store.touch_worker("outside", now - 86_400_001).unwrap();
+    let at_cutoff = store
+        .host_stats("L1", "L1", now - 1, now - 86_400_001, now - 120_001, 2_000)
+        .unwrap();
+    assert_eq!(at_cutoff.total_workers, 2);
 
     // Bulk-load the synthetic pool in the test database. Each group of five
     // has two ready workers, one probing, one quarantined and one offline.
@@ -161,6 +230,7 @@ async fn stats_keep_full_totals_beyond_both_detail_limits() {
         let snapshot = store
             .host_stats("L1", "L1", now, now - 86_400_000, now - 120_000, 2_000)
             .unwrap();
+        assert_eq!(snapshot.total_workers, size as u64);
         assert_eq!(snapshot.workers.len(), size.min(2_000));
         if size == 10_000 {
             assert!(snapshot

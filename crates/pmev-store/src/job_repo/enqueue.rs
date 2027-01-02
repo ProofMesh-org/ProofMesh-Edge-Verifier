@@ -45,6 +45,7 @@ fn find_existing(conn: &Connection, job: &PreparedJob) -> Result<Existing> {
         })
         .optional()?;
     Ok(match row {
+        None if crate::admission::fenced(conn, &job.request.request_id)? => Existing::Conflict,
         None => Existing::Absent,
         Some((job_id, _, sha256)) if sha256 == job.sha256 => Existing::Same { job_id },
         Some((_, format, _)) if format == i64::from(PAYLOAD_FORMAT) => Existing::Conflict,
@@ -94,6 +95,23 @@ fn has_recent_trusted_timeout(
     Ok(found)
 }
 
+pub(crate) fn repeat_timeout(
+    conn: &Connection,
+    ctx: &WriterCtx,
+    job: &PreparedJob,
+    now: i64,
+) -> Result<bool> {
+    if job.schedule.canary_kind.is_some() || ctx.repeat_timeout_window_ms == 0 {
+        return Ok(false);
+    }
+    has_recent_trusted_timeout(
+        conn,
+        &job.request,
+        job.schedule.timeout_secs,
+        now.saturating_sub(int(ctx.repeat_timeout_window_ms)?),
+    )
+}
+
 pub(crate) fn insert_job(
     conn: &Connection,
     ctx: &mut WriterCtx,
@@ -114,14 +132,7 @@ pub(crate) fn insert_job(
     } else {
         VerificationMode::KproofCentral
     };
-    let demote_repeat_timeout = !canary
-        && ctx.repeat_timeout_window_ms > 0
-        && has_recent_trusted_timeout(
-            conn,
-            r,
-            s.timeout_secs,
-            now.saturating_sub(int(ctx.repeat_timeout_window_ms)?),
-        )?;
+    let demote_repeat_timeout = repeat_timeout(conn, ctx, job, now)?;
     let priority = if demote_repeat_timeout {
         PRIORITY_BACKGROUND
     } else {
@@ -348,7 +359,10 @@ impl Store {
             Ok((job, Err(existing)))
         })?;
         match existing {
-            Ok(job_id) => Ok(ack(&job, EnqueueStatus::Enqueued, job_id)),
+            Ok(job_id) => {
+                self.observe_enqueue(job_id);
+                Ok(ack(&job, EnqueueStatus::Enqueued, job_id))
+            }
             // Another thread was faster.
             Err(existing) => self.replay(&job, existing),
         }
@@ -368,7 +382,7 @@ impl Store {
     }
 }
 
-fn ack(job: &PreparedJob, status: EnqueueStatus, job_id: i64) -> EnqueueAck {
+pub(crate) fn ack(job: &PreparedJob, status: EnqueueStatus, job_id: i64) -> EnqueueAck {
     EnqueueAck {
         status,
         request_id: job.request.request_id.clone(),

@@ -97,6 +97,7 @@ impl CentralReview {
                 }
                 if running_per_env.get(id).copied().unwrap_or(0) >= kernels.threads
                     || state.reviewing.contains_key(&item.lease.request_id)
+                    || state.deferred.contains_key(&item.lease.request_id)
                     || state.paused.contains_key(&item.lease.lease_id)
                 {
                     continue;
@@ -252,11 +253,23 @@ impl CentralReview {
         member_id: String,
     ) -> Result<bool, StoreError> {
         let lease = item.lease;
+        let decision = self.store.formal_decision(&lease.lease_id)?;
+        if decision == Some(None) {
+            // The decision dispatcher retries the frozen request. If the
+            // in-memory review was lost, recheck only once the Host approves.
+            return Ok(false);
+        }
         let payload = match self.store.load_payload(&item.lane_id, &lease.request_id) {
             Ok(payload) => payload,
             // It stays damaged, whoever proves the statement.
             Err(StoreError::Corrupt(_)) => {
                 tracing::error!(target: LOG_TARGET, lane = %item.lane_id, "the payload of a job is damaged");
+                if decision.is_some() {
+                    // A locked winner cannot be abandoned. Keep it frozen
+                    // for repair without blocking unrelated review work.
+                    pause(state, lease.lease_id, u32::MAX);
+                    return Ok(false);
+                }
                 let reference = lease.lease_ref();
                 self.store.abandon(
                     &reference,
@@ -280,6 +293,8 @@ impl CentralReview {
             pause(state, lease.lease_id, u32::MAX);
             return Ok(false);
         }
+        // Use the durable lease, including on restart or after issuance stops.
+        let rebuild = self.store.is_pilot(&lease.lease_id)?;
         let begun = self
             .store
             .begin_verification(&lease.lease_ref(), &lease.worker_id, now_ms());
@@ -305,7 +320,12 @@ impl CentralReview {
             kproof_path: self.certificates.join(&sha256),
             kproof_sha256: sha256.clone(),
         };
-        if kernels.service.submit(job).is_err() {
+        let submitted = if rebuild {
+            kernels.service.submit_with_source_check(job)
+        } else {
+            kernels.service.submit(job)
+        };
+        if submitted.is_err() {
             tracing::error!(target: LOG_TARGET, "a review thread is gone");
             pause(state, lease.lease_id, attempt);
             return Ok(false);

@@ -227,7 +227,14 @@ pub(super) fn check_import_header(
             "community imports ({community}) exceed limit of {MAX_COMMUNITY_IMPORTS}"
         ));
     }
-    for (idx, line) in source.split('\n').enumerate().skip(header_lines) {
+    for (idx, line) in header
+        .masked
+        .as_deref()
+        .unwrap_or(source)
+        .split('\n')
+        .enumerate()
+        .skip(header_lines)
+    {
         if errors.full() {
             break;
         }

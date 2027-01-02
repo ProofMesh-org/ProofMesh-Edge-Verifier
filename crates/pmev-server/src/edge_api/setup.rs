@@ -17,7 +17,7 @@ use pmev_store::Store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 
 /// Buffered JSON bodies together, in KiB.
@@ -46,14 +46,24 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let staging = state_dir.join("edge").join("incoming");
     upload::clean_directory(&staging).map_err(EdgeSetupError::Io)?;
     let chunks = state_dir.join("edge").join("chunks");
-    let chunks = Chunks::open(chunks, CHUNKED_UPLOAD_BYTES, config.upload_stall, now_ms())
-        .map(Arc::new)
-        .map_err(EdgeSetupError::Io)?;
+    let chunks = Chunks::open(
+        chunks,
+        CHUNKED_UPLOAD_BYTES,
+        config.upload_stall,
+        Instant::now(),
+    )
+    .map(Arc::new)
+    .map_err(EdgeSetupError::Io)?;
     let vault = Vault::open(certificate_dir(state_dir)).map_err(EdgeSetupError::Io)?;
     let handles =
         Handles::open(&state_dir.join("edge").join("handle.key")).map_err(EdgeSetupError::Io)?;
     let settler = Settler::new(store.clone(), state_dir, lanes)
-        .map(|s| Arc::new(s.with_status_waiters(hooks.status_waiters.clone())))
+        .map(|s| {
+            Arc::new(
+                s.with_status_waiters(hooks.status_waiters.clone())
+                    .with_formal_callback(config.formal_callback.clone()),
+            )
+        })
         .map_err(EdgeSetupError::Signer)?;
     let mut served: Vec<EdgeLane> = Vec::new();
     let private_pack = |pack: &PackRef| {
@@ -124,7 +134,9 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
             metrics.capacity_reports(),
             judge.clone(),
         )
-        .with_p2p(p2p.clone()),
+        .with_p2p(p2p.clone())
+        .with_review(hooks.review.clone())
+        .with_draft_probation(config.draft_probation),
     );
     let packs = config
         .pack_trust
@@ -242,11 +254,12 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
     let recover = Box::pin(settler.clone().recover(shutdown.clone()));
     let mut tasks: Vec<Task> = vec![
         Box::pin(dispatcher.run(shutdown.clone())),
-        Box::pin(settler.run(settle, shutdown.clone())),
+        Box::pin(settler.clone().run(settle.clone(), shutdown.clone())),
         Box::pin(sweep_files(
             store.clone(),
             vault.clone(),
             chunks,
+            edge.r2_uploads.as_ref().map(|r2| r2.expiry.clone()),
             p2p.clone(),
             shutdown.clone(),
         )),
@@ -254,6 +267,21 @@ pub fn build(setup: EdgeSetup<'_>) -> Result<EdgeService, EdgeSetupError> {
         Box::pin(canary::run_judge(desk.clone(), judge, shutdown.clone())),
         Box::pin(canary::run_stock(desk.clone(), shutdown.clone())),
     ];
+    if edge.config.formal_callback.is_some() {
+        tasks.push(Box::pin(settler.run_decisions(
+            settle,
+            edge.review.clone(),
+            wake.clone(),
+            shutdown.clone(),
+        )));
+    }
+    // Every task is supervised as essential. A missing L1 lane must not
+    // register a stock task that returns immediately and stops the server.
+    if desk.draft_enabled() {
+        tasks.push(Box::pin(desk.clone().run_draft_stock(shutdown.clone())));
+    } else if edge.config.draft_probation {
+        tracing::warn!(target: LOG_TARGET, "draft probation paused: no matching L1 environment");
+    }
     if let Some(packs) = &packs {
         tasks.push(Box::pin(load_packs(
             packs.clone(),

@@ -1,4 +1,4 @@
-# 边缘 Worker 的公网入口。只公开 /edge/v2/* 的固定路由，其余一律 404。
+# 边缘 Worker 同源入口。只公开固定设备登录和 Edge 路由，其余一律 404。
 #
 # 不要为 Host 端口（127.0.0.1:8791 及各附加档）或管理端口建立公网站点：
 # 它们只供同机的 pm-host 和运维使用。Host 与中心不在同一台机器时，走 WireGuard
@@ -19,6 +19,26 @@
 edge.example.org {
 	# 默认不写访问日志。如需开启，务必去掉 Authorization（Caddy 默认已隐藏）和查询串。
 	# 严禁开启 gzip/zstd 二次压缩（.kproof/KPZ2/.olean 均为高熵/预压二进制）。
+
+	# 仅当本站的 pm-host 提供设备授权时保留。8787 是主站 HTTP 入口，
+	# 不是中心的 Host 端口。不要转发整个 /auth、/api 或任何内部接口。
+	@device {
+		method POST
+		path /auth/github/device/start /auth/github/device/poll
+	}
+	handle @device {
+		request_body {
+			max_size 4KiB
+		}
+		header Cache-Control "no-store"
+		reverse_proxy 127.0.0.1:8787 {
+			header_up -Authorization
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 15s
+			}
+		}
+	}
 
 	# 直传上限：KProof 16 MiB + 公开 olean 16 MiB + 本地回执 1 MiB + 表单开销。
 	@submit {
@@ -77,7 +97,7 @@ edge.example.org {
 
 	@edge {
 		method POST
-		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/start /edge/v2/renew /edge/v2/decline
+		path /edge/v2/heartbeat /edge/v2/claim /edge/v2/start /edge/v2/renew /edge/v2/decline /edge/v2/me
 	}
 	handle @edge {
 		request_body {

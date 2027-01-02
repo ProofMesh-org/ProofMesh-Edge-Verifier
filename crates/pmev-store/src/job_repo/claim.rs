@@ -35,7 +35,16 @@ pub(crate) fn claimant(conn: &Connection, worker_id: &str) -> Result<Claimant> {
     })
 }
 
-const RESOURCE_GATE: &str = include_str!("../resource_backoff.sql");
+fn resource_gate() -> &'static str {
+    static GATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            include_str!("../resource_backoff.sql"),
+            scope = include_str!("../resource_scope.sql"),
+            key = include_str!("../resource_key.sql")
+        )
+    });
+    &GATE
+}
 
 /// Query for the eligible jobs of one capability and tier, in dispatch
 /// order. That is one ordered range of `idx_jobs_dispatch`, or a single job when
@@ -54,10 +63,34 @@ pub(super) fn candidate_sql(named: bool) -> String {
             "j.canary_kind IS NULL AND :request IS NULL",
         )
     };
+    scoped_sql(index, scope)
+}
+
+/// Only this mode allows the writer to take an unassigned probe. A normal
+/// named claim always requires a previous reservation.
+fn probe_sql(formal: bool) -> String {
+    let kind = if formal {
+        "formal_probe"
+    } else {
+        "draft_probe"
+    };
+    scoped_sql(
+        "",
+        &format!(
+            "j.request_id = :request AND j.canary_kind = '{kind}' AND EXISTS
+             (SELECT 1 FROM canaries c WHERE c.job_id = j.job_id
+               AND (c.worker_id IS NULL OR c.worker_id = :worker))"
+        ),
+    )
+}
+
+fn scoped_sql(index: &str, scope: &str) -> String {
+    let gate = resource_gate();
     format!(
         "SELECT j.request_id, j.required_closure_id, j.minhash_a1, j.minhash_a2, j.minhash_a3,
                 j.est_peak_ram_mb, j.priority, j.created_at_ms, j.job_id,
-                j.authoritative_attempts, j.last_epoch, j.queue_at_ms
+                j.authoritative_attempts, j.last_epoch, j.queue_at_ms,
+                j.canary_kind IS 'draft_probe'
          FROM jobs j {index}
          WHERE {scope} AND j.state = 'queued' AND j.lane_id = :lane
            AND j.capability = :capability AND j.min_memory_tier = :tier
@@ -68,7 +101,7 @@ pub(super) fn candidate_sql(named: bool) -> String {
            AND (:trusted OR NOT j.trusted_only AND NOT j.center_only
                 AND j.authoritative_attempts < j.max_attempts)
            AND j.environment_id IN (SELECT value FROM json_each(:environments))
-           AND {RESOURCE_GATE}
+           AND {gate}
            AND NOT EXISTS (SELECT 1 FROM job_leases l WHERE l.job_id = j.job_id AND (
                 (l.worker_id = :worker AND l.retry_at_ms > :now)
                 OR (l.member_id = :member COLLATE NOCASE AND (

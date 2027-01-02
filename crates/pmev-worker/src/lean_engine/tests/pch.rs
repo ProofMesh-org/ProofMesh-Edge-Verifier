@@ -262,3 +262,103 @@ fn pch_cache_warms_header_only_reuses_snapshot_and_poisons_on_crash() {
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--incr-")));
 }
+
+fn pch_conflict_engine(bench: &Bench) -> LeanEngine {
+    use crate::pch_cache::{PchCache, PchCacheConfig};
+    let tool = bench.dir.path().join("tool");
+    fs::write(&tool, b"test").unwrap();
+    let exporter =
+        ExportTool::locate(&tool, &hex::encode(Sha256::digest(b"test")), "4.36.0").unwrap();
+    let mut engine = bench.engine(
+        |spec, _| {
+            if spec.stdin.starts_with(b"import Lean\n") {
+                for arg in &spec.args {
+                    if let Some(path) = arg.to_string_lossy().strip_prefix("--incr-load=") {
+                        let mut failed = report(Termination::Exited(1), "");
+                        failed.stderr.bytes = format!(
+                            "failed to read '{path}': region_reader: dep regions have overlapping `base_addr` ranges\n"
+                        ).into_bytes();
+                        return failed;
+                    }
+                }
+            }
+            let mut done = proved();
+            for output in &spec.outputs {
+                fs::write(spec.scratch.join(output), b"KPRF\x01fixture").unwrap();
+                done.outputs.push(output.clone());
+            }
+            done
+        },
+        Some(Box::new(exporter)),
+        None,
+    );
+    engine.enable_pch_cache(
+        PchCache::open(PchCacheConfig::new(bench.dir.path().join("pch"))).unwrap(),
+    );
+    engine
+}
+
+#[track_caller]
+fn assert_pch_round(bench: &Bench, start: &mut usize, expected: &[&str]) {
+    let runs = bench.runs.lock().unwrap();
+    let stages: Vec<_> = runs[*start..]
+        .iter()
+        .map(|spec| {
+            if spec.program.ends_with("tool") {
+                return "export";
+            }
+            for arg in &spec.args {
+                let arg = arg.to_string_lossy();
+                if arg.starts_with("--incr-header-save=") {
+                    return "build";
+                }
+                if arg.starts_with("--incr-load=") {
+                    return "load";
+                }
+            }
+            "cold"
+        })
+        .collect();
+    assert_eq!(stages, expected);
+    *start = runs.len();
+}
+
+#[test]
+fn pch_fixed_address_conflict_draft_retries_cold_once_then_skips_rebuilds() {
+    let bench = Bench::new();
+    let engine = pch_conflict_engine(&bench);
+    let job = draft("import Lean\ntheorem t : True := trivial\n");
+    let mut start = 0;
+    // Keep checking for six more jobs after the conflict on the second job.
+    for round in 1..=8 {
+        assert!(matches!(run(&engine, &job), EdgeResult::DraftPassed(_)));
+        let expected: &[&str] = match round {
+            2 => &["build", "load", "cold"],
+            _ => &["cold"],
+        };
+        assert_pch_round(&bench, &mut start, expected);
+    }
+}
+
+#[test]
+fn pch_fixed_address_conflict_retries_cold_once_then_spares_other_headers() {
+    let bench = Bench::new();
+    let engine = pch_conflict_engine(&bench);
+    let job = formal("import Lean\ntheorem t : True := trivial\n");
+    let mut start = 0;
+    for round in 1..=6 {
+        assert!(matches!(run(&engine, &job), EdgeResult::KproofUploaded(_)));
+        let expected: &[&str] = match round {
+            2 => &["build", "load", "cold", "export"],
+            _ => &["cold", "export"],
+        };
+        assert_pch_round(&bench, &mut start, expected);
+    }
+    for expected in [&["cold"][..], &["build", "load"], &["load"]] {
+        assert!(matches!(
+            run(&engine, &draft("import Std\ntheorem t : True := trivial\n")),
+            EdgeResult::DraftPassed(_)
+        ));
+        assert_pch_round(&bench, &mut start, expected);
+    }
+}

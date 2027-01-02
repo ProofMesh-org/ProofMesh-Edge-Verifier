@@ -200,9 +200,17 @@ pub(super) async fn real_chain(with_sieve: bool) -> RealChain {
 }
 
 pub(super) async fn real_chain_mode(with_sieve: bool, enable_dag: bool) -> RealChain {
+    real_chain_configured(with_sieve, enable_dag, &identity_host().await, |_| {}).await
+}
+
+pub(super) async fn real_chain_configured(
+    with_sieve: bool,
+    enable_dag: bool,
+    origin: &str,
+    configure: impl FnOnce(&mut Vars),
+) -> RealChain {
     let published = publish().await;
     let dir = tempfile::tempdir().unwrap();
-    let origin = identity_host().await;
     // The private Lean copy needs about 600 MB. DAG tests can place all their
     // files on a dedicated temporary volume, including a per-user tmpfs.
     let central = if enable_dag {
@@ -232,7 +240,7 @@ pub(super) async fn real_chain_mode(with_sieve: bool, enable_dag: bool) -> RealC
     let trust = dir.path().join("trust.json");
     std::fs::write(&trust, published.root.to_string()).unwrap();
     let pack = serde_json::to_value(&published.pack).unwrap();
-    let mut vars = edge_vars(dir.path(), &origin, &pack);
+    let mut vars = edge_vars(dir.path(), origin, &pack);
     for (name, file) in [
         ("PM_VERIFY_EDGE_PACK_TRUST_ROOT", &trust),
         ("PM_VERIFY_CENTRAL_REVIEW", &review),
@@ -242,6 +250,7 @@ pub(super) async fn real_chain_mode(with_sieve: bool, enable_dag: bool) -> RealC
     if enable_dag {
         enable_dag_lane(&mut vars);
     }
+    configure(&mut vars);
     let server = launch_real_center(&vars).await;
     let host = Host::new(server.address("L1"), SUBMIT);
 

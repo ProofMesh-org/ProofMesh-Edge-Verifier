@@ -10,10 +10,10 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
 use pmev_contract::edge_v2::{
     CapacityReport, HeartbeatRequest, HeartbeatResponse, PackRef, TrustState,
-    ACCEPT_CAPACITY_REPORT_VALUE, ACCEPT_KPROOF_ENCODINGS_VALUE, EDGE_PROTOCOL_VERSION,
-    HEADER_ACCEPT_CAPACITY_REPORT, HEADER_ACCEPT_KPROOF_ENCODING, HEADER_CAPACITY_REPORT,
-    HEARTBEAT_INTERVAL_SECS, LEGACY_MAX_PREWARM_PACKS, MAX_CAPACITY_REPORT_BYTES,
-    MAX_PREWARM_PACKS,
+    ACCEPT_CAPACITY_REPORT_VALUE, ACCEPT_KPROOF_ENCODINGS_VALUE, ACCEPT_QUEUED_KPROOF_VALUE,
+    EDGE_PROTOCOL_VERSION, HEADER_ACCEPT_CAPACITY_REPORT, HEADER_ACCEPT_KPROOF_ENCODING,
+    HEADER_ACCEPT_QUEUED_KPROOF, HEADER_CAPACITY_REPORT, HEARTBEAT_INTERVAL_SECS,
+    LEGACY_MAX_PREWARM_PACKS, MAX_CAPACITY_REPORT_BYTES, MAX_PREWARM_PACKS,
 };
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
 use pmev_store::{StoreError, WorkerProfile};
@@ -87,8 +87,15 @@ fn capacity_report(headers: &HeaderMap) -> Option<CapacityReport> {
     Some(report)
 }
 
-fn effective_capacity_kinds(edge: &Edge, report: &CapacityReport, trusted: bool) -> Vec<String> {
+// Several lanes may advertise the same draft capability. A matching glue
+// toolchain alone cannot run the L1 exam or the drafts it qualifies for.
+fn effective_capacity_kinds(
+    edge: &Edge,
+    report: &CapacityReport,
+    trusted: bool,
+) -> (Vec<String>, bool) {
     let mut kinds = BTreeSet::new();
+    let mut l1_draft = false;
     for lane in &edge.lanes {
         let Some(environment) = edge.config.environments.get(&lane.environment) else {
             continue;
@@ -100,12 +107,13 @@ fn effective_capacity_kinds(edge: &Edge, report: &CapacityReport, trusted: bool)
         }
         if lane.drafts && report.capabilities.contains(DRAFT_CAPABILITY) {
             kinds.insert(LeanLane::L1Draft.name());
+            l1_draft |= lane.id == "L1";
         }
         if !lane.kind.is_draft() && trusted && report.capabilities.contains(&lane.capability) {
             kinds.insert(lane.kind.name());
         }
     }
-    kinds.into_iter().map(str::to_owned).collect()
+    (kinds.into_iter().map(str::to_owned).collect(), l1_draft)
 }
 
 pub(super) async fn heartbeat(
@@ -118,8 +126,14 @@ pub(super) async fn heartbeat(
     let request: HeartbeatRequest = edge
         .receive(&caller, body, |m: &HeartbeatRequest| &m.worker_id)
         .await?;
+    // A slow request may have been admitted before a later Host denial.
+    // Order publication and the registration write after any newer check.
+    let _guard = edge.auth.ordered(&caller.token).await?;
+    if !edge.auth.still_confirmed(&caller.token, &caller.identity) {
+        return Err(EdgeError::UNAUTHORIZED);
+    }
     let capacity_report = capacity_report(&headers);
-    let capacity_kinds = capacity_report
+    let (capacity_kinds, l1_draft) = capacity_report
         .as_ref()
         .map(|report| effective_capacity_kinds(&edge, report, caller.identity.trusted))
         .unwrap_or_default();
@@ -129,7 +143,24 @@ pub(super) async fn heartbeat(
     let capacity_trusted = caller.identity.trusted;
     let (store, scheduler) = (edge.store.clone(), edge.scheduler.clone());
     let central = edge.is_central(&caller.identity);
+    let reviewer = central
+        && capacity_trusted
+        && edge.config.formal_reviewer_worker.as_deref() == Some(capacity_worker_id.as_str())
+        && capacity_report.as_ref().is_some_and(|report| {
+            edge.lanes.iter().any(|lane| {
+                lane.id == "L1"
+                    && lane.capability == "lean4:l1"
+                    && !lane.private_packs
+                    && edge
+                        .config
+                        .environments
+                        .get(&lane.environment)
+                        .is_some_and(|env| report.toolchains.contains(&env.toolchain))
+            })
+        });
+    let probation_member = !central && edge.config.draft_probation_for(&caller.identity.member_id);
     let reported_trust_root = request.trust_root_version;
+    let heartbeat_free_ram_mb = request.free_ram_mb;
     let p2p_src_ip = p2p_source_ip(peer.ip(), &headers, &edge.config.trusted_proxies);
     let p2p_status = request.p2p.clone();
     let Identity {
@@ -160,7 +191,7 @@ pub(super) async fn heartbeat(
     let prewarm_client_version = ua_client_version
         .clone()
         .or_else(|| request.profile.as_ref().map(|p| p.client_version.clone()));
-    let (state, advice) = blocking(&edge.writes, move || {
+    let (state, advice, reviewer_mb) = blocking(&edge.writes, move || {
         let result = match request.profile.clone() {
             Some(profile) => {
                 let version = profile.client_version;
@@ -200,10 +231,21 @@ pub(super) async fn heartbeat(
         match result {
             Ok(TrustState::Quarantined) => {
                 store.record_heartbeat(&request.worker_id, now_ms(), false, None)?;
-                Ok((Some(TrustState::Quarantined), Advice::default()))
+                Ok((Some(TrustState::Quarantined), Advice::default(), None))
             }
-            Ok(state) => Ok((Some(state), scheduler.heartbeat(central, &request)?)),
-            Err(StoreError::UnknownWorker) => Ok((None, Advice::default())),
+            Ok(state) => {
+                let limit = if reviewer {
+                    let steady = (u64::from(request.free_ram_mb) * 85 / 100) as u32;
+                    store.worker(&request.worker_id)?.map(|record| {
+                        let limit = super::assign::memory_cap_mb(&record.profile, steady);
+                        (record.profile.member_id, limit)
+                    })
+                } else {
+                    None
+                };
+                Ok((Some(state), scheduler.heartbeat(central, &request)?, limit))
+            }
+            Err(StoreError::UnknownWorker) => Ok((None, Advice::default(), None)),
             Err(error) => Err(error.into()),
         }
     })
@@ -221,13 +263,20 @@ pub(super) async fn heartbeat(
         // Publish the DB-confirmed release and the fresh offer together.
         capacities.lift_center_draining(&capacity_worker_id);
         if let Some(report) = capacity_report {
-            capacities.report(
+            capacities.report_for_worker(
                 &capacity_worker_id,
                 report,
                 capacity_kinds,
                 capacity_trusted,
+                central,
+                l1_draft,
+                probation_member,
+                Some(heartbeat_free_ram_mb),
                 now,
             );
+            if let Some((member, limit)) = reviewer_mb {
+                capacities.reviewer_offer(&capacity_worker_id, member, limit);
+            }
         } else {
             capacities.clear(&capacity_worker_id);
         }
@@ -263,6 +312,10 @@ pub(super) async fn heartbeat(
     response.headers_mut().insert(
         header::HeaderName::from_static(HEADER_ACCEPT_KPROOF_ENCODING),
         HeaderValue::from_static(ACCEPT_KPROOF_ENCODINGS_VALUE),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static(HEADER_ACCEPT_QUEUED_KPROOF),
+        HeaderValue::from_static(ACCEPT_QUEUED_KPROOF_VALUE),
     );
     response.headers_mut().insert(
         header::HeaderName::from_static(HEADER_ACCEPT_CAPACITY_REPORT),

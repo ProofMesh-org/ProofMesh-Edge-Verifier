@@ -1,13 +1,13 @@
 //! Preview resource backoff for the scheduler's waiting jobs.
 
-use super::{claimant, RESOURCE_GATE};
+use super::{claimant, resource_gate};
 use crate::convert::int;
 use crate::dag_repo::DAG_MODULE_CAPABILITY;
 use crate::db::Store;
 use crate::error::{Result, StoreError};
 use crate::job_repo::WaitingJob;
 use pmev_contract::pm_v1::DRAFT_CAPABILITY;
-use rusqlite::named_params;
+use rusqlite::{named_params, OptionalExtension};
 use std::collections::BTreeMap;
 
 impl Store {
@@ -20,7 +20,7 @@ impl Store {
         offers: &[(&str, u32)],
         now_ms: u64,
     ) -> Result<()> {
-        let policy = self.inner.resources;
+        let policy = self.resource_policy();
         if policy.window_ms == 0 || jobs.is_empty() || offers.is_empty() {
             return Ok(());
         }
@@ -57,15 +57,52 @@ impl Store {
             }
             let mut eligible = conn.prepare_cached(&format!(
                 "SELECT {} FROM jobs j WHERE j.job_id = :job",
-                RESOURCE_GATE
+                resource_gate()
             ))?;
+            // A page may contain hundreds of retries of the same proof. Group
+            // only fresh jobs with the same complete D66 scope and budgets.
+            // Keep this cache inside the read snapshot. A claim still rechecks.
+            let mut scopes = conn.prepare_cached(concat!(
+                "SELECT ",
+                include_str!("../../resource_key.sql"),
+                ",
+                        j.timeout_secs, j.run_budget_ms FROM jobs j
+                 WHERE j.job_id = ?1 AND j.first_started_at_ms IS NULL
+                   AND j.canary_kind IS NULL AND j.created_at_ms > ?2 AND j.job_id > ?3"
+            ))?;
+            let mut page = BTreeMap::<_, Vec<String>>::new();
             for index in affected {
                 let job = &mut jobs[index];
+                let Some(scope) = scopes
+                    .query_row(
+                        [
+                            job.cursor.job_id,
+                            now - policy.window_ms,
+                            policy.aged_through,
+                        ],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                else {
+                    continue;
+                };
+                if let Some(workers) = page.get(&scope) {
+                    job.backing_off.extend_from_slice(workers);
+                    continue;
+                }
+                let start = job.backing_off.len();
                 for ((profile, tier, cap), workers) in &groups {
                     let mut allowed = |worker: Option<&str>| {
                         eligible.query_row(
                             named_params! {
                                 ":job": job.cursor.job_id, ":now": now, ":window": policy.window_ms,
+                                ":aged_through": policy.aged_through,
                                 ":profile": profile, ":worker_tier": tier, ":memory_cap": cap,
                                 ":worker": worker,
                             },
@@ -85,6 +122,7 @@ impl Store {
                         }
                     }
                 }
+                page.insert(scope, job.backing_off[start..].to_vec());
             }
             Ok(())
         })

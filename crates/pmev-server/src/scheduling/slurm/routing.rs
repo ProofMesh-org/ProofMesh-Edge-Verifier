@@ -40,6 +40,7 @@ impl State {
         demands: Vec<JobDemand>,
         active: Vec<ActiveAllocation>,
         now: u64,
+        eligibility: &crate::scheduling::placement::Eligibility<'_>,
     ) -> (Vec<Pick>, u64) {
         let mut running = HashMap::<_, u32>::new();
         let mut allocations = HashMap::<_, Vec<_>>::new();
@@ -62,7 +63,12 @@ impl State {
                     .fair_share(&key, running.get(&key).copied().unwrap_or(0), now)
             })
             .collect();
-        let score = |i: usize, tier| rank(&jobs[i].1, i, tier, shares[i], now);
+        let score = |i: usize, tier| {
+            (
+                eligibility.reserved(&jobs[i].1),
+                rank(&jobs[i].1, i, tier, shares[i], now),
+            )
+        };
 
         let mut tiers = BTreeSet::new();
         let mut guards = HashMap::new();
@@ -96,6 +102,9 @@ impl State {
                 .enumerate()
                 .filter_map(|(i, job)| {
                     let until = horizon(offer, idle_cap_mb, job, leases, now)?;
+                    if !eligibility.allows(id, jobs[i].0, &jobs[i].1) {
+                        return None;
+                    }
                     self.router
                         .eligible_when_idle(id, job)
                         .then(|| (score(i, tier), i, until))
@@ -145,8 +154,9 @@ impl State {
         let picks = self
             .router
             .route_ranked(&demands, order, now, |i, spec| {
-                backfill(i, &spec.worker_id, spec.tier)
-                    .is_none_or(|until| finishes_by(now, jobs[i].1.timeout_secs, until))
+                eligibility.allows(&spec.worker_id, jobs[i].0, &jobs[i].1)
+                    && backfill(i, &spec.worker_id, spec.tier)
+                        .is_none_or(|until| finishes_by(now, jobs[i].1.timeout_secs, until))
             })
             .into_iter()
             .map(|(i, placement)| {

@@ -81,6 +81,16 @@ impl Home {
 }
 
 #[test]
+fn local_advice_does_not_trust_a_saved_qualification_message() {
+    let h = Home::new();
+    let mut record = snapshot("ok", 0, 2);
+    record["onboarding_hint"] = json!("private: 已通过考核");
+    let report = h.show(&record);
+    assert!(report.contains("无法确认考核进度、草稿或正式接单资格"));
+    assert!(!report.contains("private") && !report.contains("已通过考核"));
+}
+
+#[test]
 fn memory_and_exclusivity_can_each_block_the_other_slot() {
     let h = Home::new();
     for (reason, free, hint) in [

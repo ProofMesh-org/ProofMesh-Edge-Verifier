@@ -152,3 +152,108 @@ async fn floods_are_slowed_down_per_node_and_per_source() {
     }
     assert_eq!(rig.members.calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn identity_progress_is_private_and_read_only() {
+    let rig = rig_with(EdgeHooks::default(), |c| c.draft_probation = true).await;
+    let node = rig.stranger(3, "draft_verifier");
+    let me =
+        |body: &'static str| node.send("/edge/v2/me", "application/json", body.as_bytes().to_vec());
+    for invalid in ["[]", r#"{"worker_id":"other"}"#, "null"] {
+        refused(&me(invalid).await, 400, "invalid_request");
+    }
+    let status = me("{}").await;
+    assert_eq!(status.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.1).unwrap(),
+        json!({
+            "member_id":"member-3", "worker_id":node.worker_id,
+            "trusted":false, "draft_state":"waiting", "formal_state":"disabled"
+        })
+    );
+    assert!(rig.store.worker(&node.worker_id).unwrap().is_none());
+    rig.members.known.lock().unwrap().clear();
+    refused(&me("not json").await, 401, "unauthorized");
+}
+
+#[tokio::test]
+async fn identity_rebinding_without_profile_is_refused() {
+    let rig = rig_with(EdgeHooks::default(), |c| c.auth_ttl = Duration::ZERO).await;
+    let node = rig.node(4).await;
+    rig.members
+        .known
+        .lock()
+        .unwrap()
+        .get_mut(&node.token)
+        .unwrap()
+        .0 = "unrelated".into();
+    refused(&node.heartbeat(false).await, 401, "unauthorized");
+    refused(&node.heartbeat(true).await, 401, "unauthorized");
+    let record = rig.store.worker(&node.worker_id).unwrap().unwrap();
+    assert_eq!(record.profile.member_id, "member-4");
+}
+
+#[tokio::test]
+async fn identity_renewal_is_fresh_and_host_outage_does_not_fail_a_proof() {
+    let rig = rig().await;
+    let node = rig.node(5).await;
+    rig.enqueue("renew");
+    let lease = node.begin().await;
+    *rig.members.down.lock().unwrap() = true;
+    refused(&node.renew(&lease).await, 503, "server_busy");
+    *rig.members.down.lock().unwrap() = false;
+    assert_eq!(node.renew(&lease).await.0, 200);
+    rig.members
+        .known
+        .lock()
+        .unwrap()
+        .get_mut(&node.token)
+        .unwrap()
+        .1 = "draft_verifier".into();
+    refused(&node.renew(&lease).await, 401, "unauthorized");
+    let view = rig.store.job_status("L1", "renew").unwrap().unwrap().view;
+    assert!(view.signed.is_none());
+    assert_eq!(
+        rig.store.lease_history("L1", "renew").unwrap()[0].state,
+        LeaseState::Started
+    );
+}
+
+#[tokio::test]
+async fn identity_old_heartbeat_cannot_restore_revoked_capacity() {
+    let rig = rig_with(EdgeHooks::default(), |c| c.auth_ttl = Duration::ZERO).await;
+    let node = rig.node(6).await;
+    let report = CapacityReport {
+        configured_slots: 1,
+        effective_slots: 1,
+        active_slots: 0,
+        available_slots: 1,
+        capabilities: ["lean4:l1".to_owned()].into(),
+        toolchains: [TOOLCHAIN.to_owned()].into(),
+        private_packs: false,
+        capacity_reason: "ok".into(),
+    };
+    let body = heartbeat(&node.worker_id, false).encode().unwrap();
+    let head = format!(
+        "POST {PATH_HEARTBEAT} HTTP/1.1\r\nhost: x\r\nconnection: close\r\nauthorization: Bearer {}\r\n{HEADER_CAPACITY_REPORT}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        node.token, serde_json::to_string(&report).unwrap(), body.len()
+    );
+    let mut stream = TcpStream::connect(rig.address).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    rig.eventually("Host saw the old heartbeat", |rig| {
+        rig.members.calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    // A second fresh check acts as a barrier for the first check.
+    let me = || node.send("/edge/v2/me", "application/json", b"{}".to_vec());
+    assert_eq!(me().await.0, 200);
+    rig.members.known.lock().unwrap().clear();
+    refused(&me().await, 401, "unauthorized");
+    stream.write_all(&body).await.unwrap();
+    let answer = read_all(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.1 401"));
+    assert!(rig
+        .capacity_reports
+        .get(&node.worker_id, now_ms())
+        .is_none());
+}

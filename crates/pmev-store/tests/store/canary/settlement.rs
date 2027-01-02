@@ -17,6 +17,13 @@ fn a_report_waits_for_its_judgement_across_restarts() {
             worker_id: "a".into(),
             member_id: "member-a".into(),
             lane_id: LANE.into(),
+            environment_id: "lean436".into(),
+            is_draft_probe: false,
+            is_formal_probe: false,
+            kproof_sha256: Some(sha("kproof")),
+            kproof_size_bytes: Some(10),
+            submitted_at_ms: T0,
+            lease_issued_at_ms: T0,
             lease: lease.lease_ref(),
             outcome: Outcome::Passed,
         }]

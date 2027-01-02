@@ -7,6 +7,11 @@ use super::{
     ReviewService,
 };
 
+pub(super) struct Submission {
+    job: ReviewJob,
+    rebuild: bool,
+}
+
 impl ReviewService {
     /// `done` is called once per finished job on a review thread.
     pub fn start(
@@ -36,11 +41,24 @@ impl ReviewService {
 
     /// Never blocks. Gives the job back when the queue is full.
     pub fn submit(&self, job: ReviewJob) -> Result<(), Box<ReviewJob>> {
+        self.enqueue(Submission {
+            job,
+            rebuild: false,
+        })
+    }
+
+    /// For restricted compute, also compile and verify the original submission
+    /// independently. A valid proof of the same statement alone is insufficient.
+    pub fn submit_with_source_check(&self, job: ReviewJob) -> Result<(), Box<ReviewJob>> {
+        self.enqueue(Submission { job, rebuild: true })
+    }
+
+    fn enqueue(&self, submission: Submission) -> Result<(), Box<ReviewJob>> {
         let Some(queue) = &self.queue else {
-            return Err(Box::new(job));
+            return Err(Box::new(submission.job));
         };
-        queue.try_send(job).map_err(|err| match err {
-            TrySendError::Full(job) | TrySendError::Disconnected(job) => Box::new(job),
+        queue.try_send(submission).map_err(|err| match err {
+            TrySendError::Full(item) | TrySendError::Disconnected(item) => Box::new(item.job),
         })
     }
 }
@@ -57,24 +75,28 @@ impl Drop for ReviewService {
 
 fn work(
     reviewer: &FinalReviewer,
-    jobs: &Mutex<Receiver<ReviewJob>>,
+    jobs: &Mutex<Receiver<Submission>>,
     stop: &AtomicBool,
     done: &(dyn Fn(ReviewJob, Review) + Send + Sync),
 ) {
     loop {
         let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
-        let Ok(job) = next else { return };
+        let Ok(Submission { job, rebuild }) = next else {
+            return;
+        };
         if stop.load(Ordering::Relaxed) {
             return;
         }
         // A panic must cost one job, not the thread. No state is shared between reviews
         // except the pools, which guard their own.
-        let review =
-            catch_unwind(AssertUnwindSafe(|| reviewer.review(&job))).unwrap_or_else(|_| {
-                // The proof may be what sets it off, so the next attempt needs another one.
-                let refusal = Refusal::environment(Basis::Inconclusive, "the review panicked");
-                Review::refused(&job, refusal)
-            });
+        let review = catch_unwind(AssertUnwindSafe(|| {
+            reviewer.review_submission(&job, rebuild)
+        }))
+        .unwrap_or_else(|_| {
+            // The proof may be what sets it off, so the next attempt needs another one.
+            let refusal = Refusal::environment(Basis::Inconclusive, "the review panicked");
+            Review::refused(&job, refusal)
+        });
         let _ = catch_unwind(AssertUnwindSafe(|| done(job, review)));
     }
 }

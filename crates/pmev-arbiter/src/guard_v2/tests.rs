@@ -12,6 +12,7 @@ fn check(
 ) -> Result<GuardedSource, GuardRejection> {
     let signatures: Vec<String> = signatures.iter().map(|s| s.to_string()).collect();
     guard(&GuardInput {
+        capability: "lean4:l1",
         source,
         signatures: &signatures,
         allowed_imports: &allowed.iter().map(|s| s.to_string()).collect(),

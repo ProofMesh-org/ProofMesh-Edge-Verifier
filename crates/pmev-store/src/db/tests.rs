@@ -1,4 +1,4 @@
-use super::migrations::{pragma_i64, APPLICATION_ID, MIGRATIONS};
+use super::migrations::{pragma_i64, APPLICATION_ID, LEGACY_DRAFT, MIGRATIONS};
 use super::{migrate, Durability, Store, StoreError, StoreOptions, DB_FILE};
 use rusqlite::Connection;
 use std::{
@@ -78,6 +78,10 @@ fn schema_eight(dir: &Path, mixed: bool) -> Connection {
 }
 
 fn assert_rejected_unchanged(dir: &Path, reason: &str) -> Connection {
+    assert_rejected_version(dir, reason, 8)
+}
+
+fn assert_rejected_version(dir: &Path, reason: &str, version: i64) -> Connection {
     let path = dir.join(DB_FILE);
     let before = std::fs::read(&path).unwrap();
     assert_eq!(
@@ -89,7 +93,7 @@ fn assert_rejected_unchanged(dir: &Path, reason: &str) -> Connection {
         "database bytes changed"
     );
     let db = Connection::open(path).unwrap();
-    assert_eq!(pragma_i64(&db, "user_version").unwrap(), 8);
+    assert_eq!(pragma_i64(&db, "user_version").unwrap(), version);
     db
 }
 
@@ -137,6 +141,354 @@ fn schema_eight_rejects_changed_predicates_and_extra_objects() {
             .unwrap();
         assert_rejected_unchanged(dir.path(), "unrecognized schema 8");
     }
+}
+
+fn schema_seven(dir: &Path) -> Connection {
+    let mut db = Connection::open(dir.join(DB_FILE)).unwrap();
+    migrate(&mut db).unwrap();
+    db
+}
+
+#[test]
+fn schema_seven_and_eight_reject_partial_or_modified_draft_storage() {
+    for version in [7, 8] {
+        for change in [
+            "DROP TRIGGER clear_quarantined_draft_progress",
+            "DROP TRIGGER count_completed_business_drafts",
+            "DROP INDEX idx_draft_blocked",
+            "ALTER TABLE draft_progress ADD COLUMN future BLOB",
+            "ALTER TABLE draft_restrictions ADD COLUMN future BLOB",
+            "DELETE FROM meta WHERE key = 'draft_extension_version'",
+            "UPDATE meta SET value = 3 WHERE key = 'draft_extension_version'",
+            "DROP TRIGGER clear_quarantined_draft_progress;
+         CREATE TRIGGER clear_quarantined_draft_progress AFTER UPDATE ON workers
+         BEGIN DELETE FROM draft_restrictions; END;",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = if version == 7 {
+                schema_seven(dir.path())
+            } else {
+                schema_eight(dir.path(), true)
+            };
+            crate::canary_repo::ensure_draft_storage(&db).unwrap();
+            db.execute_batch(change).unwrap();
+            drop(db);
+            assert_rejected_version(
+                dir.path(),
+                &format!("unrecognized schema {version}"),
+                version,
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_seven_rejects_partial_extensions_and_unrecognized_objects() {
+    for change in [
+        "DROP TABLE dag_dispatch",
+        "DROP TABLE uptime_cursor",
+        "DROP INDEX idx_jobs_claim_resource_history",
+        "DROP TRIGGER clear_quarantined_draft_progress",
+        "CREATE TABLE future(x)",
+        "INSERT INTO meta VALUES ('draft_extension_version', 2)",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = schema_seven(dir.path());
+        crate::dag_repo::ensure_dag_storage(&db).unwrap();
+        crate::uptime::initialize(&mut db, 0).unwrap();
+        db.execute_batch(LEGACY_DRAFT).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert_rejected_version(dir.path(), "unrecognized schema 7", 7);
+    }
+}
+
+fn insert_draft_worker(db: &Connection, id: &str) {
+    insert_draft_worker_for(db, id, "m", 5);
+}
+
+fn insert_draft_worker_for(db: &Connection, id: &str, member: &str, seen: i64) {
+    db.execute(
+        "INSERT INTO workers(worker_id, member_id, memory_tier, total_ram_mb, sandbox_cap_ram_mb,
+             zram_cap_mb, cpu_logical_cores, nat_type, uplink_kbps, isp_region_tag, last_seen_at_ms)
+         VALUES (?1, ?2, 1, 16384, 4096, 0, 4, 'cone', 1024, 'local', ?3)",
+        rusqlite::params![id, member, seen],
+    )
+    .unwrap();
+}
+
+fn check_imported_member_block(store: &Store) {
+    // The source of the block is outside the active worker window.
+    let online = store
+        .read(|c| crate::DraftProgress::load_recent(c, 6))
+        .unwrap();
+    assert!(!online.contains_key("w"));
+    let inherited = crate::DraftProgress {
+        blocked: true,
+        ..crate::DraftProgress::default()
+    };
+    for worker in ["v", "fresh"] {
+        assert_eq!(store.draft_progress(worker).unwrap(), inherited);
+        assert_eq!(online[worker], inherited);
+    }
+    assert_eq!(
+        store.draft_progress("u").unwrap(),
+        crate::DraftProgress::default()
+    );
+    assert_eq!(online["u"], crate::DraftProgress::default());
+
+    // The archived block has no canary ID. Neither reading it nor
+    // reopening the database may create evidence on another device.
+    let raw: Vec<(String, bool, Option<String>, bool)> = store
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.worker_id, r.blocked, r.blocked_by, d.worker_id IS NOT NULL
+                 FROM draft_restrictions r LEFT JOIN draft_progress d USING (worker_id)
+                 ORDER BY r.worker_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        raw,
+        [
+            ("u".to_owned(), false, None, false),
+            ("v".to_owned(), false, None, false),
+            ("w".to_owned(), true, None, false),
+        ]
+    );
+}
+
+#[test]
+fn prototype_restrictions_survive_upgrade_quarantine_rollback_and_restart() {
+    for version in [7, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = if version == 7 {
+            schema_seven(dir.path())
+        } else {
+            schema_eight(dir.path(), false)
+        };
+        db.execute_batch(LEGACY_DRAFT).unwrap();
+        insert_draft_worker(&db, "w");
+        insert_draft_worker_for(&db, "v", "M", 6);
+        insert_draft_worker_for(&db, "fresh", "m", 6);
+        insert_draft_worker_for(&db, "u", "other", 6);
+        db.execute_batch(
+            "INSERT INTO draft_progress VALUES ('w', 'old', 4, 1, 5, 2, 3, 0, 1, 2, 800);
+             INSERT INTO draft_progress VALUES ('v', 'old', 4, 0, 4, 0, 3, 1, 0, 0, 0);
+             INSERT INTO draft_progress VALUES ('u', 'old', 4, 0, 4, 0, 3, 1, 0, 0, 0);",
+        )
+        .unwrap();
+        drop(db);
+
+        let open = || Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let store = open();
+        let restriction = store.draft_progress("w").unwrap();
+        assert!(restriction.blocked);
+        assert_eq!((restriction.failed, restriction.missed), (1, 2));
+        assert_eq!(
+            (
+                restriction.consecutive_failures,
+                restriction.cooldown_until_ms
+            ),
+            (2, 800)
+        );
+        assert!(!restriction.ready);
+        check_imported_member_block(&store);
+        drop(store);
+        let db = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        let old_ready: bool = db
+            .query_row(
+                "SELECT ready FROM draft_progress_legacy WHERE worker_id = 'v'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(old_ready);
+        db.execute_batch(
+            "INSERT INTO draft_progress VALUES ('w', 'new', 4, 4, 100, 0);
+             UPDATE draft_restrictions SET retest_due_ms = 120, retest_negative_pending = 1
+             WHERE worker_id = 'w';
+             UPDATE workers SET trust_state = 'quarantined' WHERE worker_id = 'w';",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("../008_resource_backoff.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 8).unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let store = open();
+            store.release_quarantine("w").unwrap();
+            let p = store.draft_progress("w").unwrap();
+            assert_eq!(
+                p,
+                crate::DraftProgress {
+                    retest_due_ms: 120,
+                    retest_negative_pending: true,
+                    ..restriction.clone()
+                }
+            );
+            let recent = store
+                .read(|c| crate::DraftProgress::load_recent(c, 5))
+                .unwrap();
+            assert_eq!(recent["w"], p);
+            check_imported_member_block(&store);
+            assert!(store
+                .read(|c| crate::DraftProgress::load_recent(c, 7))
+                .unwrap()
+                .is_empty());
+            assert!(store.draft_progress("w").unwrap().blocked);
+            store.integrity_check().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_failed_draft_import_rolls_back_the_008_merge() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = schema_eight(dir.path(), true);
+    db.execute_batch(LEGACY_DRAFT).unwrap();
+    insert_draft_worker(&db, "w");
+    db.execute_batch("INSERT INTO draft_progress VALUES ('w', 's', 0, 1, 0, 0, 3, 0, 1, 2, 800);")
+        .unwrap();
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&interrupted);
+    db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Insert {
+            table_name: "draft_restrictions",
+        } => {
+            flag.store(true, Ordering::Relaxed);
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    assert!(migrate(&mut db).is_err());
+    assert!(interrupted.load(Ordering::Relaxed));
+    drop(db);
+    let db = Connection::open(dir.path().join(DB_FILE)).unwrap();
+    assert_eq!(pragma_i64(&db, "user_version").unwrap(), 8);
+    assert!(!db.table_exists(None, "draft_progress_legacy").unwrap());
+    assert!(!db.table_exists(None, "draft_restrictions").unwrap());
+    let blocked: bool = db
+        .query_row("SELECT blocked FROM draft_progress", [], |r| r.get(0))
+        .unwrap();
+    assert!(blocked);
+    let old_profile: Vec<u8> = db
+        .query_row("SELECT resource_profile FROM job_leases", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(old_profile, [0, 255]);
+    drop(db);
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    assert!(store.draft_progress("w").unwrap().blocked);
+}
+
+#[test]
+fn invalid_prototype_records_cannot_be_imported() {
+    for change in [
+        "UPDATE draft_progress SET failed = 4294967296",
+        "UPDATE draft_progress SET passed = 4294967296",
+        "PRAGMA foreign_keys = OFF; UPDATE draft_progress SET worker_id = 'missing'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = schema_eight(dir.path(), true);
+        db.execute_batch(LEGACY_DRAFT).unwrap();
+        insert_draft_worker(&db, "w");
+        db.execute_batch(
+            "INSERT INTO draft_progress VALUES ('w', 's', 0, 1, 0, 0, 3, 0, 1, 2, 800)",
+        )
+        .unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert_rejected_unchanged(dir.path(), "invalid draft records");
+    }
+}
+
+#[test]
+fn incomplete_recovery_cannot_silently_remove_imported_blocks() {
+    for change in [
+        "DELETE FROM draft_restrictions",
+        "UPDATE draft_restrictions SET blocked = 0",
+        "DELETE FROM draft_progress_legacy",
+        "DROP TABLE draft_progress_legacy",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = schema_seven(dir.path());
+        db.execute_batch(LEGACY_DRAFT).unwrap();
+        insert_draft_worker(&db, "w");
+        db.execute_batch(
+            "INSERT INTO draft_progress VALUES ('w', 's', 0, 1, 0, 0, 3, 0, 1, 2, 800)",
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert_rejected_version(dir.path(), "invalid draft records", 7);
+    }
+}
+
+#[test]
+fn orphaned_draft_evidence_or_restrictions_are_rejected() {
+    for change in ["DELETE FROM draft_restrictions", "DELETE FROM workers"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = schema_seven(dir.path());
+        insert_draft_worker(&db, "w");
+        crate::canary_repo::ensure_draft_storage(&db).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO draft_restrictions VALUES ('w', 0, NULL, 0, 0, 0, 0, 1000, 0, 0, 2);
+             INSERT INTO draft_progress VALUES ('w', 'new', 4, 4, 5, 1);",
+        )
+        .unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        assert_rejected_version(dir.path(), "invalid draft records", 7);
+    }
+}
+
+#[test]
+fn only_conclusive_business_drafts_advance_the_retest_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = schema_seven(dir.path());
+    insert_draft_worker(&db, "w");
+    crate::canary_repo::ensure_draft_storage(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO draft_restrictions VALUES ('w', 0, NULL, 0, 0, 0, 0, 1000, 0, 0, 2);
+         INSERT INTO draft_progress VALUES ('w', 'new', 4, 4, 5, 1);",
+    )
+    .unwrap();
+    let finish = |id: &str, outcome: &str, canary: bool, now: i64| {
+        db.execute(
+            "INSERT INTO jobs (lane_id, request_id, project_id, bench_id, manifest_version,
+                 work_id, work_version, delivery_id, capability, environment_id, content_sha256,
+                 request_envelope, payload_format, payload_sha256, payload_path, required_closure_id,
+                 minhash_a1, minhash_a2, minhash_a3, preferred_tier, created_at_ms, updated_at_ms, canary_kind)
+             VALUES ('l1', ?1, 'p', 'b', '1', 'w', 1, 'd', 'lean4:l1-draft', 'env', 'hash',
+                 '{}', 1, 'hash', 'path', 'closure', 1, 2, 3, 1, 1, 1, CASE WHEN ?2 THEN 'draft_probe' END)",
+            rusqlite::params![id, canary],
+        ).unwrap();
+        db.execute(
+            "UPDATE jobs SET state = 'completed', outcome = ?2, winner_worker_id = 'w',
+                 updated_at_ms = ?3 WHERE request_id = ?1",
+            rusqlite::params![id, outcome, now],
+        )
+        .unwrap();
+        let p = crate::DraftProgress::load_recent(&db, 0)
+            .unwrap()
+            .remove("w")
+            .unwrap();
+        (p.jobs_remaining, p.retest_due_ms, p.updated_ms)
+    };
+    assert_eq!(finish("probe", "passed", true, 6), (2, 1000, 5));
+    assert_eq!(finish("fault", "infra_fault", false, 7), (2, 1000, 5));
+    assert_eq!(finish("first", "passed", false, 8), (1, 1000, 5));
+    assert_eq!(finish("second", "failed", false, 9), (0, 9, 5));
+    assert_eq!(finish("later", "passed", false, 10), (0, 9, 5));
 }
 
 #[test]

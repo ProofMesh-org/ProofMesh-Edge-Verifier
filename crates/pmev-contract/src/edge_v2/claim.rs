@@ -1,7 +1,9 @@
 use super::validation::{all_unique, is_base64, is_valid_constant_name};
 use super::*;
 use crate::lane::valid_module_name;
-use crate::pm_v1::{is_valid_identifier, is_valid_lean_toolchain, DRAFT_CAPABILITY};
+use crate::pm_v1::{
+    is_valid_identifier, is_valid_lean_toolchain, valid_signature_sizes, DRAFT_CAPABILITY,
+};
 use crate::tier::MemoryTier;
 use std::collections::BTreeSet;
 
@@ -125,11 +127,15 @@ impl TargetPayload {
             "invalid target_module",
         )?;
         check(
-            self.target_constants.len() <= MAX_TARGET_CONSTANTS
-                && self
-                    .target_constants
-                    .iter()
-                    .all(|c| is_valid_constant_name(c))
+            // One constant per frozen signature, with the same byte budget.
+            valid_signature_sizes(
+                &self.target_constants,
+                capability,
+                self.target_module.as_deref(),
+            ) && self
+                .target_constants
+                .iter()
+                .all(|c| is_valid_constant_name(c))
                 && all_unique(self.target_constants.iter().map(String::as_str)),
             "invalid target_constants",
         )?;

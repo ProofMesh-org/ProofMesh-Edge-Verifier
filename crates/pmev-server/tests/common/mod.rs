@@ -11,7 +11,10 @@ mod worker;
 // Each integration test binary uses a different subset of these helpers.
 #[allow(unused_imports)]
 pub use self::{
-    edge::{claim_request, edge_vars, first_heartbeat, identity_host, node_profile, unused_pack},
+    edge::{
+        claim_request, edge_vars, first_heartbeat, identity_host, identity_host_with_role,
+        node_profile, unused_pack,
+    },
     host::{axioms_payload, error, mac_is_valid, payload, payload_for, raw, read_all, Host},
     process::{real_server_binary, Process},
     server::{

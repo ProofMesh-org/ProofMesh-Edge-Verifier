@@ -162,14 +162,13 @@ fn corrupt_footer_rejected_except_explicit_local_recovery() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn dropping_writer_releases_lock_even_with_an_inherited_fd() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("pack");
     let limits = PackLimits::default();
     let pack = OleanzAppendPack::create(&path, limits).unwrap();
-    // Keep the same open file description alive as a child would before exec.
+    // Keep a duplicate alive across the writer drop, as a child can before exec on Unix.
     let _inherited = pack.read_file.try_clone().unwrap();
     assert!(OleanzAppendPack::recover_local(&path, limits).is_err());
     drop(pack);

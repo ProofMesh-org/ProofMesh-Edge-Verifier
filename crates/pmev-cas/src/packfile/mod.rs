@@ -20,6 +20,8 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::bao_verify::{BaoError, Outboard};
 
+#[cfg(feature = "publisher")]
+pub mod audit;
 mod build;
 mod delta;
 mod dictionary;

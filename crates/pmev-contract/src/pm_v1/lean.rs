@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    is_valid_lean_toolchain, is_valid_sha256_hex, ProtocolError, Request, MAX_ALLOWED_IMPORTS,
-    MAX_PLAN_BYTES, MAX_SIGNATURES, MAX_SIGNATURE_BYTES, MAX_SOURCE_BYTES,
+    is_valid_lean_toolchain, is_valid_sha256_hex, valid_signature_sizes, ProtocolError, Request,
+    MAX_ALLOWED_IMPORTS, MAX_PLAN_BYTES, MAX_SOURCE_BYTES,
 };
 use crate::lane::{valid_module_name, valid_required_modules, LeanLane};
 
@@ -75,12 +75,14 @@ impl LeanPayload {
         if hex::encode(Sha256::digest(self.source.as_bytes())) != self.request.content_sha256 {
             return Err(ProtocolError::new("source sha256 mismatch"));
         }
-        if self.signatures.len() > MAX_SIGNATURES
-            || self.signatures.iter().any(|sig| {
-                sig.trim().is_empty()
-                    || sig.len() > MAX_SIGNATURE_BYTES
-                    || sig.as_bytes().contains(&0)
-            })
+        if !valid_signature_sizes(
+            &self.signatures,
+            &self.request.capability,
+            self.target_module.as_deref(),
+        ) || self
+            .signatures
+            .iter()
+            .any(|sig| sig.trim().is_empty() || sig.as_bytes().contains(&0))
             || !lane.valid_target(self.target_module.as_deref(), &self.signatures)
         {
             return Err(ProtocolError::new("invalid signatures"));

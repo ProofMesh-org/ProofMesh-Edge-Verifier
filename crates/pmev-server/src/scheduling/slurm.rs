@@ -95,7 +95,32 @@ struct Reservation {
     until_ms: u64,
 }
 
+impl super::Scheduler {
+    /// A drained split offer must protect a still-eligible head. A draft-only
+    /// worker may lose all business lanes when renewal falls due. It no longer
+    /// participates in placement, so an old head cannot block its assessment.
+    pub(crate) fn reserved(&self, demand: &Demand) -> bool {
+        if demand.filters.is_empty() {
+            return false;
+        }
+        self.state()
+            .policy
+            .workers
+            .get(&demand.worker_id)
+            .and_then(|w| w.reserved.as_ref())
+            .is_some_and(|head| demand.filters.iter().any(|f| f.lane_id == head.lane))
+    }
+}
+
 impl Policy {
+    pub(super) fn clear_heads(&mut self, seekers: &[Seeker<'_>]) {
+        for seeker in seekers {
+            if let Some(worker) = self.workers.get_mut(&seeker.demand.worker_id) {
+                worker.reserved = None;
+            }
+        }
+    }
+
     pub(super) fn record(&mut self, member: Option<&str>, now: u64) {
         let usage = self.recent.entry(owner(member)).or_default();
         usage.value = usage.at(now) + 1.0;

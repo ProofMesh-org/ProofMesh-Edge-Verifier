@@ -22,7 +22,7 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use enqueue::{enqueue_lean, enqueue_plan};
+use enqueue::{admit_lean, enqueue_lean, enqueue_plan};
 use pmev_store::{Store, StoreError};
 use stats::stats;
 use status::status;
@@ -64,6 +64,7 @@ pub struct CapacityReports {
 
 pub struct LaneState {
     id: String,
+    pool: Option<AdmissionPool>,
     idle_lane: String,
     pool_accepts_drafts: bool,
     capability: String,
@@ -95,7 +96,42 @@ pub struct LaneState {
 
 type Lane = Arc<LaneState>;
 
+struct AdmissionPool {
+    id: String,
+    l1_environment: Option<String>,
+    review: Option<Arc<dyn crate::edge_api::FinalReview>>,
+    reviewer_worker: Option<String>,
+}
+
+impl AdmissionPool {
+    fn review_ready(&self) -> bool {
+        self.l1_environment.as_deref().is_some_and(|env| {
+            self.review
+                .as_ref()
+                .is_some_and(|review| review.formal_ready(env) && review.decisions_healthy())
+        })
+    }
+}
+
 impl LaneState {
+    pub(crate) fn enable_admission(
+        &mut self,
+        id: &str,
+        lanes: &[LaneConfig],
+        review: Option<Arc<dyn crate::edge_api::FinalReview>>,
+        reviewer_worker: Option<String>,
+    ) {
+        let l1 = lanes
+            .iter()
+            .find(|lane| lane.id == "L1" && lane.capability == "lean4:l1");
+        self.pool = Some(AdmissionPool {
+            id: id.to_owned(),
+            reviewer_worker,
+            l1_environment: l1.map(|lane| lane.environment.clone()),
+            review: review.filter(|_| l1.is_some_and(|lane| lane.canonical_worker_id.is_some())),
+        });
+    }
+
     pub fn new(
         config: &LaneConfig,
         store: Store,
@@ -140,6 +176,7 @@ impl LaneState {
         let l1_family = config.lane.is_l1_family();
         Arc::new(Self {
             id: config.id.clone(),
+            pool: None,
             idle_lane: idle.id.clone(),
             pool_accepts_drafts: idle.lane.is_l1_family(),
             capability: config.capability.clone(),
@@ -198,6 +235,7 @@ pub fn router(state: Lane) -> Router {
     let no_method = || async { ApiError::METHOD };
     Router::new()
         .route("/v1/enqueue-lean", post(enqueue_lean).fallback(no_method))
+        .route("/v1/admit-lean", post(admit_lean).fallback(no_method))
         .route("/v1/enqueue", post(enqueue_plan).fallback(no_method))
         .route("/v1/status", post(status).fallback(no_method))
         .route("/v1/stats", get(stats).fallback(no_method))
@@ -219,6 +257,7 @@ async fn require_token(State(lane): State<Lane>, request: HttpRequest, next: Nex
 async fn count(State(lane): State<Lane>, request: HttpRequest, next: Next) -> Response {
     let endpoint = match request.uri().path() {
         "/v1/enqueue-lean" => "enqueue_lean",
+        "/v1/admit-lean" => "admit_lean",
         "/v1/enqueue" => "enqueue",
         "/v1/status" => "status",
         "/v1/stats" => "stats",

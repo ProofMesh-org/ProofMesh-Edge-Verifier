@@ -37,7 +37,7 @@ pub(crate) struct Held {
     pub(super) memory_cap_mb: u32,
     pub(super) charged: bool,
     /// Claimed as a trusted node.
-    pub(super) trusted: bool,
+    pub(crate) trusted: bool,
     pub(super) central_attempts: u32,
     pub(super) transient_failures: u32,
     pub(super) created_at_ms: i64,
@@ -49,13 +49,13 @@ pub(crate) struct Held {
     pub(super) started_at_ms: Option<i64>,
     pub(super) center_confirms: bool,
     /// Only machines of the center may run the job by now.
-    pub(super) center_only: bool,
+    pub(crate) center_only: bool,
     /// Granted once for a large certificate.
     pub(super) upload_extension_ms: Option<i64>,
     timeout_secs: u32,
     pub(super) expires_at_ms: i64,
     /// A later claim already counted this lease as expired.
-    expired_at_claim: bool,
+    pub(super) expired_at_claim: bool,
     pub(crate) released: bool,
 }
 
@@ -131,7 +131,7 @@ impl Held {
     }
 
     /// Live and still in the hands of the worker.
-    pub(super) fn running(&self, now: i64) -> Result<()> {
+    pub(crate) fn running(&self, now: i64) -> Result<()> {
         self.live(now)?;
         match self.lease_state {
             LeaseState::Claimed | LeaseState::Started => Ok(()),

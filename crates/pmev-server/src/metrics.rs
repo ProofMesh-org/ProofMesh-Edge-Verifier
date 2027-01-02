@@ -48,6 +48,11 @@ pub struct Metrics {
     pub(crate) r2_upload_bytes: Counter,
     pub(crate) r2_upload_errors: Counter,
     pub canaries_caught: Counter,
+    pub(crate) draft_probes_assigned: Counter,
+    pub(crate) edge_claims_queued: Counter,
+    pub(crate) draft_probes_promoted: Counter,
+    pub(crate) draft_probes_blocked: Counter,
+    pub(crate) draft_probes_deferred: Counter,
     pub canaries_false_pass: Counter,
     /// Results without meaning, because the central environment changed meanwhile.
     pub canaries_void: Counter,

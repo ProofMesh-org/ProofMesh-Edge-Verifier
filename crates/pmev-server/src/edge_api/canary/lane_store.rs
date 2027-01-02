@@ -5,9 +5,36 @@ use pmev_scheduler::stealth_canary::CanaryStore;
 use pmev_store::{JobSchedule, NewCanary, NewJob, StoredCanary};
 
 impl LaneCanaries<'_> {
+    fn fits(&self, sample: &StoredCanary) -> Result<bool, StoreError> {
+        use pmev_contract::{
+            edge_v2::MemoryClass,
+            tier::{MemoryTier, HOME_LEAF_ESTIMATE_MB},
+        };
+        let Some(window) = &self.restricted else {
+            return Ok(true);
+        };
+        let job = self
+            .store
+            .job(self.lane_id, &sample.request_id)?
+            .ok_or(StoreError::UnknownJob)?;
+        let split =
+            job.schedule.est_peak_ram_mb <= HOME_LEAF_ESTIMATE_MB && job.oom_escalations == 0;
+        Ok(job.schedule.min_memory_tier == MemoryTier::T1_16G
+            && job.schedule.est_peak_ram_mb <= self.memory_cap_mb
+            && window
+                .memory_class
+                .is_none_or(|class| (class == MemoryClass::Split) == split)
+            && window
+                .pick
+                .is_none_or(|pick| pick.within_reservation(now_ms(), job.schedule.timeout_secs)))
+    }
+
     /// A record that cannot be read is of no use to anyone.
     fn read(&self, stored: StoredCanary) -> Result<Option<CanaryRecord>, StoreError> {
         let record = parse(&stored.record);
+        if self.restricted.is_some() && record.is_none() {
+            return Err(StoreError::BadRecord("invalid audit sample".into()));
+        }
         if record.is_none() {
             tracing::error!(
                 target: LOG_TARGET,
@@ -18,12 +45,12 @@ impl LaneCanaries<'_> {
         }
         Ok(record)
     }
-}
 
-impl CanaryStore for LaneCanaries<'_> {
-    type Error = StoreError;
-
-    fn insert(&mut self, record: &CanaryRecord) -> Result<bool, StoreError> {
+    pub(super) fn stock_formal(
+        &self,
+        record: &CanaryRecord,
+        replace: Option<&str>,
+    ) -> Result<bool, StoreError> {
         // Limits must be those of the original, or they would give the canary away.
         let Some(origin) = self.store.job(self.lane_id, &record.origin_request_id)? else {
             return Ok(false);
@@ -60,7 +87,16 @@ impl CanaryStore for LaneCanaries<'_> {
                 },
             },
         };
-        self.store.insert_canary(new, now_ms())
+        self.store
+            .stock_formal_canary(new, &record.origin_request_id, replace, now_ms())
+    }
+}
+
+impl CanaryStore for LaneCanaries<'_> {
+    type Error = StoreError;
+
+    fn insert(&mut self, record: &CanaryRecord) -> Result<bool, StoreError> {
+        self.stock_formal(record, None)
     }
 
     fn ready(
@@ -69,13 +105,27 @@ impl CanaryStore for LaneCanaries<'_> {
         environment_id: &str,
         limit: usize,
     ) -> Result<Vec<CanaryRecord>, StoreError> {
+        if self.restricted.as_ref().is_some_and(|w| w.retry_later) {
+            return Ok(Vec::new());
+        }
         let limit = u32::try_from(limit).unwrap_or(u32::MAX);
         let stored = self
             .store
             .ready_canaries(self.lane_id, capability, environment_id, limit)?;
         let mut out = Vec::with_capacity(stored.len());
         for canary in stored {
-            out.extend(self.read(canary)?);
+            if !self.fits(&canary)? {
+                continue;
+            }
+            if let Some(record) = self.read(canary)? {
+                if self.restricted.is_none()
+                    || self
+                        .store
+                        .public_l1_request(self.lane_id, &record.origin_request_id)?
+                {
+                    out.push(record);
+                }
+            }
         }
         Ok(out)
     }
@@ -87,10 +137,18 @@ impl CanaryStore for LaneCanaries<'_> {
         _member_id: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let assigned =
-            self.store
-                .assign_canary_if_fits(canary_id, worker_id, self.memory_cap_mb, now_ms)?;
+        let reserve = if self.restricted.is_some() {
+            pmev_store::Store::assign_restricted_canary_if_fits
+        } else {
+            pmev_store::Store::assign_formal_canary_if_fits
+        };
+        let assigned = reserve(self.store, canary_id, worker_id, self.memory_cap_mb, now_ms)?;
         self.assigned |= assigned;
+        if self.restricted.is_some() && !assigned {
+            // A reservation race or a lost origin never falls through to
+            // a business lease during the same restricted pick.
+            return Err(StoreError::RevisionConflict);
+        }
         Ok(assigned)
     }
 
@@ -105,13 +163,47 @@ impl CanaryStore for LaneCanaries<'_> {
             .store
             .outstanding_canary(worker_id, lane, capability, environment_id)?
         {
-            Some(canary) => self.read(canary),
+            Some(canary) => {
+                if self.restricted.is_some()
+                    && canary.state != pmev_contract::pm_v1::InternalJobState::Queued
+                {
+                    return Err(StoreError::RevisionConflict);
+                }
+                if !self.fits(&canary)? {
+                    // Keep the assigned question and its debt for a matching
+                    // poll. A smaller offer must not reserve another sample.
+                    if let Some(window) = &mut self.restricted {
+                        window.retry_later = true;
+                    }
+                    return Ok(None);
+                }
+                let record = self.read(canary)?;
+                if self.restricted.is_some() {
+                    if let Some(r) = &record {
+                        if !self
+                            .store
+                            .public_l1_request(self.lane_id, &r.origin_request_id)?
+                        {
+                            self.store.withdraw_queued_audit(&r.canary_id, now_ms())?;
+                            return Err(StoreError::RevisionConflict);
+                        }
+                    }
+                }
+                Ok(record)
+            }
             None => Ok(None),
         }
     }
 
     fn conclude(&mut self, canary_id: &str) -> Result<(), StoreError> {
-        self.store.conclude_canary(canary_id, now_ms()).map(drop)
+        if self.restricted.is_some() {
+            if !self.store.withdraw_queued_audit(canary_id, now_ms())? {
+                return Err(StoreError::RevisionConflict);
+            }
+            Ok(())
+        } else {
+            self.store.conclude_canary(canary_id, now_ms()).map(drop)
+        }
     }
 
     fn member_saw_work(

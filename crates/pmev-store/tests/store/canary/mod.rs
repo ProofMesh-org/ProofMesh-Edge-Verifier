@@ -10,6 +10,8 @@ use std::sync::{
     Arc,
 };
 
+mod draft;
+
 fn canary(id: &str) -> NewCanary {
     let mut job = job(&format!("req-{id}"), FORMAL);
     job.payload.request.work_id = format!("work-{id}");

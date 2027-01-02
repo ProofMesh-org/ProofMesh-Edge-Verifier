@@ -1,8 +1,10 @@
 //! Manifest refresh, verified index synchronization and periodic cleanup.
 
+use super::leases::upload_pending;
+use super::r2_upload::ExpiryFence;
 use super::{
-    may_upload, sync_module_indexes, Chunks, EdgeEnvironment, P2pDirectory, PackIndex,
-    StrategyBIndexDoc, Vault, LOG_TARGET, SLOT_WAIT,
+    sync_module_indexes, Chunks, EdgeEnvironment, P2pDirectory, PackIndex, StrategyBIndexDoc,
+    Vault, LOG_TARGET, SLOT_WAIT,
 };
 use crate::http_util::{stopped, ApiError, BlockingGate};
 use crate::now_ms;
@@ -101,6 +103,7 @@ pub(super) async fn sweep_files(
     store: Store,
     vault: Vault,
     chunks: Arc<Chunks>,
+    expiry: Option<Arc<ExpiryFence>>,
     p2p: Arc<P2pDirectory>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -108,9 +111,15 @@ pub(super) async fn sweep_files(
     loop {
         p2p.evict_stale(now_ms());
         let (store, vault, chunks) = (store.clone(), vault.clone(), chunks.clone());
+        let expiry = expiry.clone();
         let _: Result<(), ApiError> = gate
             .run(move || {
-                chunks.sweep(|lease_id| may_upload(&store, lease_id).unwrap_or(true));
+                // A wall-clock jump must not erase progress or a rejected ticket.
+                let alive = |lease_id: &str| upload_pending(&store, lease_id).unwrap_or(true);
+                chunks.sweep(alive);
+                if let Some(expiry) = expiry {
+                    expiry.sweep(alive);
+                }
                 // An incomplete list would make needed files look unused.
                 let Ok(wanted) = needed_certificates(&store) else {
                     return Ok(());

@@ -75,6 +75,20 @@ pub(super) fn run(explicit: Option<&Path>) -> crate::Outcome {
             },
             |bytes| settings::describe(&bytes),
         );
+    #[cfg(windows)]
+    let (job_report, allow_wait) = match crate::windows_job_check::checked_sandbox() {
+        Ok(_) => (
+            "空 Job 的九项界面保护和资源限制检查通过。还需确认后台能否在隔离环境中运行 Lean。"
+                .to_owned(),
+            true,
+        ),
+        Err(failure) => (
+            format!("{}。请用运行矿机的普通账号核对这一步。", failure.message()),
+            false,
+        ),
+    };
+    #[cfg(not(windows))]
+    let allow_wait = true;
     let history = if explicit.is_some() {
         "已指定配置，不沿用默认目录的历史记录。".to_owned()
     } else {
@@ -82,12 +96,23 @@ pub(super) fn run(explicit: Option<&Path>) -> crate::Outcome {
             .ok_or(no_home)
             .and_then(|d| read_json(&d.state.join("status.json")))
             .map_or_else(str::to_owned, |bytes| {
-                history::describe(&bytes, crate::client::system_now_ms(), files_found)
+                history::describe(
+                    &bytes,
+                    crate::client::system_now_ms(),
+                    files_found,
+                    allow_wait,
+                )
             })
     };
     let machine = machine::describe(dirs.as_ref());
+    #[cfg(windows)]
+    let isolation = format!(
+        "\n\nWindows 任务隔离（本次检查）\n本次体检按默认启动要求检查，无法判断其他进程的接单状态。\n{job_report}"
+    );
+    #[cfg(not(windows))]
+    let isolation = "";
     writeln!(io::stdout().lock(),
-        "PMEV 矿机体检  v{}（离线，只读）\n\n历史记录（归属未核实）\n{history}\n本机无法确认当前连接、账号授权和个人贡献。\n\n本次检查的配置\n{config}\n\n本机资源\n{machine}",
+        "PMEV 矿机体检  v{}（离线，只读）{isolation}\n\n历史记录（归属未核实）\n{history}\n本机无法确认当前连接、账号授权和个人贡献。\n\n本次检查的配置\n{config}\n\n本机资源\n{machine}",
         env!("CARGO_PKG_VERSION"))
         .map_err(|_| "无法输出体检报告".to_owned())
 }

@@ -27,7 +27,7 @@ pub enum ConfigError {
     Io { context: String, source: io::Error },
     #[error("invalid config: {0}")]
     Invalid(String),
-    #[error("no access token: set {TOKEN_ENV} or run `pmev-worker enroll`")]
+    #[error("no access token: run `pmev-worker login`, use enroll or set {TOKEN_ENV}")]
     NoToken,
     #[error("access token is malformed")]
     BadToken,
@@ -85,7 +85,7 @@ impl Dirs {
 // ---------------------------------------------------------------- 配置文件
 
 /// 包签名的初始信任根（只含公钥）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackTrustRoot {
     pub version: u64,

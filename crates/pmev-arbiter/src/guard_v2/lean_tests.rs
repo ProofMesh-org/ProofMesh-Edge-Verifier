@@ -81,6 +81,7 @@ fn install(library: &Path, module: &str, source: &str) {
 fn guarded(source: &str, signatures: &[&str]) -> GuardedSource {
     let signatures: Vec<String> = signatures.iter().map(|s| s.to_string()).collect();
     guard(&GuardInput {
+        capability: "lean4:l1",
         source,
         signatures: &signatures,
         allowed_imports: &BTreeSet::new(),
@@ -117,7 +118,19 @@ fn honest_proofs_pass_and_the_frozen_prefix_compiles_alone() {
     );
     for (source, signatures) in [
         ("theorem goal : True := by trivial", &["theorem goal : True"][..]),
+        (
+            "def x1unsafe : Nat := 0xA__B\ndef h0x1unsafe : Float := 1.0e+2\n\
+             def α1_foo := 1\ndef a'1_foo := 1\ndef Nat.e2unsafe (n : Nat) := n\n\
+             def proj (x : Nat × Nat) := x.1.e2unsafe\ntheorem goal : True := trivial\n",
+            &["theorem goal : True"],
+        ),
         ("/- a /- nested -/ comment -/\r\ntheorem goal : True := trivial -- end\r\n", &["theorem goal : True"]),
+        (
+            "-- Uses proven native-GMP buildBlocks (100%)\n\
+             def alternative : Nat := 0 /- notation /- variable -/ System -/\n\
+             theorem goal : True := trivial -- import @[simp] initialize\n",
+            &["theorem goal : True"],
+        ),
         (
             "import Lib.Helper\n\ntheorem goal : 2 + 2 = 4 := helper\n",
             &["theorem goal : 2 + 2 = 4"],
@@ -154,6 +167,7 @@ fn drafts_keep_sorry_and_proofs_do_not() {
     let dir = tempfile::tempdir().unwrap();
     let signatures = ["theorem goal : 1 = 2".to_string()];
     let mut input = GuardInput {
+        capability: "lean4:l1-draft",
         source: "theorem goal : 1 = 2 := by\n  sorry\n",
         signatures: &signatures,
         allowed_imports: &BTreeSet::new(),
@@ -370,6 +384,7 @@ fn code_behind_a_scoped_token_is_refused() {
     );
     assert!(!mask_comments(source).unwrap().contains("hiddenFact"));
     let error = guard(&GuardInput {
+        capability: "lean4:l1",
         source,
         signatures: &["theorem goal : True".to_string()],
         allowed_imports: &BTreeSet::new(),
@@ -378,4 +393,18 @@ fn code_behind_a_scoped_token_is_refused() {
     })
     .unwrap_err();
     assert!(error.detail.contains("ambiguous"), "{error}");
+}
+
+#[test]
+#[ignore = "needs Lean 4.36.0 in PMEV_LEAN_BIN"]
+fn standalone_signature_at_64_kib_compiles_with_its_frozen_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let pad = " ".repeat(64 * 1024 - "theorem goal (child : True) : True".len());
+    let signature = format!("theorem goal (child : {pad}True) : True");
+    let source = format!("{signature} := child\n");
+    let guarded = guarded(&source, &[&signature]);
+    assert_eq!(verdict(&guarded, dir.path()), Ok(()));
+    let frozen = guarded.frozen_statement().unwrap();
+    let (ok, diagnostic) = compile(&frozen.source, dir.path());
+    assert!(ok, "{diagnostic}");
 }

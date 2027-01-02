@@ -161,7 +161,7 @@ impl Partial {
             return Err(StoreError::HashMismatch);
         }
         let store = self.store.clone();
-        let (pinned, consumed) = store.publish(self.hash, self.len, &path, file)?;
+        let (pinned, consumed) = store.writer().publish(self.hash, self.len, &path, file)?;
         let mut state = store.0.lock();
         state.partials.remove(&self.hash);
         if !consumed {

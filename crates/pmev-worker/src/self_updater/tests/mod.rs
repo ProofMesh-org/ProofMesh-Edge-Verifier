@@ -10,6 +10,8 @@ use super::*;
 use server::Server;
 
 mod server;
+#[cfg(windows)]
+mod windows_offline;
 
 const TARGET: &str = "test-target";
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -178,6 +180,18 @@ impl Lab {
         };
         let mut updater = Updater::new(config, &self.root).unwrap();
         updater.self_check_args = fixture_args();
+        // 测试制品是 libtest 的副本，只替代进程调用，沿用真实响应校验。
+        #[cfg(windows)]
+        {
+            updater.check_process = Some(|_, args, mut stdout, _| {
+                use std::os::windows::process::ExitStatusExt;
+                if args != [std::ffi::OsStr::new("windows-job-check")] {
+                    return None;
+                }
+                stdout.write_all(b"PMEV_WINDOWS_JOB_OK_V1\n").unwrap();
+                Some(Ok(std::process::ExitStatus::from_raw(0)))
+            });
+        }
         updater.retry_delay = Duration::from_millis(1);
         updater.disk_margin = 0;
         updater

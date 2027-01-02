@@ -11,3 +11,7 @@ __pycache__/
 !**/tests/**/*.kproof
 !**/samples/**/*.kproof
 !docs/**/*.kproof
+
+/deploy/docker/.env
+/deploy/docker/token
+/deploy/docker/ci.yaml

@@ -29,6 +29,7 @@ fn fixture(home: &Path, relative: &str, contents: &str) {
 
 enum Scenario {
     MissingConfig,
+    MissingConfigWithIdentity(&'static str),
     RestartFailure,
     Reinstall,
     LinkedUnit,
@@ -93,6 +94,15 @@ fn install(case: Scenario) {
     if preserve {
         fixture(home, config, "no-leak-invalid-config");
     }
+    if let Scenario::MissingConfigWithIdentity(name) = case {
+        if name != "env" {
+            fixture(
+                home,
+                &format!(".config/pmev-worker/{name}"),
+                "no-leak-identity",
+            );
+        }
+    }
     let mut cmd = Command::new("/bin/bash");
     cmd.current_dir(home)
         .env_clear()
@@ -107,6 +117,9 @@ fn install(case: Scenario) {
         cmd.args(["--server-url", "https://no-leak.invalid", "--toolchain"])
             .arg(format!("leanprover/lean4:v4.36.0={}/tool", home.display()));
     }
+    if matches!(case, Scenario::MissingConfigWithIdentity("env")) {
+        cmd.env("PMEV_WORKER_TOKEN", "no-leak-identity");
+    }
     let out = cmd.output().unwrap();
     let report = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
     assert!(!report.contains("no-leak"));
@@ -118,6 +131,16 @@ fn install(case: Scenario) {
     }
     let calls = fs::read_to_string(home.join("service.log")).unwrap();
     let actions = calls.replace("--user show-environment\n", "");
+    if let Scenario::MissingConfigWithIdentity(name) = case {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(report.contains("已有身份") && actions.is_empty());
+        assert!(!home.join(config).exists() && !program.exists());
+        if name != "env" {
+            let file = home.join(".config/pmev-worker").join(name);
+            assert_eq!(fs::read_to_string(file).unwrap(), "no-leak-identity");
+        }
+        return;
+    }
     if matches!(case, Scenario::ReadOnlyUnit) {
         assert_eq!(out.status.code(), Some(1));
         assert!(report.contains("安装未完成") && report.contains("已有用户服务文件不可写"));
@@ -187,6 +210,13 @@ fn install(case: Scenario) {
 #[test]
 fn missing_config() {
     install(Scenario::MissingConfig);
+}
+
+#[test]
+fn orphaned_identity_cannot_be_retargeted_by_installing_a_fresh_config() {
+    for name in ["token", "token.site", "env"] {
+        install(Scenario::MissingConfigWithIdentity(name));
+    }
 }
 
 #[test]

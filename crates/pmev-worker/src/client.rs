@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pmev_contract::edge_v2::*;
@@ -17,11 +17,13 @@ use url::{Host, Url};
 use crate::config::Token;
 
 mod control;
+pub(crate) mod device;
 mod r2;
 mod transport;
 mod upload;
 
 use transport::{decode, describe, encode, retry_after};
+pub(crate) use upload::ChunkSession;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
@@ -137,13 +139,36 @@ pub struct Renewed {
     pub cancel: bool,
 }
 
+/// 拒绝预约后不再续租，关机期限和撤销标记仍可在后台排队期间改变。
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedFaultGuard {
+    pub deadline: Instant,
+    pub invalidated: Arc<AtomicBool>,
+    pub leave_by: Arc<OnceLock<Instant>>,
+}
+
+impl QueuedFaultGuard {
+    fn ended(&self) -> bool {
+        let now = Instant::now();
+        now >= self.deadline
+            || self.invalidated.load(Ordering::SeqCst)
+            || self.leave_by.get().is_some_and(|end| now >= *end)
+    }
+}
+
 /// 编码好的提交（分段视图，避免组装期扁平重分配大缓冲，并以 64 KiB 流式发送）。
 /// 保留 `&[(&'static str, Vec<u8>)]` 签名以零侵入兼容 `loop_runner.rs`；重发时逐字节相同。
 #[derive(Debug, Clone)]
 pub struct EncodedSubmission {
     path: &'static str,
+    /// Also retained by in-flight progress probes and the final metadata POST.
+    pub(crate) chunk_session: Option<Arc<ChunkSession>>,
+    pub(crate) queued_fault_guard: Option<QueuedFaultGuard>,
+    /// Only requests that take the center's per-node UploadSlot need a turn.
+    slot_lease: Option<String>,
     content_type: String,
     segments: Arc<Vec<Vec<u8>>>,
+    pub(crate) compile_header: Option<String>,
     total_len: usize,
 }
 
@@ -204,6 +229,10 @@ pub struct EdgeClient {
     base: String,
     authorization: String,
     worker_id: String,
+    /// Shared by this worker's slots and client clones, never by unrelated clients.
+    uploads: Arc<upload::UploadQueue>,
+    chunk_sessions: Arc<upload::UploadQueue>,
+    accepts_queued_kproof: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for EdgeClient {
@@ -215,7 +244,22 @@ impl fmt::Debug for EdgeClient {
 }
 
 impl EdgeClient {
-    pub fn new(server_url: &str, token: &Token) -> Result<Self, String> {
+    /// 已有 enroll 文件和显式环境令牌沿用旧行为。login 写入的身份还要核对站点。
+    pub(crate) fn from_config(
+        server_url: &str,
+        from_env: Option<String>,
+        file: &std::path::Path,
+    ) -> Result<Self, String> {
+        let (base, _) = Self::endpoint(server_url)?;
+        let local = from_env.is_none();
+        let token = Token::load(from_env, file).map_err(|error| error.to_string())?;
+        if local {
+            token.check_site(file, &base)?;
+        }
+        Self::new(&base, &token)
+    }
+
+    fn endpoint(server_url: &str) -> Result<(String, bool), String> {
         let url = Url::parse(server_url).map_err(|_| "server_url is not an absolute URL")?;
         let loopback = match url.host() {
             Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -232,37 +276,46 @@ impl EdgeClient {
         {
             return Err("server_url must be a plain origin or path prefix".into());
         }
-        let make_agent = || {
-            #[allow(deprecated)]
-            let provider = rustls::crypto::ring::default_provider();
-            let tls = ureq::tls::TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(provider))
-                .build();
-            let mut builder = ureq::Agent::config_builder()
-                .tls_config(tls)
-                .https_only(!loopback)
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                .max_idle_connections(8)
-                .max_idle_connections_per_host(4)
-                .no_delay(true)
-                .timeout_connect(Some(Duration::from_secs(10)))
-                .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
-            if loopback {
-                builder = builder.proxy(None);
-            }
-            builder.build().new_agent()
-        };
+        Ok((url.as_str().trim_end_matches('/').to_owned(), loopback))
+    }
+
+    fn agent(loopback: bool) -> ureq::Agent {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(Arc::new(provider))
+            .build();
+        let mut builder = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .https_only(!loopback)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .no_delay(true)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .user_agent(concat!("pmev-worker/", env!("CARGO_PKG_VERSION")));
+        if loopback {
+            builder = builder.proxy(None);
+        }
+        builder.build().new_agent()
+    }
+
+    pub fn new(server_url: &str, token: &Token) -> Result<Self, String> {
+        let (base, loopback) = Self::endpoint(server_url)?;
         Ok(Self {
-            control_agent: make_agent(),
-            data_agent: make_agent(),
+            control_agent: Self::agent(loopback),
+            data_agent: Self::agent(loopback),
             r2: None,
             accepts_kproof_z2: Arc::new(AtomicBool::new(false)),
             accepts_capacity_report: Arc::new(AtomicBool::new(false)),
-            base: url.as_str().trim_end_matches('/').to_owned(),
+            base,
             authorization: format!("Bearer {}", token.expose()),
             worker_id: edge_worker_id(token.expose()),
+            uploads: upload::UploadQueue::new("attachment slot"),
+            chunk_sessions: upload::UploadQueue::new("chunk session"),
+            accepts_queued_kproof: Arc::new(AtomicBool::new(false)),
         })
     }
 

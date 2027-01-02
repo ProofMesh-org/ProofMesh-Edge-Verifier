@@ -1,0 +1,57 @@
+name: pmev
+x-image: &image
+  image: ghcr.io/proofmesh-org/pmev-worker:${PMEV_VERSION:-0.4.0-compose.1}
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  platform: linux/amd64
+
+services:
+  policy:
+    provider:
+      type: "${PWD}/policy.sh"
+  lean:
+    <<: *image
+    entrypoint: ["/bin/sh", "/install-lean.sh"]
+    volumes:
+      - tools:/tools
+  worker:
+    <<: *image
+    depends_on:
+      policy:
+        condition: service_started
+      lean:
+        condition: service_completed_successfully
+    runtime: runc
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges=true
+      - writable-cgroups=true
+      - seccomp=./worker-seccomp.json
+      # The child mounts its own procfs. Require the replacement path policy.
+      - apparmor=pmev-worker
+      - systempaths=unconfined
+    cgroup: private
+    environment:
+      HOME: /home/worker
+      PMEV_UID: ${PMEV_UID:-}
+      PMEV_GID: ${PMEV_GID:-}
+      PMEV_REQUIRE_SANDBOX: "1"
+    mem_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
+    memswap_limit: ${PMEV_MEMORY:?set PMEV_MEMORY}
+    stop_grace_period: 2m
+    entrypoint: ["/bin/sh", "/entry.sh"]
+    command: ["start"]
+    secrets:
+      - source: token
+        mode: 0400
+    volumes:
+      - tools:/tools:ro
+      - home:/home/worker
+secrets:
+  token:
+    environment: PMEV_TOKEN
+volumes:
+  tools:
+  home:

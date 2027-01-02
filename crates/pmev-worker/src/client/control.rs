@@ -95,11 +95,30 @@ impl EdgeClient {
         Ok(reply.deadline(response.expires_at_ms))
     }
 
+    /// Capture exactly the header this renewal will send, even if the queue
+    /// or negotiated capability changes before the reply arrives.
+    pub(crate) fn queued_kproof_header(
+        &self,
+        lease: &LeaseRef,
+        phase: ExecutionPhase,
+    ) -> Option<String> {
+        if phase != ExecutionPhase::ExportingKproof
+            || !self.accepts_queued_kproof.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let report = self.queued_kproof(lease)?;
+        serde_json::to_string(&report)
+            .ok()
+            .filter(|value| value.len() <= MAX_QUEUED_KPROOF_BYTES)
+    }
+
     pub fn renew(
         &self,
         lease: &LeaseRef,
         phase: ExecutionPhase,
         psi_some_avg10: f64,
+        queued: Option<&str>,
     ) -> Result<Renewed, CallError> {
         let request = RenewRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
@@ -111,11 +130,20 @@ impl EdgeClient {
             zram_used_mb: 0,
             psi_some_avg10,
         };
-        let reply = self.message(
+        let body = encode(&request)?;
+        let reply = self.post_reader(
+            &self.control_agent,
             PATH_RENEW,
-            &request,
+            "application/json",
+            body.len(),
+            &mut Abortable {
+                bytes: &body,
+                abort: &AtomicBool::new(false),
+            },
+            RENEW_TIMEOUT,
             RENEW_TIMEOUT,
             RenewResponse::MAX_BYTES,
+            queued.map(|value| (HEADER_QUEUED_KPROOF, value)),
         )?;
         let response: RenewResponse = decode(&reply)?;
         Ok(Renewed {
@@ -149,7 +177,14 @@ impl EdgeClient {
             lease: lease.clone(),
             reason,
         };
-        self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
+        let reply = self.message(PATH_DECLINE, &request, timeout, MAX_ERROR_BODY as usize)?;
+        // 退租的确认码只有 204。其他接口使用的 200 不表示已收回租约。
+        if reply.status != 204 {
+            return Err(CallError::Protocol(format!(
+                "unexpected decline status {}",
+                reply.status
+            )));
+        }
         Ok(())
     }
 }

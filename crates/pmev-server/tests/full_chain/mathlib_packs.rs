@@ -68,6 +68,12 @@ pub(super) async fn publish_mathlib_closure(
     root_imports: &[&str],
     private: bool,
 ) -> PublishedMathlib {
+    use pmev_cas::relocator::{parse_header, LibraryReservations};
+
+    // Lean reuses the original dependency addresses for header snapshots.
+    // Keep packed modules clear of the worker's unrelocated standard library.
+    let toolchain_lib = setting("PMEV_TEST_LEAN").join("lib").join("lean");
+    let libraries = LibraryReservations::read(&[toolchain_lib]).unwrap();
     let mut visited = BTreeSet::new();
     let mut queue: VecDeque<String> = root_imports.iter().map(|s| (*s).to_owned()).collect();
     let mut discovered: Vec<(String, PathBuf, String)> = Vec::new();
@@ -82,6 +88,9 @@ pub(super) async fn publish_mathlib_closure(
             continue;
         };
         let olean = fs::read(root_dir.join(format!("{rel_stem}.olean"))).unwrap();
+        libraries
+            .check_version(&parse_header(&olean, 0).unwrap())
+            .unwrap();
         let imports =
             module_imports(&olean).unwrap_or_else(|err| panic!("module_imports({name}): {err}"));
         for imp in imports {
@@ -133,7 +142,8 @@ pub(super) async fn publish_mathlib_closure(
         }
         raw_lens.push(mod_raw);
     }
-    let table = SlotTable::plan(&SlotTable::default(), spans).unwrap();
+    let table =
+        SlotTable::plan_with_libraries(&SlotTable::default(), &[], &libraries, spans).unwrap();
     let total_raw: u64 = raw_lens.iter().sum();
     let ranges = plan_packs(&raw_lens, 256 * MIB_U64);
 
@@ -219,6 +229,9 @@ pub(super) async fn publish_mathlib_closure(
                                 let ir_path = dir.join(format!("{rel_stem}.ir"));
                                 if ir_sig_path.is_file() && ir_path.is_file() {
                                     let ir_sig = fs::read(ir_sig_path).unwrap();
+                                    libraries
+                                        .check_version(&parse_header(&ir_sig, 0).unwrap())
+                                        .unwrap();
                                     let ir = fs::read(ir_path).unwrap();
                                     let ir_slot = table.get(&format!("{name}.ir")).unwrap();
                                     let (moved_ir, _) =

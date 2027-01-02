@@ -266,6 +266,8 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         .start(&running, &worker.worker_id, 90_000, rig.now())
         .unwrap();
     let offer = Demand {
+        restricted: None,
+        pilot_reviewer: None,
         worker_id: worker.worker_id.clone(),
         trusted: false,
         filters: vec![worker.filter()],
@@ -318,4 +320,87 @@ fn reservations_ignore_ineligible_work_and_do_not_slide_on_renewal() {
         1
     );
     assert_eq!(rig.scheduler.metrics.scheduler_backfill_dispatches.get(), 0);
+}
+
+#[test]
+fn a_drained_split_poll_keeps_its_guard_against_draft_probes() {
+    let rig = Rig::new();
+    let worker = Node {
+        memory_cap_mb: 4096,
+        ..node(1, T2).only("env-a")
+    };
+    rig.join(&worker);
+    rig.enqueue(
+        "running",
+        "env-a",
+        "author",
+        JobSchedule {
+            timeout_secs: 90,
+            est_peak_ram_mb: 3072,
+            ..Default::default()
+        },
+    );
+    let running = rig.claim(&worker, "running").unwrap().lease.lease_ref();
+    rig.enqueue(
+        "head",
+        "env-a",
+        "author",
+        JobSchedule {
+            min_memory_tier: T2,
+            est_peak_ram_mb: 8192,
+            ..Default::default()
+        },
+    );
+    let split = Demand {
+        restricted: None,
+        pilot_reviewer: None,
+        worker_id: worker.worker_id.clone(),
+        trusted: false,
+        filters: vec![worker.filter()],
+        memory_cap_mb: 4096,
+        idle_cap_mb: 8192,
+        memory_class: Some(MemoryClass::Split),
+        active_leases: 1,
+        slots: 4,
+    };
+    let plan = |demand: &Demand| {
+        rig.scheduler
+            .plan(&[Seeker {
+                demand,
+                active_leases: demand.active_leases,
+                slots: demand.slots,
+            }])
+            .unwrap()
+    };
+    assert!(plan(&split).is_empty());
+    assert!(rig.scheduler.reserved(&split));
+    rig.store
+        .give_back(&running, &worker.worker_id, 60_000, rig.now())
+        .unwrap();
+    let idle = Demand {
+        active_leases: 0,
+        ..split
+    };
+    assert!(plan(&idle).is_empty());
+    assert!(rig.scheduler.reserved(&idle));
+    // A draft-only renewal strips the last business filter. There is no
+    // subsequent placement call that can release a stale split reservation.
+    let renewal = Demand {
+        filters: vec![],
+        ..idle.clone()
+    };
+    assert!(!rig.scheduler.reserved(&renewal));
+    // A concurrent mixed poll must still protect the actual head.
+    assert!(rig.scheduler.reserved(&idle));
+    let whole = Demand {
+        memory_class: Some(MemoryClass::Whole),
+        memory_cap_mb: 8192,
+        filters: vec![ClaimFilter {
+            memory_cap_mb: 8192,
+            ..worker.filter()
+        }],
+        ..idle
+    };
+    assert_eq!(plan(&whole)[0].request_id, "head");
+    assert!(!rig.scheduler.reserved(&whole));
 }

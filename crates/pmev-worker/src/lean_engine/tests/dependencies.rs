@@ -3,7 +3,7 @@
 use super::*;
 use ed25519_dalek::SigningKey;
 use pmev_cas::packfile::{
-    build_pack, sign_manifest, FileInput, ModuleInput, ModuleLayout, PackSpec,
+    build_pack, sign_manifest, BuiltPack, FileInput, ModuleInput, ModuleLayout, PackSpec,
 };
 
 /// 头部合法、内容随 `seed` 变化的假 olean。
@@ -83,11 +83,14 @@ pub(super) fn make_pack(modules: &[(&str, &[u8])], signer: u8) -> TestPack {
         epoch: 1,
         zstd_level: 3,
     };
-    let built = build_pack(&spec, &inputs, None).unwrap();
+    signed_pack(build_pack(&spec, &inputs, None).unwrap(), signer)
+}
+
+pub(super) fn signed_pack(built: BuiltPack, signer: u8) -> TestPack {
     let manifest = sign_manifest(&built.manifest, &[signing_key(signer)]).unwrap();
     TestPack {
         reference: PackRef {
-            pack_id: "pack-1".into(),
+            pack_id: built.manifest.pack_id,
             bao_root: built.outboard.root().to_hex().to_string(),
             size: built.lcas.len() as u64,
             r2_url: String::new(),

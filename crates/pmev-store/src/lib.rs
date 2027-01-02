@@ -43,6 +43,8 @@
 //!   [`Store::outstanding_canary`], [`Store::assign_canary`], [`Store::member_saw_work`],
 //!   [`Store::reported_canaries`], [`Store::settle_canary`], [`Store::conclude_canary`],
 //!   [`Store::rescind_quarantine`], [`Store::canary_origins`], [`Store::update_trust`].
+//! - Draft probes: [`Store::settle_draft_probe`], [`Store::draft_progress`],
+//!   [`Store::assign_draft_probe_if_fits`].
 //! - Trouble of the center itself: [`Store::postpone`], [`Store::isolated_jobs`],
 //!   [`Store::isolated_count`], [`Store::release_isolated`], [`Store::is_damaged`].
 //! - Housekeeping: [`Store::reap_expired`] about once a second. After a restart, go
@@ -50,11 +52,13 @@
 //!   configuration.
 #![forbid(unsafe_code)]
 
+pub mod admission;
 mod canary_repo;
 mod convert;
 mod dag_repo;
 mod db;
 mod error;
+mod formal_repo;
 mod job_repo;
 mod module_repo;
 mod payload;
@@ -62,10 +66,13 @@ mod quorum_repo;
 mod uptime;
 mod worker_repo;
 
-pub use canary_repo::{NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
+pub use canary_repo::{DraftProgress, NewCanary, ReportedCanary, RescindOutcome, StoredCanary};
 pub use dag_repo::{DagRecord, NewDag};
 pub use db::{Store, StoreOptions};
 pub use error::{Result, StoreError};
+pub use formal_repo::{FormalBinding, FormalPermit, FormalProgress, FormalPurpose};
+/// Earliest a pilot order without a reservation can fall back to the configured reviewer.
+pub const PILOT_FALLBACK_MS: u64 = 30_000;
 pub use job_repo::{
     ActiveAllocation, CentralAttempt, ClaimFilter, ClaimedJob, CompletionStatus, JobCandidate,
     JobEscalation, JobLease, JobRecord, JobSchedule, JobStatus, LaneStats, LeaseLookup,

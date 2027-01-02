@@ -10,6 +10,7 @@
 //! 4. 定期 [`Updater::check`] → [`Updater::download`] → [`Updater::activate`]；成功后退出进程以换用新版。
 //!
 //! 候选程序必须支持 `self-check` 子命令：打印 [`self_check_line`] 并以 0 退出，且不得调用本模块。
+//! Windows 换版还需候选程序单独通过 `windows-job-check`。两个命令都不读取用户配置。
 //!
 //! 一次发布可以带附件（例如 `kproof-export`）。附件装在程序旁边的
 //! `pmev-worker.components/<worker 的 SHA-256>/<角色>/`，worker 用 [`installed_component`] 按
@@ -35,6 +36,8 @@ mod files;
 mod locks;
 mod release;
 mod signed;
+#[cfg(windows)]
+mod windows_check;
 
 pub use components::installed_component;
 use files::sync_parent;
@@ -309,6 +312,8 @@ pub struct Updater {
     gate: ActivityGate,
     self_check_args: Vec<OsString>,
     self_check_timeout: Duration,
+    #[cfg(all(test, windows))]
+    check_process: Option<windows_check::TestProcess>,
     sync_executable_dir: fn(&Path) -> Result<()>,
     retry_delay: Duration,
     disk_margin: u64,
@@ -348,6 +353,8 @@ impl Updater {
             gate,
             self_check_args: vec!["self-check".into()],
             self_check_timeout: SELF_CHECK_TIMEOUT,
+            #[cfg(all(test, windows))]
+            check_process: None,
             sync_executable_dir: sync_parent,
             retry_delay: Duration::from_secs(1),
             disk_margin: DISK_MARGIN,

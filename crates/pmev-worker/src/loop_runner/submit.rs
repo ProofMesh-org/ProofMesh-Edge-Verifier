@@ -9,10 +9,11 @@ use std::time::Instant;
 use pmev_contract::edge_v2::*;
 use pmev_contract::pm_v1::FailureClass;
 
-use super::{infra_fault, JobControl, JobEngine, Runner, Submission, TICK};
-use crate::client::{CallError, EncodedSubmission};
+use super::{infra_fault, JobControl, JobEngine, QueuedRenewal, Runner, Submission, TICK};
+use crate::client::{CallError, ChunkSession, EncodedSubmission, QueuedFaultGuard};
 
 const CERTIFICATE_TOO_LARGE: &str = "the center refused the certificate as too large";
+const UPLOAD_STOPPED: &str = "the worker shut down before the certificate was uploaded";
 
 /// 要分块发送的凭证。
 pub(super) struct ChunkedUpload {
@@ -110,9 +111,49 @@ impl<E: JobEngine> Runner<'_, E> {
     ) {
         let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut chunks = ChunkedUpload::take(&mut submission);
+        // Register once, before allocating the first chunk. Keep the same turn
+        // over probes, repairs, and retries of the final (metadata-only) POST.
+        let mut session = None;
+        let mut queued_too_large = false;
+        if let Some(upload) = &chunks {
+            control.set_phase(ExecutionPhase::ExportingKproof);
+            let halt = || {
+                control.lease_over()
+                    || self.stopping_upload()
+                    || control.queued_renewal() == QueuedRenewal::TooLarge
+            };
+            session = self.client.chunk_session(lease, &upload.report, &halt).ok();
+            // 到了队首或已经退队，续租不会再取到本单的预约头。
+            // 读首块或交故障之前，等已取头的那次续租发布结果。
+            queued_too_large = loop {
+                let renewal = control.queued_renewal();
+                if self.submission_over(control) {
+                    return;
+                }
+                match renewal {
+                    QueuedRenewal::Idle => break false,
+                    QueuedRenewal::TooLarge => break true,
+                    QueuedRenewal::InFlight => {
+                        if self.stopping_upload() {
+                            session = None;
+                        }
+                        thread::sleep(TICK);
+                    }
+                }
+            };
+            if queued_too_large || session.is_none() {
+                session = None;
+                chunks = None;
+                submission = if queued_too_large {
+                    infra_fault(FailureClass::ResourceLimit, CERTIFICATE_TOO_LARGE)
+                } else {
+                    infra_fault(FailureClass::Environment, UPLOAD_STOPPED)
+                };
+            }
+        }
         loop {
-            if let Some(upload) = &mut chunks {
-                match self.send_chunks(lease, control, upload) {
+            if let (Some(upload), Some(session)) = (&mut chunks, &session) {
+                match self.send_chunks(session, control, upload) {
                     Ok(()) => {}
                     Err(NotSent::LeaseOver) => {
                         log!("{}: lease is over; certificate discarded", lease.lease_id);
@@ -144,13 +185,21 @@ impl<E: JobEngine> Runner<'_, E> {
                     }
                 }
             }
-            let encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
+            let mut encoded = match EncodedSubmission::new(&meta, &submission.attachments) {
                 Ok(encoded) => encoded,
                 Err(error) => {
                     log!("{}: cannot encode the result: {error}", lease.lease_id);
                     return;
                 }
             };
+            encoded.chunk_session = session.clone();
+            if queued_too_large {
+                encoded.queued_fault_guard = Some(QueuedFaultGuard {
+                    deadline: control.deadline(),
+                    invalidated: Arc::clone(&control.lease_invalidated),
+                    leave_by: Arc::clone(&self.leave_by),
+                });
+            }
             let refused = self.submit_encoded(lease, control, &encoded);
             // 被拒说明这次提交没有记录，可以换成别的内容。
             let Some(code) = refused else { return };
@@ -190,12 +239,17 @@ impl<E: JobEngine> Runner<'_, E> {
         encoded: &EncodedSubmission,
     ) -> Option<EdgeErrorCode> {
         let mut backoff = self.backoff();
-        let give_up = || {
-            let now = Instant::now();
-            control.lease_over() || self.leave_by().is_some_and(|end| now >= end)
-        };
+        let mut encoded = encoded.clone();
+        encoded.compile_header = control
+            .compile
+            .get()
+            .and_then(|s| serde_json::to_string(s).ok());
+        let give_up = || self.submission_over(control);
         loop {
-            match self.client.submit(encoded, &give_up) {
+            if give_up() {
+                return None;
+            }
+            match self.client.submit(&encoded, &give_up) {
                 Ok(reply) => {
                     log!("{}: submitted: {:?}", lease.lease_id, reply.disposition);
                     return None;
@@ -220,6 +274,10 @@ impl<E: JobEngine> Runner<'_, E> {
                 }
             }
         }
+    }
+
+    fn submission_over(&self, control: &JobControl) -> bool {
+        control.lease_over() || self.leave_by().is_some_and(|end| Instant::now() >= end)
     }
 
     /// 收到退出信号后，最晚何时放弃提交。
@@ -297,11 +355,11 @@ impl<E: JobEngine> Runner<'_, E> {
     /// 逐块发送，直到服务端一块不缺。每次出错后先问进度，已收到的块不再发。
     fn send_chunks(
         &self,
-        lease: &LeaseRef,
+        session: &Arc<ChunkSession>,
         control: &JobControl,
         upload: &mut ChunkedUpload,
     ) -> Result<(), NotSent> {
-        control.set_phase(ExecutionPhase::ExportingKproof);
+        let lease = &session.lease;
         let environment = |detail: String| NotSent::Fault(FailureClass::Environment, detail);
         let halt = || control.lease_over() || self.stopping_upload();
         let mut backoff = self.backoff();
@@ -309,14 +367,13 @@ impl<E: JobEngine> Runner<'_, E> {
         // one full cross-network probe RTT + SQLite write lock; probe only on resume.
         let mut next = (upload.rounds == 0).then_some(0);
         let mut buffer = Vec::new();
+        let mut burst = session.burst();
         loop {
             if control.lease_over() {
                 return Err(NotSent::LeaseOver);
             }
             if self.stopping_upload() {
-                return Err(environment(
-                    "the worker shut down before the certificate was uploaded".into(),
-                ));
+                return Err(environment(UPLOAD_STOPPED.into()));
             }
             let chunk = if let Some(index) = next {
                 upload.read_chunk(index, &mut buffer)?;
@@ -326,7 +383,7 @@ impl<E: JobEngine> Runner<'_, E> {
             };
             let wait = match self
                 .client
-                .kproof_chunk(lease, &upload.report, chunk, &halt)
+                .kproof_chunk(&mut burst, &upload.report, chunk, &halt)
             {
                 Ok(missing) => {
                     let sent = std::mem::replace(&mut next, missing.first().copied());
@@ -370,6 +427,8 @@ impl<E: JobEngine> Runner<'_, E> {
                     )))
                 }
             };
+            // Give waiting attachments a turn while no new chunk is due.
+            burst = session.burst();
             let until = Instant::now() + wait;
             while Instant::now() < until && !halt() {
                 thread::sleep(TICK);

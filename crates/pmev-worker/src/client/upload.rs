@@ -2,11 +2,97 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 
 /// 上传期间多久看一次要不要中断。
 const ABORT_POLL: Duration = Duration::from_millis(100);
+
+/// Separate FIFOs mirror the center's per-request slot and per-lease registration.
+#[derive(Debug, Default)]
+pub(super) struct UploadQueue {
+    name: &'static str,
+    turns: Mutex<VecDeque<Arc<UploadTicket>>>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct UploadTicket {
+    // The queue holds only metadata while this task waits, never a chunk buffer.
+    chunk: Option<(LeaseRef, KproofReport)>,
+}
+
+#[derive(Debug)]
+struct UploadTurn {
+    queue: Arc<UploadQueue>,
+    ticket: Arc<UploadTicket>,
+}
+
+impl UploadQueue {
+    pub(super) fn new(name: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            ..Self::default()
+        })
+    }
+
+    fn enter(
+        self: &Arc<Self>,
+        lease_id: &str,
+        chunk: Option<(LeaseRef, KproofReport)>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<UploadTurn, CallError> {
+        let turn = UploadTurn {
+            queue: Arc::clone(self),
+            ticket: Arc::new(UploadTicket { chunk }),
+        };
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.push_back(Arc::clone(&turn.ticket));
+        if turns.len() == 1 {
+            return Ok(turn);
+        }
+        drop(turns);
+        let began = Instant::now();
+        loop {
+            // Neither the queue mutex nor an HTTP thread is held while
+            // consulting the lease deadline, cancellation and shutdown state.
+            if abort() {
+                return Err(CallError::transient("upload aborted"));
+            }
+            let turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            if turns.front().is_some_and(|t| Arc::ptr_eq(t, &turn.ticket)) {
+                break;
+            }
+            let _guard = self
+                .changed
+                .wait_timeout(turns, ABORT_POLL)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        crate::log!(
+            "{lease_id}: waited {} ms for {}",
+            began.elapsed().as_millis(),
+            self.name
+        );
+        Ok(turn)
+    }
+}
+
+impl Drop for UploadTurn {
+    fn drop(&mut self) {
+        let mut turns = self
+            .queue
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = turns.iter().position(|t| Arc::ptr_eq(t, &self.ticket)) {
+            turns.remove(index);
+            if index == 0 && !turns.is_empty() {
+                self.queue.changed.notify_all();
+            }
+        }
+    }
+}
 
 impl EncodedSubmission {
     pub fn new(
@@ -20,16 +106,18 @@ impl EncodedSubmission {
             .collect();
         Ok(Self::multipart_owned(
             PATH_SUBMIT_RESULT,
+            &meta.lease,
             meta_bytes,
             &blobs,
         ))
     }
 
-    fn multipart(meta: &[u8], blobs: &[(&str, &[u8])]) -> Self {
-        Self::multipart_owned(PATH_KPROOF_CHUNK, meta.to_vec(), blobs)
-    }
-
-    fn multipart_owned(path: &'static str, meta: Vec<u8>, blobs: &[(&str, &[u8])]) -> Self {
+    fn multipart_owned(
+        path: &'static str,
+        lease: &LeaseRef,
+        meta: Vec<u8>,
+        blobs: &[(&str, &[u8])],
+    ) -> Self {
         let boundary = loop {
             let candidate = format!("pmev-{:016x}{:016x}", random_u64(), random_u64());
             let taken = |bytes: &[u8]| {
@@ -64,8 +152,12 @@ impl EncodedSubmission {
         let total_len: usize = segments.iter().map(Vec::len).sum();
         Self {
             path,
+            chunk_session: None,
+            queued_fault_guard: None,
+            slot_lease: (!blobs.is_empty()).then(|| lease.lease_id.clone()),
             content_type: format!("multipart/form-data; boundary={boundary}"),
             segments: Arc::new(segments),
+            compile_header: None,
             total_len,
         }
     }
@@ -77,22 +169,24 @@ struct SegmentedAbortable<'a> {
     seg_idx: usize,
     seg_off: usize,
     abort: &'a AtomicBool,
+    guard: Option<&'a QueuedFaultGuard>,
 }
 
 impl<'a> SegmentedAbortable<'a> {
-    fn new(segments: &'a [Vec<u8>], abort: &'a AtomicBool) -> Self {
+    fn new(encoded: &'a EncodedSubmission, abort: &'a AtomicBool) -> Self {
         Self {
-            segments,
+            segments: &encoded.segments,
             seg_idx: 0,
             seg_off: 0,
             abort,
+            guard: encoded.queued_fault_guard.as_ref(),
         }
     }
 }
 
 impl Read for SegmentedAbortable<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.abort.load(Ordering::SeqCst) {
+        if self.abort.load(Ordering::SeqCst) || self.guard.is_some_and(QueuedFaultGuard::ended) {
             return Err(std::io::Error::other("upload aborted"));
         }
         while self.seg_idx < self.segments.len() {
@@ -137,7 +231,59 @@ fn upload_op_pool() -> &'static mpsc::SyncSender<UploadOp> {
     })
 }
 
+/// One registered certificate per worker, through the final submission.
+#[derive(Debug)]
+pub(crate) struct ChunkSession {
+    pub(crate) lease: LeaseRef,
+    _turn: UploadTurn,
+}
+
+/// Keep the attachment slot across consecutive data chunks. The session
+/// survives pauses, but the slot must be returned before retry backoff.
+pub(crate) struct ChunkBurst<'a> {
+    session: &'a Arc<ChunkSession>,
+    turn: Option<Arc<UploadTurn>>,
+}
+
+impl ChunkSession {
+    pub(crate) fn burst(self: &Arc<Self>) -> ChunkBurst<'_> {
+        ChunkBurst {
+            session: self,
+            turn: None,
+        }
+    }
+}
+
 impl EdgeClient {
+    /// Only the immediate successor may announce its size. Clone under the
+    /// lock, then release it before serialization or any network operation.
+    pub(super) fn queued_kproof(&self, lease: &LeaseRef) -> Option<KproofReport> {
+        let turns = self
+            .chunk_sessions
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (waiting, report) = turns.get(1)?.chunk.as_ref()?;
+        (waiting == lease).then(|| report.clone())
+    }
+
+    pub(crate) fn chunk_session(
+        &self,
+        lease: &LeaseRef,
+        report: &KproofReport,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Arc<ChunkSession>, CallError> {
+        let turn = self.chunk_sessions.enter(
+            &lease.lease_id,
+            Some((lease.clone(), report.clone())),
+            abort,
+        )?;
+        Ok(Arc::new(ChunkSession {
+            lease: lease.clone(),
+            _turn: turn,
+        }))
+    }
+
     /// `abort` 的含义同 [`Self::kproof_chunk`]。
     pub fn submit(
         &self,
@@ -152,11 +298,13 @@ impl EdgeClient {
     /// `abort` 变为真时中断正在发送的请求，此时返回可重试的错误。
     pub fn kproof_chunk(
         &self,
-        lease: &LeaseRef,
+        burst: &mut ChunkBurst<'_>,
         kproof: &KproofReport,
         chunk: Option<(u32, &[u8])>,
         abort: &dyn Fn() -> bool,
     ) -> Result<Vec<u32>, CallError> {
+        let session = burst.session;
+        let lease = &session.lease;
         let request = KproofChunkRequest {
             protocol_version: EDGE_PROTOCOL_VERSION,
             worker_id: self.worker_id.clone(),
@@ -171,8 +319,15 @@ impl EdgeClient {
             .iter()
             .map(|(_, bytes)| (PART_CHUNK, *bytes))
             .collect();
-        let encoded = EncodedSubmission::multipart(&encode(&request)?, &blobs);
-        let reply = self.upload(&encoded, KproofChunkResponse::MAX_BYTES, abort)?;
+        let mut encoded =
+            EncodedSubmission::multipart_owned(PATH_KPROOF_CHUNK, lease, encode(&request)?, &blobs);
+        encoded.chunk_session = Some(Arc::clone(session));
+        let reply = self.upload_with_turn(
+            &encoded,
+            KproofChunkResponse::MAX_BYTES,
+            abort,
+            &mut burst.turn,
+        )?;
         let missing = decode::<KproofChunkResponse>(&reply)?.missing;
         // 升序已由契约检查。
         if missing
@@ -192,10 +347,45 @@ impl EdgeClient {
         max_reply: usize,
         abort: &dyn Fn() -> bool,
     ) -> Result<Reply, CallError> {
+        self.upload_with_turn(encoded, max_reply, abort, &mut None)
+    }
+
+    fn upload_with_turn(
+        &self,
+        encoded: &EncodedSubmission,
+        max_reply: usize,
+        abort: &dyn Fn() -> bool,
+        reserved: &mut Option<Arc<UploadTurn>>,
+    ) -> Result<Reply, CallError> {
+        if let (Some(lease), None) = (encoded.slot_lease.as_deref(), reserved.as_ref()) {
+            *reserved = Some(Arc::new(self.uploads.enter(lease, None, abort)?));
+        }
+        let send = self.upload_request(encoded, max_reply, reserved.clone());
+        Self::run_upload(abort, send)
+    }
+
+    fn upload_request(
+        &self,
+        encoded: &EncodedSubmission,
+        max_reply: usize,
+        turn: Option<Arc<UploadTurn>>,
+    ) -> impl FnOnce(&AtomicBool) -> Result<Reply, CallError> + Send + 'static {
         let sending = Duration::from_secs(encoded.total_len as u64 / MIN_UPLOAD_BYTES_PER_SEC);
         let (client, encoded) = (self.clone(), encoded.clone());
-        Self::run_upload(abort, move |flag| {
-            let mut reader = SegmentedAbortable::new(&encoded.segments, flag);
+        move |flag| {
+            // Cancellation can return to the caller before the socket closes.
+            // Keep the turn in the actual network operation until it ends.
+            let _turn = turn;
+            let _session = &encoded.chunk_session;
+            // The lease can end in the pool between two abort polls.
+            if encoded
+                .queued_fault_guard
+                .as_ref()
+                .is_some_and(QueuedFaultGuard::ended)
+            {
+                return Err(CallError::transient("upload aborted"));
+            }
+            let mut reader = SegmentedAbortable::new(&encoded, flag);
             client.post_reader(
                 &client.data_agent,
                 encoded.path,
@@ -205,9 +395,12 @@ impl EdgeClient {
                 Duration::from_secs(60) + sending,
                 CALL_TIMEOUT,
                 max_reply,
-                None,
+                encoded
+                    .compile_header
+                    .as_deref()
+                    .map(|v| (pmev_contract::metrics::COMPILE_HEADER, v)),
             )
-        })
+        }
     }
 
     pub(super) fn run_upload<T: Send + 'static>(
@@ -250,3 +443,17 @@ impl EdgeClient {
         }
     }
 }
+
+#[cfg(test)]
+impl EdgeClient {
+    pub(crate) fn upload_depth(&self) -> usize {
+        self.uploads.turns.lock().unwrap().len()
+    }
+
+    pub(crate) fn chunk_session_depth(&self) -> usize {
+        self.chunk_sessions.turns.lock().unwrap().len()
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,7 +6,7 @@ use crate::now_ms;
 use crate::plans::{read_plan, PlanError};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use pmev_arbiter::guard_v2::{guard, GuardInput, GuardRejection};
 use pmev_contract::lane::LeanLane;
@@ -17,12 +17,114 @@ use pmev_contract::pm_v1::{
 };
 use pmev_contract::tier::{HOME_LEAF_ESTIMATE_MB, HOME_SMALL_LEAF_ESTIMATE_MB, MemoryTier};
 use pmev_scheduler::escalation::{GLUE_BUDGET_MS, LEAF_BUDGET_MS};
+use pmev_store::admission::Admission;
 use pmev_store::{JobSchedule, NewJob, PRIORITY_FAST, PRIORITY_GLUE, PRIORITY_NORMAL};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::time::timeout;
 
 const LARGE_BODY_WAIT: Duration = Duration::from_secs(2);
 const LARGE_LEAF_BYTES: usize = 256 * 1024;
+
+/// The authenticated Host attests public scope on this route only. Neither
+/// a normal enqueue nor the capability alone can upgrade an existing order.
+pub(super) async fn admit_lean(
+    State(lane): State<Lane>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let pool = lane.pool.as_ref().ok_or(ApiError::NOT_FOUND)?;
+    if headers.get_all("x-proofmesh-pool-id").iter().count() != 1
+        || headers
+            .get("x-proofmesh-pool-id")
+            .and_then(|v| v.to_str().ok())
+            != Some(pool.id.as_str())
+        || lane.id != "L1"
+        || pool.l1_environment.as_deref() != Some(lane.environment.as_str())
+    {
+        return Err(ApiError::SCOPE);
+    }
+    let mut markers = headers.get_all("x-proofmesh-public-l1").iter();
+    let public_l1 = match (markers.next(), markers.next()) {
+        (None, None) => false,
+        (Some(value), None) if value == "1" && pool.review.is_some() => true,
+        _ => return Err(ApiError::SCOPE),
+    };
+    let _slot = match timeout(LARGE_BODY_WAIT, lane.large_bodies.acquire()).await {
+        Ok(Ok(slot)) => slot,
+        _ => return Err(ApiError::BUSY),
+    };
+    let bytes = read_body(body, MAX_LEAN_PAYLOAD_BYTES, lane.body_timeout).await?;
+    let worker = lane.clone();
+    lane.gates
+        .writes
+        .run(move || {
+            let payload: LeanPayload = parse_json(&bytes)?;
+            payload.validate().map_err(|_| ApiError::INVALID)?;
+            if !worker.serves(&payload.request, true) || payload.source.len() >= LARGE_LEAF_BYTES {
+                return Err(ApiError::SCOPE);
+            }
+            let pool = worker.pool.as_ref().ok_or(ApiError::NOT_FOUND)?;
+            let request_id = payload.request.request_id.clone();
+            let submitter = payload.submitter_member_id.clone();
+            let schedule = schedule(&payload, worker.large_leaf_timeout_secs, None);
+            let required_mb = schedule.est_peak_ram_mb;
+            let job = NewJob {
+                lane_id: worker.id.clone(),
+                request_envelope: Some(envelope(&payload.request)?),
+                payload,
+                schedule,
+            };
+            // Replays still resolve while the reviewer is unavailable. Only
+            // new work needs a fresh offer and an operational review service.
+            let reports = worker.metrics.capacity_reports();
+            let ready = !public_l1 || pool.review_ready();
+            let reviewer = pool.reviewer_worker.clone();
+            let review = pool.review.clone();
+            let decision = worker
+                .store
+                .admit_lean(
+                    job,
+                    pool.id.clone(),
+                    public_l1,
+                    now_ms,
+                    move |worker, now| {
+                        if !ready
+                            || (public_l1
+                                && (!review.as_ref()?.decisions_healthy()
+                                    || reports
+                                        .reviewer_until(
+                                            reviewer.as_deref()?,
+                                            now,
+                                            required_mb,
+                                            submitter.as_deref(),
+                                        )
+                                        .is_none()))
+                        {
+                            return None;
+                        }
+                        super::stats::admission_offer(&reports, worker, now, required_mb, public_l1)
+                    },
+                )
+                .map_err(store_error)?;
+            match decision {
+                Admission::Accepted(ack) => {
+                    if ack.status == EnqueueStatus::Enqueued {
+                        worker.wake.notify_waiters();
+                    }
+                    Ok(json(StatusCode::OK, &ack))
+                }
+                Admission::Refused => Ok(json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &serde_json::json!({
+                        "error":"queue_capacity_exceeded","pool_id":pool.id,"request_id":request_id,
+                        "body_sha256":hex::encode(Sha256::digest(&bytes)),"sealed":true,
+                    }),
+                )),
+            }
+        })
+        .await
+}
 
 pub(super) async fn enqueue_lean(
     State(lane): State<Lane>,
@@ -42,6 +144,9 @@ pub(super) async fn enqueue_lean(
             let payload: LeanPayload = parse_json(&bytes)?;
             payload.validate().map_err(|_| ApiError::INVALID)?;
             let request = &payload.request;
+            if request.request_id.starts_with("pmformal-") {
+                return Err(ApiError::SCOPE);
+            }
             // Known to the contract, but as unsupported here as an unknown capability.
             if LeanLane::from_scope(&request.capability, &request.environment_id)
                 .is_some_and(LeanLane::is_dag)
@@ -74,6 +179,9 @@ pub(super) async fn enqueue_plan(
         .run(move || {
             let request: Request = parse_json(&bytes)?;
             request.validate().map_err(|_| ApiError::INVALID)?;
+            if request.request_id.starts_with("pmformal-") {
+                return Err(ApiError::SCOPE);
+            }
             if !worker.serves(&request, false) {
                 return Err(ApiError::SCOPE);
             }

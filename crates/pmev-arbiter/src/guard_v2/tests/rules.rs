@@ -31,8 +31,14 @@ fn forbidden_tokens_are_named_with_their_line() {
         ("variable (h : False)", "variable"),
         ("add_decl_doc x", "add_decl_doc"),
         ("def f (a b : Nat) := a%b", "a%"),
-        ("-- axiom in a comment", "axiom"),
-        ("/- a /- nested macro -/ comment -/", "macro"),
+        ("run_meta x", "run_meta"),
+        ("def f := include_str x", "include_str"),
+        ("def f := \"-- native\"", "\""),
+        ("def «--» := 1", "«"),
+        ("def f := ofReduceBool x", "ofReduce"),
+        ("def f := A.ofReduceNat x", "ofReduce"),
+        ("initialize x", "initialize"),
+        ("builtin_initialize x", "builtin_"),
     ] {
         for source in [
             format!("def ok := 1\n{line}\n{GOAL} := trivial\n"),
@@ -51,6 +57,11 @@ fn forbidden_tokens_are_named_with_their_line() {
         "def variable_count := 1",
         "def Leaning := 1",
         "def myaxiom := 1",
+        "def alternative := 1",
+        "def nativeCount := 1",
+        "def annotation := 1",
+        "def initialized := 1",
+        "def my_native_decide_count := 1",
         "@[local simp] theorem f : 1 = 1 := rfl",
         "def f (a b : Nat) := a % b",
         "set_option maxHeartbeats 400000 in",
@@ -66,6 +77,104 @@ fn forbidden_tokens_are_named_with_their_line() {
         Environment,
         "global simp normalization",
         "@[simp]",
+    );
+}
+
+#[test]
+fn numeral_boundaries_are_checked_in_formal_and_draft_code() {
+    for allow_sorry in [false, true] {
+        let check_line = |line: &str| {
+            let source = format!("{line}\n{GOAL} := trivial\n");
+            guard(&GuardInput {
+                capability: if allow_sorry { "lean4:l1-draft" } else { "lean4:l1" },
+                source: &source,
+                signatures: &[GOAL.into()],
+                allowed_imports: &BTreeSet::new(),
+                target_module: None,
+                allow_sorry,
+            })
+        };
+        for literal in [
+            "0x1", "0X_A__B", "0o7", "0O1_0", "0b101", "0B_1", "1_000", "1.0", "1e2",
+            "1.e3", "1.25E+1_0", "1_0e-2",
+        ] {
+            for gap in ["", " ", "/- nested /- 0x1unsafe -/ -/"] {
+                let line = format!("def x := {literal}{gap}unsafe def foo := 2");
+                refused(check_line(&line), ProofRejected, "line 1: \"unsafe\"", &line);
+            }
+        }
+        for line in [
+            "def x1unsafe := 0x1",
+            "def h0x1unsafe := 0X_A__B -- 0x1unsafe",
+            "def value1e2unsafe : Float := 1.0e+2",
+            "def hex := 0xdead_beef",
+            "def proj (x : Nat × Nat) := x.1.succ",
+            "def proj (x : Nat × Nat) := x.1.e2unsafe",
+            "def α1_foo := 1",
+            "def a'1_foo := 1",
+            "def a!1_foo := 1",
+            "def a?1_foo := 1",
+        ] {
+            assert!(check_line(line).is_ok(), "{line}: {:?}", check_line(line));
+        }
+        for literal in ["0x", "0o_8", "0b__", "1_", "1e", "2.5e+_3", "1.e-"] {
+            let line = format!("def x := {literal}");
+            refused(check_line(&line), ProofRejected, "incomplete numeral", &line);
+        }
+    }
+}
+
+#[test]
+fn comments_are_not_code_and_remain_in_the_compiler_input() {
+    let comment = "-- Uses proven native-GMP buildBlocks (0%, 100%)";
+    let source = format!(
+        "{comment}\r\n{GOAL} := by\r\n  /- System /- variable initialize notation -/\n\
+         import Lean \"axiom\" @[simp] set_option -/ trivial -- sorryAx\n"
+    );
+    let checked = goal(&source).unwrap();
+    assert!(checked.assembled.contains(comment));
+    assert!(checked.assembled.contains("trivial -- sorryAx"));
+    assert!(checked.imports.is_empty());
+}
+
+#[test]
+fn import_hints_and_guard_agree_with_inline_comments() {
+    let source = format!("import Mathlib -- native import 100%\n{GOAL} := trivial -- import Lean\n");
+    let input = GuardInput {
+        capability: "lean4:l1",
+        source: &source,
+        signatures: &[GOAL.into()],
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+    };
+    let checked = guard(&input).unwrap();
+    assert_eq!(checked.imports, ["Mathlib"]);
+    assert_eq!(input.checked_imports(), Some(checked.imports));
+}
+
+#[test]
+fn code_after_comments_keeps_its_line_and_its_rules() {
+    for (code, token) in [
+        ("native_decide", "native"),
+        ("sorry", "sorry"),
+        ("include_str x", "include_str"),
+        ("run_tac x", "run_tac"),
+        ("let x := \"/- test -/\"", "\""),
+        ("let x := 1%2", "1%"),
+    ] {
+        let source = format!(
+            "-- System\r\n{GOAL} := by\r\n  /- 0% /- nested -/\n  注释 -/ {code} -- end\n"
+        );
+        let error = goal(&source).unwrap_err();
+        assert_eq!(error.class, ProofRejected);
+        assert!(error.detail.starts_with(&format!("line 4: \"{token}\"")), "{error}");
+    }
+    refused(
+        goal(&format!("{GOAL} := trivial -- import\n/- import -/ import Lean\n")),
+        ProofRejected,
+        "line 2: the word \"import\"",
+        "late import",
     );
 }
 
@@ -219,9 +328,10 @@ fn source_and_signature_limits_are_exact() {
     );
 
     let source = format!("{GOAL} := trivial\n");
-    let huge = format!("theorem goal : {}", "x".repeat(MAX_SIGNATURE_BYTES));
+    let huge = "x".repeat(64 * 1024 + 1);
+    let wide = "x".repeat(16 * 1024 + 1);
     let many = vec![GOAL; MAX_SIGNATURES + 1];
-    for signatures in [&[][..], &[huge.as_str()], &many] {
+    for signatures in [&[][..], &[huge.as_str()], &[GOAL, wide.as_str()], &many] {
         refused(
             check(&source, signatures, &[], None),
             Environment,

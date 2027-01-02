@@ -125,6 +125,12 @@ pub const HEADER_ACCEPT_CAPACITY_REPORT: &str = "x-pmev-accept-capacity-report";
 pub const ACCEPT_CAPACITY_REPORT_VALUE: &str = "v1";
 pub const HEADER_CAPACITY_REPORT: &str = "x-pmev-capacity-report";
 pub const MAX_CAPACITY_REPORT_BYTES: usize = 4 * 1024;
+/// A heartbeat opts in to a bounded, metadata-only notice on renewals. The
+/// notice describes the next queued certificate, never a second data stream.
+pub const HEADER_ACCEPT_QUEUED_KPROOF: &str = "x-pmev-accept-queued-kproof";
+pub const ACCEPT_QUEUED_KPROOF_VALUE: &str = "v1";
+pub const HEADER_QUEUED_KPROOF: &str = "x-pmev-queued-kproof";
+pub const MAX_QUEUED_KPROOF_BYTES: usize = 512;
 /// Minimum raw `.kproof` size (TCP IW10 crossing point) at which `KproofZ2` is enabled on WAN.
 pub const KPROOF_Z2_MIN_BYTES: u64 = 32 * 1024;
 

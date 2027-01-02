@@ -3,6 +3,7 @@
 mod canary_inventory;
 #[path = "../common/mod.rs"]
 mod common;
+mod draft_probation;
 mod extensions;
 mod r2;
 

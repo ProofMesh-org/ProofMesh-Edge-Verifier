@@ -143,6 +143,8 @@ fn oleanz_s4_and_s11_multi_module_roundtrip_and_sealed_open() {
         pack.seal_index(),
         Err(AppendPackError::PackSealed)
     ));
+    // Sealing leaves the writer lock held. Windows blocks reads from a new handle.
+    drop(pack);
 
     // Reopen read-only -> must hit sealed footer index.
     let ro = OleanzAppendPack::open_readonly(&pack_path, PackLimits::default()).unwrap();
@@ -219,6 +221,7 @@ fn legacy_pmpl_v0_backward_compatibility_and_mixed_pack() {
     pack.append_legacy_zstd_frame(*second_hash.as_bytes(), &second_legacy, 3)
         .unwrap();
     pack.seal_index().unwrap();
+    drop(pack);
 
     // 3. Reopen read-only via sealed index -> both legacy blobs AND OleanZ group work!
     let ro = OleanzAppendPack::open_readonly(&pack_path, PackLimits::default()).unwrap();

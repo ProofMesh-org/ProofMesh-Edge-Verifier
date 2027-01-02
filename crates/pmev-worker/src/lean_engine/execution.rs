@@ -170,6 +170,23 @@ impl LeanEngine {
             let report = self.run_draft_target(&run, &prepared, base_lib, source)?;
             (report, None)
         };
+        // Capture the actual target report before classification, including
+        // rejected proofs and interrupted runs. Never measure uploads as Lean.
+        use pmev_contract::metrics::{CompileSample, CompileStop};
+        use pmev_sandbox::outcome::{KillReason, Termination};
+        let _ = control.compile.set(CompileSample {
+            wall_ms: u64::try_from(compile.wall_time.as_millis()).unwrap_or(u64::MAX),
+            peak_bytes: compile.peak_memory_bytes,
+            limit_bytes: compile.memory_limit_bytes,
+            stop: match compile.termination {
+                Termination::Killed(KillReason::MemoryLimit) => CompileStop::MemoryLimit,
+                Termination::Killed(KillReason::Cancelled | KillReason::FileSizeLimit) => {
+                    CompileStop::Other
+                }
+                Termination::Signaled(_) | Termination::Killed(_) => CompileStop::Interrupted,
+                Termination::Exited(_) => CompileStop::Other,
+            },
+        });
         let want = Expectation {
             memory_bytes: run.memory_bytes(),
             lean_version: &toolchain.version,
@@ -279,15 +296,10 @@ impl LeanEngine {
             if outcome.certificate.is_none()
                 && should_poison_pch_and_retry(&outcome.compile, run.memory_bytes())
             {
-                let key = snap.key();
                 if let Some(cache) = &self.pch_cache {
-                    cache.poison(&key);
+                    cache.poison(&snap, &outcome.compile);
                 }
                 drop(snap);
-                log!(
-                    "PCH formal compile failed abnormally ({:?}); poisoned snapshot and retrying cold",
-                    outcome.compile.termination
-                );
                 if run.remaining() >= MIN_PID_RETRY_TIME {
                     fresh_dir(&prepared.workspace.scratch_dir()).map_err(|error| {
                         run.sandbox_fault(&SandboxError::io("reset scratch")(error))
@@ -303,11 +315,19 @@ impl LeanEngine {
                         extra_read_only: &[],
                         extra_env: &[],
                     };
+                    log!(
+                        "PCH formal compile failed abnormally ({:?}), retrying cold",
+                        outcome.compile.termination
+                    );
                     let retry = exporter
                         .export(&cold_request, &*self.sandbox, run.control)
                         .map_err(|error| run.sandbox_fault(&error))?;
                     return Ok((retry.compile, retry.certificate));
                 }
+                log!(
+                    "PCH formal compile failed abnormally ({:?}), too little time for cold retry",
+                    outcome.compile.termination
+                );
                 return Ok((outcome.compile, outcome.certificate));
             }
             drop(snap);

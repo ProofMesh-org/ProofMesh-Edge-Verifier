@@ -17,6 +17,18 @@ const MAX_REJECTIONS: usize = 1_024;
 
 impl CentralReview {
     pub(super) fn record_results(&self, state: &mut State) -> Result<(), StoreError> {
+        for (request_id, (work, review)) in std::mem::take(&mut state.deferred) {
+            match self.store.formal_decision(&work.lease.lease_id)? {
+                Some(None) => {
+                    state.deferred.insert(request_id, (work, review));
+                }
+                Some(Some(_)) => {
+                    state.results.push((review, 0));
+                    state.reviewing.insert(request_id, work);
+                }
+                None => {} // denied and sent to the center, or retired
+            }
+        }
         let new = std::mem::take(&mut *lock(&self.inbox.results));
         state
             .results
@@ -59,8 +71,61 @@ impl CentralReview {
             ));
         }
         let key = (work.lane_id.clone(), work.lease.request_id.clone());
+        if self.store.is_pilot(&work.lease.lease_id)? {
+            state.rejections.remove(&key);
+            if let Some(refusal) = review.refusal() {
+                // Even Guard and kernel rejections cannot turn a restricted
+                // certificate into a vote. Only an independent center run
+                // can report a definitive failure for this job.
+                if review.certificate_is_invalid()
+                    && self.store.formal_lease(&work.lease.lease_id)?.is_some()
+                {
+                    self.store.reject_evidence_for_center(
+                        &work.lease.lease_ref(),
+                        &work.lease.worker_id,
+                        &refusal.detail,
+                        now_ms(),
+                    )?;
+                    self.wake.notify_waiters();
+                    self.metrics.reviewed("invalid");
+                } else {
+                    self.dispute(&work.lease, &refusal.detail)?;
+                    self.metrics.reviewed(if review.kernels_disagree() {
+                        "disagreement"
+                    } else {
+                        "unfinished"
+                    });
+                }
+                return Ok(());
+            }
+            let keys = self
+                .lanes
+                .get(&work.lane_id)
+                .ok_or(StoreError::Invalid("lane is not configured"))?;
+            if !keys.pilot || keys.canonical_worker.is_none() {
+                return Err(StoreError::Invalid("missing pilot signing identity"));
+            }
+            let Some(Some(id)) = self.store.formal_decision(&work.lease.lease_id)? else {
+                self.store.freeze_formal(
+                    &work.lease.lease_ref(),
+                    &work.lease.worker_id,
+                    Some(&work.kproof_sha256),
+                )?;
+                // The store is the queue. Excess results and results lost on
+                // restart are re-reviewed after the Host's durable approval.
+                if state.deferred.len() < MAX_REJECTIONS {
+                    state
+                        .deferred
+                        .insert(work.lease.request_id.clone(), (work.clone(), review));
+                }
+                return Ok(());
+            };
+            self.complete(work, review, Some(id))?;
+            self.metrics.reviewed("passed");
+            return Ok(());
+        }
         let Some(refusal) = review.refusal().cloned() else {
-            self.complete(work, review)?;
+            self.complete(work, review, None)?;
             state.rejections.remove(&key);
             self.metrics.reviewed("passed");
             return Ok(());
@@ -81,7 +146,7 @@ impl CentralReview {
             // or penalize a central member for a genuine kernel refutation.
             if self.is_central(&member) {
                 review.confirm_by_center();
-                self.complete(work, review)?;
+                self.complete(work, review, None)?;
                 state.rejections.remove(&key);
                 self.metrics.reviewed("rejected");
                 return Ok(());
@@ -100,7 +165,7 @@ impl CentralReview {
                         self.wake.notify_waiters();
                         return Ok(());
                     }
-                    self.complete(work, review)?;
+                    self.complete(work, review, None)?;
                     state.rejections.remove(&key);
                     self.metrics.reviewed("rejected");
                     return Ok(());
@@ -120,7 +185,7 @@ impl CentralReview {
             return self.reject(work, &refusal.detail);
         }
         if refusal.basis == Basis::Guard && refusal.class == FailureClass::ProofRejected {
-            self.complete(work, review)?;
+            self.complete(work, review, None)?;
             state.rejections.remove(&key);
             self.metrics.reviewed("rejected");
             return Ok(());
@@ -168,7 +233,12 @@ impl CentralReview {
         Ok(())
     }
 
-    fn complete(&self, work: &Work, review: Review) -> Result<(), StoreError> {
+    fn complete(
+        &self,
+        work: &Work,
+        review: Review,
+        decision: Option<String>,
+    ) -> Result<(), StoreError> {
         let keys = self
             .lanes
             .get(&work.lane_id)
@@ -185,7 +255,7 @@ impl CentralReview {
             move || {
                 let canonical = keys.canonical_worker.as_deref().unwrap_or(&lease.worker_id);
                 let signed = review
-                    .sign(&keys.signer, &lease, canonical)
+                    .sign_with_decision(&keys.signer, &lease, canonical, decision.as_deref())
                     .map_err(|_| StoreError::Invalid("receipt cannot be signed"))?;
                 keys.signer
                     .persist(&signed)

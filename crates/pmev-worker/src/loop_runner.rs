@@ -38,6 +38,7 @@ mod capacity;
 mod claim;
 mod execution;
 mod heartbeat;
+mod onboarding;
 mod prewarm;
 mod submit;
 
@@ -88,13 +89,40 @@ impl Stop {
     }
 }
 
+/// 只跟踪本任务实际携带排队预约的续租。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedRenewal {
+    Idle,
+    InFlight,
+    TooLarge,
+}
+
+/// 本机停止计算时，租约仍可能允许上报。
+#[derive(Debug, Default)]
+struct StopState {
+    first: Option<Stop>,
+    terminal: Option<Stop>,
+}
+
+impl StopState {
+    fn record(&mut self, reason: Stop) {
+        self.first.get_or_insert(reason);
+        if matches!(reason, Stop::Cancelled | Stop::LeaseLost) {
+            self.terminal.get_or_insert(reason);
+        }
+    }
+}
+
 /// 一个任务的共享状态。
 #[derive(Debug)]
 pub struct JobControl {
     cancel: Arc<AtomicBool>,
-    stop: Mutex<Option<Stop>>,
+    stop: Mutex<StopState>,
     phase: Mutex<ExecutionPhase>,
+    pub(crate) compile: OnceLock<pmev_contract::metrics::CompileSample>,
     deadline: Mutex<Instant>,
+    lease_invalidated: Arc<AtomicBool>,
+    queued_renewal: Mutex<QueuedRenewal>,
     started: AtomicBool,
     done: AtomicBool,
 }
@@ -148,6 +176,11 @@ pub enum PrewarmOutcome {
 pub trait JobEngine: Sync {
     /// 已就绪的工作区。丢弃它就会清理磁盘。
     type Prepared;
+
+    /// 复查本次启动的沙箱条件。返回 false 后本进程不再接单。
+    fn ready_for_claim(&self) -> bool {
+        true
+    }
 
     /// 本机现在确实能执行的能力。为空时不领单。
     fn capabilities(&self) -> BTreeSet<String>;
@@ -242,6 +275,8 @@ struct Admission {
     quarantined: bool,
     heartbeat_failed: bool,
     trust_root_outdated: bool,
+    /// 进程内单向关闭，心跳成功或解除暂停都不能恢复。
+    sandbox_unavailable: bool,
 }
 
 pub struct Runner<'a, E> {
@@ -258,9 +293,9 @@ pub struct Runner<'a, E> {
     /// 与预留、开工决策互斥。不能使用跨越长轮询的 claiming 锁。
     admission: Mutex<Admission>,
     /// 首次在提交时发现要退出，由此定下的最晚离开时间。
-    leave_by: OnceLock<Instant>,
+    leave_by: Arc<OnceLock<Instant>>,
     /// 中心只保留同一节点最后一个等待者。领单和空答、错误后的等待共用一个许可。
-    claiming: Mutex<()>,
+    claiming: Mutex<onboarding::ClaimNotices>,
     running: Mutex<Running>,
     /// 中心在心跳里建议空闲时提前预热的资料包列表。
     prewarm_packs: Mutex<Vec<PackRef>>,
@@ -272,7 +307,7 @@ pub struct Runner<'a, E> {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Running {
-    /// 经协商的满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
+    /// 协商容量后，首次上线待补报或满槽心跳发出前置位。只挡下一次领单，不挡已领租约。
     awaiting_capacity: bool,
     /// 与在途数一起采样，心跳无需等待长轮询持有的领单锁。
     partial_claims: u8,
@@ -352,8 +387,8 @@ impl<'a, E: JobEngine> Runner<'a, E> {
             on_online: None,
             online: AtomicBool::new(false),
             admission: Mutex::default(),
-            leave_by: OnceLock::new(),
-            claiming: Mutex::new(()),
+            leave_by: Arc::new(OnceLock::new()),
+            claiming: Mutex::default(),
             running: Mutex::default(),
             prewarm_packs: Mutex::new(Vec::new()),
             active_prewarm_cancel: Mutex::new(None),

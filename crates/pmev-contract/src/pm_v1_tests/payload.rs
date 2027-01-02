@@ -55,20 +55,40 @@ fn payload_text_limits() {
     assert!(!accepts(|p| p.source.push(' ')));
 
     assert!(!accepts(|p| p.signatures.clear()));
-    assert!(accepts(
-        |p| p.signatures = vec!["theorem a : True".into(); MAX_SIGNATURES]
-    ));
-    assert!(!accepts(
-        |p| p.signatures = vec!["theorem a : True".into(); MAX_SIGNATURES + 1]
-    ));
-    assert!(accepts(
-        |p| p.signatures[0] = "s".repeat(MAX_SIGNATURE_BYTES)
-    ));
-    assert!(!accepts(
-        |p| p.signatures[0] = "s".repeat(MAX_SIGNATURE_BYTES + 1)
-    ));
     assert!(!accepts(|p| p.signatures[0] = " \n".into()));
     assert!(!accepts(|p| p.signatures[0].push('\0')));
+}
+
+#[test]
+fn only_single_standalone_formal_l1_signatures_get_64_kib() {
+    for capability in ["lean4:l1", "lean4:l1-glue"] {
+        let mut p = payload();
+        p.request.capability = capability.into();
+        p.signatures[0] = "s".repeat(16 * 1024 + 1);
+        p.validate().unwrap();
+        p.target_module = Some("A.B".into());
+        assert!(p.validate().is_err());
+        p.target_module = None;
+        p.signatures[0] = "α".repeat(32 * 1024);
+        p.validate().unwrap();
+        p.signatures[0].push('x');
+        assert!(p.validate().is_err());
+    }
+
+    let mut p = payload();
+    p.request.capability = DRAFT_CAPABILITY.into();
+    p.signatures[0] = "s".repeat(16 * 1024);
+    p.validate().unwrap();
+    p.signatures[0].push('x');
+    assert!(p.validate().is_err());
+
+    let mut p = payload();
+    p.signatures = vec!["s".repeat(16 * 1024); 128];
+    p.validate().unwrap();
+    p.signatures.push("x".into());
+    assert!(p.validate().is_err());
+    p.signatures = vec!["short".into(), "s".repeat(16 * 1024 + 1)];
+    assert!(p.validate().is_err());
 }
 
 #[test]

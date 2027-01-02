@@ -19,27 +19,48 @@ use super::{
 };
 use crate::packfile::open_no_follow;
 
-impl Inner {
-    /// 把已校验、已落盘且只读的临时文件改名为正式对象。空间须已计入 `used`。
-    fn publish(
-        &self,
-        state: &mut State,
-        hash: Hash,
-        stamp: FileStamp,
-        from: &Path,
-    ) -> io::Result<u64> {
-        let path = self.object_path(&hash);
-        // 索引里没有它，若磁盘上有同名文件则是残留。
-        remove(&path)?;
-        fs::rename(from, &path)?;
-        Ok(state.insert(hash, stamp))
-    }
-}
-
 /// 失败时归还预留的空间。
 struct Reservation<'a> {
     inner: &'a Inner,
     len: u64,
+}
+
+/// 每个解包线程在一批内复用。不缓存文件内容，每件仍先同步临时文件再改名。
+/// 单件写入的临时 writer 在返回给调用方前即销毁。
+pub(crate) struct ObjectWriter<'a> {
+    store: &'a LocalStore,
+    #[cfg(target_os = "linux")]
+    pending: [u8; ObjectWriter::DIR_BATCH],
+    #[cfg(target_os = "linux")]
+    pending_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl ObjectWriter<'_> {
+    pub(super) const DIR_BATCH: usize = 16;
+
+    fn sync_dirs(&mut self) {
+        if self.pending_len == 0 {
+            return;
+        }
+        let mut directory = self.store.root().to_path_buf();
+        for shard in &self.pending[..self.pending_len] {
+            // 分片名即哈希的头两个十六进制位。每次改名尝试一次同步，
+            // 单个目录打开或同步失败时仍处理余项，缺件由重新安装补齐。
+            directory.push(format!("{shard:02x}"));
+            let _ = sync_dir(&directory);
+            directory.pop();
+        }
+        self.pending_len = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ObjectWriter<'_> {
+    fn drop(&mut self) {
+        // 批次正常结束、取消、提前返回或线程退栈都同步剩余改名。
+        self.sync_dirs();
+    }
 }
 
 impl Drop for Reservation<'_> {
@@ -123,13 +144,17 @@ impl LocalStore {
 
     /// 核对哈希后原子落盘。对象已存在时直接返回它。
     pub fn put_bytes(&self, expected: Hash, data: &[u8]) -> Result<Pinned, StoreError> {
-        if blake3::hash(data) != expected {
-            return Err(StoreError::HashMismatch);
+        self.writer().put_bytes(expected, data)
+    }
+
+    pub(crate) fn writer(&self) -> ObjectWriter<'_> {
+        ObjectWriter {
+            store: self,
+            #[cfg(target_os = "linux")]
+            pending: [0; ObjectWriter::DIR_BATCH],
+            #[cfg(target_os = "linux")]
+            pending_len: 0,
         }
-        self.get_or_insert(expected, data.len() as u64, |file| {
-            file.write_all(data)?;
-            Ok(())
-        })
     }
 
     /// Return a cached object, or copy a bounded input into the CAS. On a
@@ -141,7 +166,7 @@ impl LocalStore {
         len: u64,
         mut input: impl Read,
     ) -> Result<Pinned, StoreError> {
-        self.get_or_insert(expected, len, |file| {
+        self.writer().get_or_insert(expected, len, |file| {
             let mut hash = blake3::Hasher::new();
             let mut buf = vec![0; 128 * 1024];
             while hash.count() < len {
@@ -156,17 +181,30 @@ impl LocalStore {
             Ok(())
         })
     }
+}
+
+impl ObjectWriter<'_> {
+    pub(crate) fn put_bytes(&mut self, expected: Hash, data: &[u8]) -> Result<Pinned, StoreError> {
+        if blake3::hash(data) != expected {
+            return Err(StoreError::HashMismatch);
+        }
+        self.get_or_insert(expected, data.len() as u64, |file| {
+            file.write_all(data)?;
+            Ok(())
+        })
+    }
 
     fn get_or_insert(
-        &self,
+        &mut self,
         expected: Hash,
         len: u64,
         write: impl FnOnce(&mut File) -> Result<(), StoreError>,
     ) -> Result<Pinned, StoreError> {
-        let inner = &*self.0;
+        let store = self.store;
+        let inner = &*store.0;
         let serial = {
             let mut state = inner.lock();
-            if let Some(pinned) = self.pin(&mut state, &expected) {
+            if let Some(pinned) = store.pin(&mut state, &expected) {
                 drop(state);
                 if pinned.len() != len {
                     return Err(StoreError::HashMismatch);
@@ -205,7 +243,7 @@ impl LocalStore {
 
     /// 返回对象，以及调用方预留的空间是否已转给它；并发写入者抢先时后者为 false。
     pub(super) fn publish(
-        &self,
+        &mut self,
         hash: Hash,
         len: u64,
         from: &Path,
@@ -230,22 +268,37 @@ impl LocalStore {
         if !stamp.matches(&fs::symlink_metadata(from)?) {
             return Err(StoreError::HashMismatch);
         }
-        let directory = self.0.object_path(&hash);
-        let directory = directory.parent().unwrap_or(&self.0.root);
+        let store = self.store;
+        let path = store.0.object_path(&hash);
+        let directory = path.parent().unwrap_or(&store.0.root);
         ensure_dir(directory)?;
-        let mut state = self.0.lock();
-        if let Some(pinned) = self.pin(&mut state, &hash) {
+        let mut state = store.0.lock();
+        if let Some(pinned) = store.pin(&mut state, &hash) {
             let _ = remove(from);
             return Ok((pinned, false));
         }
-        let generation = self.0.publish(&mut state, hash, stamp, from)?;
+        // 索引里没有它，若磁盘上有同名文件则是残留。复用已检查过分片的目标路径。
+        remove(&path)?;
+        fs::rename(from, &path)?;
+        let generation = state.insert(hash, stamp);
         drop(state);
-        let pinned = self.pinned(hash, stamp, generation);
-        // 改名已生效，目录 fsync 失败只影响断电后的持久性，届时重新下载即可。
+        let pinned = store.pinned(hash, stamp, generation);
+        #[cfg(target_os = "linux")]
+        {
+            // 同步时不占 CAS 锁。每次改名只记一个分片字节，不保留目录句柄。
+            self.pending[self.pending_len] = hash.as_bytes()[0];
+            self.pending_len += 1;
+            if self.pending_len == Self::DIR_BATCH {
+                self.sync_dirs();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         let _ = sync_dir(directory);
         Ok((pinned, true))
     }
+}
 
+impl LocalStore {
     /// 重算哈希，内容损坏时移除对象并返回 false。对象不存在也返回 false。
     pub fn scrub(&self, hash: &Hash) -> Result<bool, StoreError> {
         Ok(self.check_object(hash, true)?.is_some())

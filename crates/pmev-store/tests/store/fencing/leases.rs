@@ -45,6 +45,7 @@ fn delayed_start_or_renew_cannot_reclaim_a_reassigned_slot() {
         };
         // The request sampled time before it stalled outside the writer.
         let sampled = expiry - 1;
+        assert_eq!(f.store.pending_upload_expiry(&a.lease_id).unwrap(), started.then_some(expiry));
         assert_eq!(f.store.active_leases("a", sampled), Ok(1));
         f.enqueue("second");
         let now = expiry + 1;
@@ -52,6 +53,7 @@ fn delayed_start_or_renew_cannot_reclaim_a_reassigned_slot() {
         assert_eq!(second.request_id, "second");
 
         // No reaper pass between B's claim and A's delayed request.
+        assert_eq!(f.store.pending_upload_expiry(&a.lease_id).unwrap(), None);
         stale(f.store.renew(&a, "a", TTL, sampled));
         stale(f.store.start(&a, "a", TTL, sampled));
         assert_eq!(f.attempts("first"), u32::from(started));
@@ -63,6 +65,27 @@ fn delayed_start_or_renew_cannot_reclaim_a_reassigned_slot() {
         );
         assert_eq!(f.store.active_leases("a", now), Ok(1));
     }
+}
+
+#[test]
+fn replay_cannot_record_a_new_submission_after_rollback_or_renewal() {
+    let f = Fixture::new();
+    f.enqueue("proof");
+    let lease = f.run("a", T0);
+    let report = submission(&lease, kproof());
+    let r = lease.lease_ref();
+    stale(f.store.started_payload(&r, "a", T0 + TTL));
+    f.store.renew(&r, "a", TTL, T0 + 1).unwrap();
+    stale(f.store.replay_submission(&r, "a", &report.digest));
+    f.store.started_payload(&r, "a", T0 + 2).unwrap();
+    let reply = f.submit(&lease, kproof(), T0 + 3).unwrap();
+    let f = f.reopen();
+    stale(f.store.replay_submission(&r, "b", &report.digest));
+    stale(f.store.replay_submission(&r, "a", &sha("other")));
+    let replay = f.store.replay_submission(&r, "a", &report.digest).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.outcome, reply);
+    assert_eq!(f.store.pending_upload_expiry(&r.lease_id).unwrap(), None);
 }
 
 #[test]

@@ -59,6 +59,66 @@ fn bad_assignments_are_declined_before_anything_runs() {
 }
 
 #[test]
+fn compile_header_follows_the_same_result_on_retry() {
+    use pmev_contract::metrics::CompileSample;
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |_, _| {
+            let mut sample = report(Termination::Exited(0), &version_line());
+            sample.wall_time = Duration::ZERO;
+            sample
+        },
+        None,
+        None,
+    );
+    let center = Center::new();
+    center.with(|inner| {
+        inner.jobs.push_back(draft("theorem t : True := trivial"));
+        inner.lost_replies.insert(PATH_SUBMIT_RESULT, 1);
+    });
+    drive(&center, &engine, &FakeHost::default(), quick(), |_| {
+        center.wait("compile header retry", |s| s.submissions.len() >= 2);
+    });
+    center.with(|inner| {
+        let headers = &inner.compile_headers;
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0], headers[1]);
+        let sample =
+            CompileSample::from_header(headers[0].as_bytes(), inner.submissions[0].1.elapsed_ms)
+                .unwrap();
+        assert_eq!(sample.compile_ms, Some(0));
+        assert_eq!(sample.peak_bytes, Some(100 * MIB));
+        assert_eq!(sample.limit_bytes, Some(GIB));
+    });
+}
+
+#[test]
+fn interrupted_draft_reports_measured_target_time_and_memory() {
+    use pmev_contract::metrics::{CompileSample, MemorySignal};
+    let bench = Bench::new();
+    let engine = bench.engine(
+        |_, _| {
+            let mut sample = report(Termination::Killed(KillReason::WallTimeout), "");
+            sample.peak_memory_bytes = 980 * MIB;
+            sample
+        },
+        None,
+        None,
+    );
+    let job = draft("theorem t : True := trivial");
+    let control = control();
+    let prepared = engine.prepare(&job, &control).unwrap();
+    let result = engine.execute(prepared, &job, &control);
+    assert_eq!(fault(&result.result).0, FailureClass::Timeout);
+    let header = serde_json::to_vec(control.compile.get().unwrap()).unwrap();
+    let metrics = CompileSample::from_header(&header, 2500).unwrap();
+    assert_eq!(metrics.compile_ms, Some(1000));
+    assert_eq!(metrics.limit_bytes, Some(GIB));
+    assert_eq!(metrics.peak_bytes, Some(980 * MIB));
+    assert_eq!(metrics.memory_signal, Some(MemorySignal::OomNearLimit));
+}
+
+#[test]
 fn sandbox_limits_are_reported_by_cause() {
     for (reason, class) in [
         (KillReason::WallTimeout, FailureClass::Timeout),

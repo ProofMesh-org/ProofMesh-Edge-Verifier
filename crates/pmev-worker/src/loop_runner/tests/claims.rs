@@ -36,6 +36,38 @@ fn capacity_report_tracks_cpu_pause_and_drain_gates() {
     assert_eq!(draining.capacity_reason, "draining");
 }
 
+#[test]
+fn empty_capabilities_hide_available_slots_even_with_a_known_toolchain() {
+    // 只取内存快照，不启动假中心、心跳或领单循环。
+    let token = Token::parse(TOKEN).unwrap();
+    let client = Arc::new(EdgeClient::new("http://127.0.0.1:1", &token).unwrap());
+    let host = FakeHost::default();
+    let shutdown = AtomicBool::new(false);
+    let report_for = |engine: &FakeEngine| {
+        Runner::new(
+            Arc::clone(&client),
+            engine,
+            &host,
+            profile(),
+            Settings {
+                slots: 4,
+                ..quick()
+            },
+            &shutdown,
+        )
+        .capacity_report()
+    };
+
+    let mut engine = FakeEngine::new(|_, _| unreachable!());
+    assert!(report_for(&engine).available_slots > 1);
+    engine.capabilities.clear();
+    let report = report_for(&engine);
+    assert!(report.capabilities.is_empty());
+    assert!(report.toolchains.contains(TOOLCHAIN));
+    assert_eq!(report.available_slots, 0);
+    assert_ne!(report.capacity_reason, "ok");
+}
+
 // ---------------------------------------------------------------- 完整流程
 
 #[test]
@@ -401,4 +433,43 @@ fn missing_trust_root_fails_closed_when_center_requires_minimum_version() {
             !inner.submissions.is_empty()
         });
     });
+}
+
+#[test]
+fn onboarding_snapshot_explains_capacity_without_claiming_qualification() {
+    for (ready, drain, reason, hint) in [
+        (false, false, "no_capability", "验证环境尚未就绪"),
+        (true, true, "draining", "中心要求暂停"),
+        (true, false, "ok", "心跳无法确认考核进度"),
+    ] {
+        let center = Center::new();
+        center.with(|inner| inner.drain = drain);
+        let mut engine = FakeEngine::new(|_, _| passed());
+        if !ready {
+            engine.capabilities.clear();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let settings = Settings {
+            status_file: Some(path.clone()),
+            ..quick()
+        };
+        drive(&center, &engine, &FakeHost::default(), settings, |_| {
+            wait_until("first status", PATIENCE, || path.is_file());
+            // 在请求退出之前核对，停机期间的心跳可能已经改报排空。
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(status["capacity_reason"], reason);
+            let saved = status["onboarding_hint"].as_str().unwrap();
+            assert!(saved.starts_with("上次心跳时") && saved.ends_with("当前状态待确认。"));
+            assert!(saved.contains(hint));
+            assert!(!status.to_string().contains(TOKEN));
+            if ready && !drain {
+                center.wait("second claim after empty answer", |inner| {
+                    inner.claims.len() >= 2
+                });
+            }
+        });
+        center.with(|inner| assert_eq!(inner.claims.is_empty(), !ready || drain));
+    }
 }

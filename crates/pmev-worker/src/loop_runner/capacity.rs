@@ -131,11 +131,14 @@ impl<E: JobEngine> Runner<'_, E> {
         &self,
         running: Running,
     ) -> (CapacityReport, Option<ResourceConstraint>) {
-        let capabilities = self.engine.capabilities();
+        let mut capabilities = self.engine.capabilities();
         let toolchains = self.engine.toolchains();
         let effective_slots = self.effective_slots();
         let (mut available, constraint) = self.capacity(running);
         let admission = *lock(&self.admission);
+        if admission.sandbox_unavailable {
+            capabilities.clear();
+        }
         let reason = if self.stopping() || admission.draining || admission.quarantined {
             "draining"
         } else if admission.updater_paused {

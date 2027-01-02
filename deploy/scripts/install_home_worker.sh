@@ -66,6 +66,8 @@ usage() {
   --server-url URL   首次写入中心边缘地址（HTTPS），须与 --toolchain 同用
   --toolchain 名称=目录
                      Lean 名称与安装目录。已有配置不会被覆盖
+  --trust-root-file PATH
+                     首装时读取已向发布方核验的依赖包信任根 JSON，需新版程序
   --no-service       不安装 systemd 用户服务
   --skip-capability-check
                      系统能力预检失败时仍继续安装，实际运行条件待确认
@@ -90,7 +92,10 @@ next_steps() {
     '  "$HOME/.local/share/pmev-worker/bin/pmev-worker" help' \
     '只有帮助列出 diagnose 时，才把上面的 help 换成 diagnose 做离线体检。跑分会实际运行工具。'
   if [[ $show_start == yes && $service_mode != none ]]; then
-    say '请先核对配置和身份。只有确认需要登记时，才按帮助用 enroll 交互输入令牌。' \
+    say '确认站点无误且尚未提供身份时，如 help 列出 login，可运行以下命令，仅申请草稿验证权限。' \
+      '  "$HOME/.local/share/pmev-worker/bin/pmev-worker" login' \
+      '启动后可用 status 查看历史心跳。如有 progress 命令，可查询中心考核和接单资格。' \
+      '旧版如需登记，可按帮助用 enroll 交互输入令牌。' \
       '请用私密终端，输入时可能显示令牌。粘贴后回车，再在空行按 Ctrl+D 结束输入。' \
       '确认隔离条件满足、没有其他实例在运行后，如需启动可执行：'
     if [[ $service_mode == enabled ]]; then
@@ -243,14 +248,17 @@ namespace_reason() {
   fi
 }
 
-# 只初始化一条本机工具链。版本由 worker 在沙箱内核对，令牌仍由 enroll 保存。
+# 只初始化一条本机工具链。版本由 worker 在沙箱内核对，安装期间不登记身份。
 init_config() (
-  local target=$1 server=$2 name=${3%%=*} root=${3#*=} tmp
+  local target=$1 server=$2 name=${3%%=*} root=${3#*=} trust=$4 worker=$5 tmp pack=""
   local dir=${target%/*}
   [[ ! -L $dir && ! -L $target ]] || die "不通过符号链接初始化配置"
   if [[ -f $target ]]; then
-    notice '已保留原配置，内容未核查。本次提供的中心地址和 Lean 设置未生效。'
+    notice '已保留原配置，内容未核查。本次提供的中心地址、Lean 和信任根设置未生效。'
     return
+  fi
+  if [[ -e $dir/token || -L $dir/token || -e $dir/token.site || -L $dir/token.site || -v PMEV_WORKER_TOKEN ]]; then
+    die "已有身份但缺少原配置，未写入新站点。请先核对原站、令牌和环境变量"
   fi
   local https='^https://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
   local loop='^http://(127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(/[-a-zA-Z0-9._~%/]*)?$'
@@ -261,12 +269,22 @@ init_config() (
     die "工具链名称应为 leanprover/lean4:vX.Y.Z 或其 -rcN 版本"
   [[ $root == /* && ! $root =~ [[:cntrl:]] && -f $root/bin/lean && -x $root/bin/lean ]] ||
     die "工具链目录应为绝对路径，且包含可执行的 bin/lean"
+  if [[ -n $trust ]]; then
+    [[ -f $trust && ! -L $trust ]] || die "请使用可信来源的信任根普通文件"
+    # 不直接拼接外部 JSON。由校验过的 worker 按启动时的规则检查，再只输出公钥配置。
+    pack=$(timeout 15 "$worker" check-trust-root <"$trust" {report_out}>&- {report_err}>&-) ||
+      die "信任根检查失败，请核对 JSON 和程序是否支持 check-trust-root"
+    [[ $pack == \{*\} ]] || die "信任根检查输出异常"
+    pack=',"pack_trust_root":'$pack
+  else
+    notice '未配置依赖包信任根。若中心要求最低版本，考核和接单都会暂停。请向发布方核对信任根。'
+  fi
   root=${root//\\/\\\\}
   root=${root//\"/\\\"}
   mkdir -p -- "$dir"
   tmp=$(mktemp -- "$dir/.config.XXXXXXXX")
   trap 'rm -f -- "$tmp"' EXIT
-  printf '{"server_url":"%s","toolchains":{"%s":"%s"}}\n' "$server" "$name" "$root" >"$tmp"
+  printf '{"server_url":"%s","toolchains":{"%s":"%s"}%s}\n' "$server" "$name" "$root" "$pack" >"$tmp"
   # 同目录发布，若并发创建了配置，保留对方的版本。
   ln -T -- "$tmp" "$target" || die "无法新建配置，未覆盖已有文件"
   say '已新建配置，已指定 Lean，实际版本待确认。'
@@ -452,11 +470,11 @@ uninstall() {
 
 main() {
   local url="" file="" sha256="" version="" service=yes action=install purge=no check=yes
-  local bytes="" entries=() server_url="" toolchain="" config_path proxy="" min_glibc=""
+  local bytes="" entries=() server_url="" toolchain="" config_path proxy="" min_glibc="" trust=""
   local has_export=no
   while (($#)); do
     case $1 in
-      --url | --file | --sha256 | --version | --component | --server-url | --toolchain | --proxy)
+      --url | --file | --sha256 | --version | --component | --server-url | --toolchain | --trust-root-file | --proxy)
         (($# >= 2)) || die "$1 缺少参数"
         case $1 in
           --url) url=$2 ;;
@@ -466,6 +484,7 @@ main() {
           --component) entries+=("$2") ;;
           --server-url) server_url=$2 ;;
           --toolchain) toolchain=$2 ;;
+          --trust-root-file) trust=$2; [[ -n $trust ]] || die "缺少信任根文件路径" ;;
           --proxy) configure_proxy "$2"; proxy=$2 ;;
         esac
         shift
@@ -567,10 +586,10 @@ main() {
   lock_idle
   step=将候选程序同步到磁盘
   sync -- "$candidate"
-  if [[ -n $server_url || -n $toolchain ]]; then
+  if [[ -n $server_url || -n $toolchain || -n $trust ]]; then
     step=初始化配置
     [[ -n $server_url && -n $toolchain ]] || die "--server-url 与 --toolchain 须一起提供"
-    init_config "$config_path" "$server_url" "$toolchain"
+    init_config "$config_path" "$server_url" "$toolchain" "$trust" "$candidate"
   fi
   local old set
   old=$(sha256sum 2>/dev/null <"$program" || true)

@@ -16,6 +16,13 @@ Output:
 The order is fixed: relocate, pack, sign. The signed manifest records the final addresses.
 Releases are signed offline by separate key holders; see deploy/release/BASE_PACKS.md. For local
 tests, --key signs at once and writes OUT/packs instead. This script never opens the key files.
+
+The default pack format stays v1. For offline dual-stack trials, --codec s4 or
+--codec s11 asks the packer to try grouped compression. Groups may fall back to v1
+encoding. Keep serving the old v1 release until the whole fleet supports v2.
+
+When workers load Lean's libraries separately, pass the matching lib/lean directory
+with --reserve-lib. Its files keep their original addresses and are not added to OUT.
 """
 
 import argparse
@@ -31,6 +38,7 @@ from pathlib import Path
 # Order matters: later parts hold pointers into earlier ones.
 OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
 IR_PARTS = (".ir.sig", ".ir")
+PACK_CODECS = ("off", "s4", "s11")
 HEADER_LEN = 88
 
 
@@ -110,7 +118,7 @@ def resolve_slots_path(path: Path) -> Path:
 
 def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = None,
          only: list[str] | None = None, jobs: int = 4,
-         reserve: list[Path] | None = None) -> dict:
+         reserve: list[Path] | None = None, reserve_libs: list[Path] | None = None) -> dict:
     if out.exists():
         raise CookError(f"{out} already exists")
     groups, (version, githash) = discover(libs, only or [])
@@ -126,6 +134,8 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
         command = [str(relocator)]
         for slots_path in reserved_slots:
             command.extend(["--reserve-slots", str(slots_path)])
+        for lib in reserve_libs or []:
+            command.extend(["--reserve-lib", str(lib)])
         command.extend([str(jobs), str(staging / "slots.txt")])
         if previous_slots:
             command.append(str(previous_slots))
@@ -150,9 +160,16 @@ def cook(libs: list[Path], out: Path, relocator: Path, previous: Path | None = N
     return manifest
 
 
-def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 19,
-         raw_limit: int = 176 << 20, jobs: int = 4, prefix: str | None = None) -> Path:
+def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int | None = None,
+         raw_limit: int = 176 << 20, jobs: int = 4, prefix: str | None = None, *,
+         codec: str = "off") -> Path:
     """Pack the files of an earlier cook() into cooked/packs.draft, or cooked/packs if signed here."""
+    if codec not in PACK_CODECS:
+        raise CookError("unknown pack codec")
+    if codec != "off" and epoch <= 0:
+        raise CookError("OleanZ requires a positive epoch")
+    if level is None:
+        level = 19 if codec == "off" else 4
     lib = cooked / "lib/lean"
     groups, (version, _) = discover([lib], [])
     modules: dict[str, list[str]] = {}
@@ -168,8 +185,11 @@ def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 
     staging.mkdir()
     pack_prefix = prefix or f"base-e{epoch}"
     try:
-        command = [str(packer), "build", str(staging), pack_prefix, f"leanprover/lean4:v{version}",
-                   str(epoch), str(level), str(raw_limit), str(jobs), *map(str, keys)]
+        # Leave the legacy command byte-for-byte unchanged, even for older packers.
+        mode = [] if codec == "off" else ["--codec", codec]
+        command = [str(packer), "build", *mode, str(staging), pack_prefix,
+                   f"leanprover/lean4:v{version}", str(epoch), str(level), str(raw_limit),
+                   str(jobs), *map(str, keys)]
         run = subprocess.run(command, input="".join(lines).encode(), capture_output=True)
         if run.returncode != 0:
             raise CookError(f"packer failed: {run.stderr.decode(errors='replace').strip()}")
@@ -178,6 +198,12 @@ def pack(cooked: Path, packer: Path, keys: list[Path], epoch: int, level: int = 
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return out
+
+
+def nonempty_path(value: str) -> Path:
+    if value == "":  # Path("") would silently select the current directory.
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(value)
 
 
 def main() -> int:
@@ -189,6 +215,8 @@ def main() -> int:
     parser.add_argument("--previous", type=Path, help="earlier output or slots.txt whose addresses are kept")
     parser.add_argument("--reserve", type=Path, action="append", default=[],
                         help="cooked directory or slots.txt whose address slots stay reserved (for extension packs); repeatable")
+    parser.add_argument("--reserve-lib", type=nonempty_path, action="append", default=[],
+                        help="lib/lean directory loaded separately by workers; avoid its addresses without packing it; repeatable")
     parser.add_argument("--only", action="append", help="top-level module name to include; repeatable")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--packer", type=Path, help="pmev-pack executable; also build packs")
@@ -199,20 +227,31 @@ def main() -> int:
                         help="LOCAL TESTS ONLY: Ed25519 seed file to sign with at once; repeatable. "
                              "Real releases are signed offline by separate key holders")
     parser.add_argument("--epoch", type=int, help="snapshot number written into the packs")
-    parser.add_argument("--level", type=int, default=19, help="zstd level")
+    parser.add_argument("--codec", choices=PACK_CODECS, action="append",
+                        help="offline pack codec (default: off/v1, s4 and s11 require a positive epoch)")
+    parser.add_argument("--level", type=int,
+                        help="zstd level (default: 19 for v1, 4 for OleanZ, S11 deltas need 1 to 9)")
     args = parser.parse_args()
     if args.packer and (args.epoch is None or args.epoch < 0):
         parser.error("--packer needs a nonnegative --epoch")
+    if args.codec and len(args.codec) > 1:
+        parser.error("specify --codec only once")
+    codec = args.codec[0] if args.codec else "off"
+    if args.codec and not args.packer:
+        parser.error("--codec needs --packer")
+    if codec != "off" and args.epoch == 0:
+        parser.error("--codec s4 and s11 need a positive --epoch")
     if args.key and not args.packer:
         parser.error("--key needs --packer")
     if args.raw_limit <= 0:
         parser.error("--raw-limit must be positive")
     try:
         jobs = max(1, args.jobs)
-        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs, args.reserve)
+        manifest = cook(args.lib, args.out, args.relocator, args.previous, args.only, jobs,
+                        reserve=args.reserve, reserve_libs=args.reserve_lib)
         packs = args.packer and pack(
             args.out, args.packer, args.key, args.epoch, args.level,
-            raw_limit=args.raw_limit, jobs=jobs, prefix=args.pack_prefix,
+            raw_limit=args.raw_limit, jobs=jobs, prefix=args.pack_prefix, codec=codec,
         )
     except (CookError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)

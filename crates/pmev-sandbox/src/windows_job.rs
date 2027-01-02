@@ -79,12 +79,12 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STATUS_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    CpuSetInformation, GetSystemCpuSetInformation, GetSystemWindowsDirectoryW, GetTickCount,
-    GlobalMemoryStatusEx, GROUP_AFFINITY, MEMORYSTATUSEX, SYSTEM_CPU_SET_INFORMATION,
+    GetSystemWindowsDirectoryW, GetTickCount, GlobalMemoryStatusEx, GROUP_AFFINITY, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
-    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_UILIMIT_ALL, MAXIMUM_ALLOWED, SE_GROUP_ENABLED,
+    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_UILIMIT_ALL, JOB_OBJECT_UILIMIT_IME,
+    MAXIMUM_ALLOWED, SE_GROUP_ENABLED,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
@@ -100,8 +100,19 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
+mod cpu_list;
+mod home_lean;
+mod home_orders;
+mod home_probe;
+#[cfg(test)]
+mod job_checks;
+mod legacy_client;
+
+use self::cpu_list::host_processors;
 use crate::limits::{process_memory_budget, ExecSpec, HostMemory, Limits, Watchdog};
 use crate::outcome::{Captured, ExecReport, KillReason, SandboxError, Termination};
+pub use home_orders::HomeOrderSandbox;
+pub use home_probe::HomeUiSupport;
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -138,6 +149,37 @@ const TEARDOWN: Duration = Duration::from_secs(10);
 /// Share of the fastest processors that a sandbox uses unless told otherwise.
 const DEFAULT_CPU_PERCENT: u32 = 50;
 
+// Both kinds of worker jobs need the shared cache. Offline checks never do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RunMode {
+    Ordinary,
+    HomeOrder,
+    Offline(HomeUiSupport),
+}
+
+impl RunMode {
+    fn request(self, ensure_legacy_client: impl FnOnce() -> Result<()>) -> Result<UiRequest> {
+        match self {
+            Self::Ordinary | Self::Offline(HomeUiSupport::Full) => Ok(UiRequest::Full),
+            Self::HomeOrder | Self::Offline(HomeUiSupport::ImeUnavailable) => {
+                ensure_legacy_client()?;
+                Ok(UiRequest::Base)
+            }
+        }
+    }
+
+    fn needs_cache(self) -> bool {
+        matches!(self, Self::Ordinary | Self::HomeOrder)
+    }
+
+    fn check_input(self, delivered: bool) -> Result<()> {
+        if !delivered && matches!(self, Self::Offline(_)) {
+            return Err(SandboxError::invalid("incomplete offline Lean input"));
+        }
+        Ok(())
+    }
+}
+
 /// Job object plus AppContainer executor.
 #[derive(Debug)]
 pub struct Sandbox {
@@ -145,8 +187,8 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// Uses half of the fastest processors. Fails with `Unsupported` when the host cannot
-    /// enforce the isolation.
+    /// Checks network filtering and selects half of the fastest processors.
+    /// Call [`Self::probe_job`] separately to check job configuration without a child.
     pub fn new() -> Result<Self> {
         Self::with_cpu_percent(DEFAULT_CPU_PERCENT)
     }
@@ -170,12 +212,30 @@ impl Sandbox {
         Ok(Self { processors })
     }
 
+    /// Configures and drops an empty job using the toolchain probe's nominal ceilings.
+    /// No child, file permissions or memory lease are involved. This cannot check process
+    /// creation, AppContainer isolation or the availability of any toolchain.
+    pub fn probe_job(&self) -> Result<()> {
+        Job::sample(self.processors).map(drop)
+    }
+
     /// Runs one command and waits for its whole process tree to end.
     ///
     /// Every `read_only` path must have been made readable with [`grant_read_only`], or be
     /// a directory created by `JobWorkspace`, or be a system directory. `scratch` gets a new
     /// access list and afterwards holds nothing but the requested outputs.
     pub fn run(&self, spec: &ExecSpec, limits: &Limits, cancel: &AtomicBool) -> Result<ExecReport> {
+        self.run_for_profile(spec, limits, cancel, RunMode::Ordinary)
+    }
+
+    // home_lean and home_orders recheck UI support before requesting a reduced profile.
+    fn run_for_profile(
+        &self,
+        spec: &ExecSpec,
+        limits: &Limits,
+        cancel: &AtomicBool,
+        mode: RunMode,
+    ) -> Result<ExecReport> {
         spec.validate()?;
         limits.validate()?;
         if limits.watchdog.pressure.is_some() {
@@ -198,15 +258,16 @@ impl Sandbox {
         let environment = environment_block(&spec.env)?;
         let memory_lease =
             process_memory_budget().try_reserve(host_memory()?, limits.memory_bytes)?;
-        let memory = memory_lease.bytes();
+        let ceiling = job_memory(memory_lease.bytes())?;
 
-        let container = Container::new(&spec.read_only)?;
+        // Empty jobs can probe any mask. Every reduced execution also needs a legacy client.
+        let request = mode.request(legacy_client::ensure_legacy_client)?;
+        let container = Container::new(&spec.read_only, mode)?;
+        let job = Job::configured(ceiling, limits.max_processes, self.processors, request)?;
+        let memory = ceiling as u64;
         container
             .open_scratch(&scratch)
             .map_err(SandboxError::io("set scratch permissions"))?;
-        let job = Job::new(memory, limits.max_processes)
-            .map_err(SandboxError::io("create job object"))?;
-        job.confine_to(self.processors)?;
 
         let pipes = |stage| pipe().map_err(SandboxError::io(stage));
         let (stdin_read, stdin_write) = pipes("create stdin pipe")?;
@@ -225,7 +286,7 @@ impl Sandbox {
         )?;
         drop((stdin_read, stdout_write, stderr_write));
         // The child is suspended. An error here drops the job, which kills it.
-        verify_isolation(&child, &job, &container, self.processors, spec)?;
+        verify_isolation(&child, &job, &container, self.processors, spec, mode)?;
 
         let stdout = drain(stdout_read, limits.max_stream_bytes);
         let stderr = drain(stderr_read, limits.max_stream_bytes);
@@ -247,7 +308,7 @@ impl Sandbox {
         let killed = run.wait(&child, started, cancel)?;
         let wall_time = started.elapsed();
         job.terminate_and_wait()?;
-        finish(stdin)?;
+        let delivered = finish(stdin)?;
         let (stdout, stderr) = (finish(stdout)?, finish(stderr)?);
         let exit_code = child.exit_code()?;
         run.drain_messages();
@@ -261,6 +322,7 @@ impl Sandbox {
 
         let outputs = keep_outputs(&scratch, &spec.outputs, &container)
             .map_err(SandboxError::io("clean scratch"))?;
+        mode.check_input(delivered)?;
         Ok(ExecReport {
             termination: match reason {
                 Some(reason) => Termination::Killed(reason),
@@ -603,11 +665,9 @@ fn has_data(pipe: &fs::File) -> bool {
     ok != 0 && available > 0
 }
 
-fn feed(pipe: OwnedHandle, bytes: Vec<u8>) -> JoinHandle<()> {
+fn feed(pipe: OwnedHandle, bytes: Vec<u8>) -> JoinHandle<bool> {
     // Ends with an error when the child closes its end or dies.
-    thread::spawn(move || {
-        let _ = fs::File::from(pipe).write_all(&bytes);
-    })
+    thread::spawn(move || fs::File::from(pipe).write_all(&bytes).is_ok())
 }
 
 /// Ends a pipe thread once every process of the job is dead.
@@ -665,49 +725,6 @@ impl ProcessorSet {
                 .checked_shl(processor.number.into())
                 .is_some_and(|bit| self.mask & bit != 0)
     }
-}
-
-fn host_processors() -> Result<Vec<Processor>> {
-    let mut bytes = 0u32;
-    // SAFETY: a zero length only asks for the size.
-    unsafe { GetSystemCpuSetInformation(null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
-    let mut buffer = vec![0u8; bytes as usize];
-    // SAFETY: the buffer has the announced size. The records are read unaligned below.
-    let ok = unsafe {
-        GetSystemCpuSetInformation(
-            buffer.as_mut_ptr().cast(),
-            bytes,
-            &mut bytes,
-            GetCurrentProcess(),
-            0,
-        )
-    };
-    if ok == 0 {
-        return Err(last_error("list processors"));
-    }
-    buffer.truncate(bytes as usize);
-    let mut found = Vec::new();
-    let mut rest = buffer.as_slice();
-    while rest.len() >= size_of::<SYSTEM_CPU_SET_INFORMATION>() {
-        // SAFETY: the length was checked and the record is plain data.
-        let record = unsafe {
-            rest.as_ptr()
-                .cast::<SYSTEM_CPU_SET_INFORMATION>()
-                .read_unaligned()
-        };
-        if record.Type == CpuSetInformation {
-            // SAFETY: the type selects this variant.
-            let cpu = unsafe { record.Anonymous.CpuSet };
-            found.push(Processor {
-                group: cpu.Group,
-                number: cpu.LogicalProcessorIndex,
-                class: cpu.EfficiencyClass,
-            });
-        }
-        // A zero size would never advance.
-        rest = rest.get((record.Size as usize).max(1)..).unwrap_or(&[]);
-    }
-    Ok(found)
 }
 
 /// Processor groups of a process.
@@ -798,45 +815,172 @@ struct JobMemoryUsage {
     peak: u64,
 }
 
+fn job_memory(bytes: u64) -> Result<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+    // SAFETY: plain output structure, valid when zeroed.
+    let mut info: SYSTEM_INFO = unsafe { zeroed() };
+    // SAFETY: GetSystemInfo writes one SYSTEM_INFO and retains no pointer.
+    unsafe { GetSystemInfo(&mut info) };
+    aligned_job_memory(bytes, info.dwPageSize)
+}
+
+fn aligned_job_memory(bytes: u64, page: u32) -> Result<usize> {
+    use crate::limits::MIN_MEMORY_BYTES;
+
+    let invalid = |detail| SandboxError::unsupported("job_limits_verify", detail);
+    let bytes = usize::try_from(bytes).map_err(|_| invalid("job memory exceeds SIZE_T"))?;
+    let page = page as usize;
+    if page <= 1 || !page.is_power_of_two() {
+        return Err(invalid("invalid system page size"));
+    }
+    // Keep the full lease reserved. Only the job ceiling rounds down to whole pages.
+    let aligned = bytes - bytes % page;
+    if (aligned as u64) < MIN_MEMORY_BYTES {
+        return Err(invalid("aligned job memory is below the minimum"));
+    }
+    Ok(aligned)
+}
+
+const JOB_LIMIT_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    | JOB_OBJECT_LIMIT_JOB_MEMORY
+    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+    | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+
+// Keep all nine original UI restrictions, including IME, across binding changes.
+const _: () = assert!(JOB_OBJECT_UILIMIT_ALL & 0x1ff == 0x1ff);
+
+fn valid_job_limits(
+    info: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    memory: usize,
+    processes: u32,
+) -> bool {
+    use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_AFFINITY;
+
+    let basic = &info.BasicLimitInformation;
+    // Only ordinary affinity may be added by the group setting. Check it separately
+    // through JobObjectGroupInformationEx. Reject subset affinity and both breakaway flags.
+    basic.LimitFlags & !JOB_OBJECT_LIMIT_AFFINITY == JOB_LIMIT_FLAGS
+        && basic.ActiveProcessLimit == processes
+        && basic.PriorityClass == NORMAL_PRIORITY_CLASS
+        && info.JobMemoryLimit == memory
+}
+
+fn valid_job_ui(mask: u32) -> bool {
+    mask & JOB_OBJECT_UILIMIT_ALL == JOB_OBJECT_UILIMIT_ALL
+}
+
+// A new binding must be reviewed before attributing a failure to IME alone.
+fn known_ui_binding() -> bool {
+    JOB_OBJECT_UILIMIT_ALL == 0x1ff && JOB_OBJECT_UILIMIT_IME == 0x100
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiRequest {
+    Full,
+    Base,
+    ImeOnly,
+}
+
+impl UiRequest {
+    fn mask(self) -> Result<u32> {
+        match self {
+            Self::Full => Ok(JOB_OBJECT_UILIMIT_ALL),
+            Self::Base if known_ui_binding() => {
+                Ok(JOB_OBJECT_UILIMIT_ALL & !JOB_OBJECT_UILIMIT_IME)
+            }
+            Self::ImeOnly if known_ui_binding() => Ok(JOB_OBJECT_UILIMIT_IME),
+            _ => Err(SandboxError::unsupported(
+                "job_ui_verify",
+                "unrecognized job UI restriction binding",
+            )),
+        }
+    }
+
+    fn accepts(self, actual: u32) -> bool {
+        match self {
+            Self::Full => valid_job_ui(actual),
+            // Extra bits would contradict the attempt to isolate the missing restriction.
+            Self::Base | Self::ImeOnly => self.mask().is_ok_and(|expected| actual == expected),
+        }
+    }
+}
+
+fn valid_job_cpu(cpu: &GROUP_AFFINITY, processors: ProcessorSet) -> bool {
+    cpu.Mask != 0 && cpu.Group == processors.group && cpu.Mask == processors.mask
+}
+
+fn validate_job_query<T>(
+    query: io::Result<(T, u32)>,
+    stage: &'static str,
+    verify: &'static str,
+    valid: impl FnOnce(&T) -> bool,
+) -> Result<()> {
+    let (value, written) = query.map_err(SandboxError::io(stage))?;
+    if written == 0 || written as usize != size_of::<T>() || !valid(&value) {
+        return Err(SandboxError::unsupported(
+            verify,
+            "job setting readback did not match the request",
+        ));
+    }
+    Ok(())
+}
+
 impl Job {
-    fn new(memory: u64, max_processes: u32) -> io::Result<Self> {
-        // SAFETY: null arguments request defaults. The results are checked by `own`.
-        let job = Self {
-            handle: own(unsafe { CreateJobObjectW(null(), null()) })?,
-            port: own(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) })?,
-        };
+    fn sample(processors: ProcessorSet) -> Result<Self> {
+        Self::sample_for(processors, UiRequest::Full)
+    }
+
+    fn probe_ui(processors: ProcessorSet, request: UiRequest) -> Result<()> {
+        Self::sample_for(processors, request).map(drop)
+    }
+
+    fn sample_for(processors: ProcessorSet, request: UiRequest) -> Result<Self> {
+        Self::configured(job_memory(crate::limits::GIB)?, 256, processors, request)
+    }
+
+    fn configured(
+        memory: usize,
+        max_processes: u32,
+        processors: ProcessorSet,
+        request: UiRequest,
+    ) -> Result<Self> {
+        let ui_mask = request.mask()?;
+        // SAFETY: null arguments request an unnamed job with a non-inheritable handle.
+        let handle = own(unsafe { CreateJobObjectW(null(), null()) })
+            .map_err(SandboxError::io("job_create"))?;
+        // SAFETY: these sentinel values create a fresh port without associating a file.
+        let port = own(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) })
+            .map_err(SandboxError::io("job_port_create"))?;
+        let job = Self { handle, port };
+
         // SAFETY: plain data, valid when zeroed.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_JOB_MEMORY
-            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-            | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        limits.BasicLimitInformation.LimitFlags = JOB_LIMIT_FLAGS;
         limits.BasicLimitInformation.ActiveProcessLimit = max_processes;
-        // Pinned so that the program cannot raise it. Not lower than normal: with the efficiency
-        // cores of a hybrid CPU saturated, below-normal processes were seen to get no time at all
-        // for tens of seconds while other cores were idle, which then looks like a timeout.
+        // Pin the priority so that the program cannot raise it. On hybrid CPUs, below-normal
+        // processes can starve for tens of seconds when the efficiency cores are saturated.
         limits.BasicLimitInformation.PriorityClass = NORMAL_PRIORITY_CLASS;
-        limits.JobMemoryLimit = usize::try_from(memory).unwrap_or(usize::MAX);
-        job.set(JobObjectExtendedLimitInformation, &limits)?;
+        limits.JobMemoryLimit = memory;
+        job.set(JobObjectExtendedLimitInformation, &limits)
+            .map_err(SandboxError::io("job_limits_set"))?;
         job.set(
             JobObjectBasicUIRestrictions,
             &JOBOBJECT_BASIC_UI_RESTRICTIONS {
-                UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL,
+                UIRestrictionsClass: ui_mask,
             },
-        )?;
+        )
+        .map_err(SandboxError::io("job_ui_set"))?;
         job.set(
             JobObjectAssociateCompletionPortInformation,
             &JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
                 CompletionKey: null_mut(),
                 CompletionPort: raw(&job.port),
             },
-        )?;
-        Ok(job)
-    }
-
-    fn confine_to(&self, processors: ProcessorSet) -> Result<()> {
-        self.set(
+        )
+        .map_err(SandboxError::io("job_port_associate"))?;
+        job.set(
             JobObjectGroupInformationEx,
             &GROUP_AFFINITY {
                 Mask: processors.mask,
@@ -844,9 +988,31 @@ impl Job {
                 Reserved: [0; 3],
             },
         )
-        .map_err(|e| {
-            SandboxError::unsupported("cpu_affinity", format!("job object refused it: {e}"))
-        })
+        .map_err(SandboxError::io("job_cpu_set"))?;
+
+        // Check the final state after setting affinity, which can also affect the limit flags.
+        // The completion port association is set-only.
+        validate_job_query(
+            job.read_job_setting::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(
+                JobObjectExtendedLimitInformation,
+            ),
+            "job_limits_query",
+            "job_limits_verify",
+            |info| valid_job_limits(info, memory, max_processes),
+        )?;
+        validate_job_query(
+            job.read_job_setting::<JOBOBJECT_BASIC_UI_RESTRICTIONS>(JobObjectBasicUIRestrictions),
+            "job_ui_query",
+            "job_ui_verify",
+            |ui| request.accepts(ui.UIRestrictionsClass),
+        )?;
+        validate_job_query(
+            job.read_job_setting::<GROUP_AFFINITY>(JobObjectGroupInformationEx),
+            "job_cpu_query",
+            "job_cpu_verify",
+            |cpu| valid_job_cpu(cpu, processors),
+        )?;
+        Ok(job)
     }
 
     fn set<T>(&self, class: JOBOBJECTINFOCLASS, value: &T) -> io::Result<()> {
@@ -861,18 +1027,33 @@ impl Job {
         })
     }
 
-    /// `T` must be the plain-data structure documented for `class`.
+    fn read_job_setting<T: Copy>(&self, class: JOBOBJECTINFOCLASS) -> io::Result<(T, u32)> {
+        let mut written = 0;
+        let value = self.query_sized(class, Some(&mut written))?;
+        Ok((value, written))
+    }
+
     fn query<T: Copy>(&self, class: JOBOBJECTINFOCLASS) -> io::Result<T> {
+        self.query_sized(class, None)
+    }
+
+    /// `T` must be the plain-data structure documented for `class`.
+    fn query_sized<T: Copy>(
+        &self,
+        class: JOBOBJECTINFOCLASS,
+        written: Option<&mut u32>,
+    ) -> io::Result<T> {
         // SAFETY: only used with plain integer structures, which are valid when zeroed.
         let mut value: T = unsafe { zeroed() };
-        // SAFETY: the buffer is exactly as large as announced.
+        // SAFETY: the buffer is exactly as large as announced. The optional length
+        // points to a separate live integer for the entire call.
         check(unsafe {
             QueryInformationJobObject(
                 raw(&self.handle),
                 class,
                 (&raw mut value).cast(),
                 size_of::<T>() as u32,
-                null_mut(),
+                written.map_or(null_mut(), std::ptr::from_mut),
             )
         })?;
         Ok(value)
@@ -1135,6 +1316,7 @@ fn verify_isolation(
     container: &Container,
     processors: ProcessorSet,
     spec: &ExecSpec,
+    mode: RunMode,
 ) -> Result<()> {
     let token = process_token(raw(&child.process), TOKEN_QUERY | TOKEN_DUPLICATE)
         .map_err(SandboxError::io("open sandboxed token"))?;
@@ -1199,7 +1381,16 @@ fn verify_isolation(
             ));
         }
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
+    let home = std::env::var_os("USERPROFILE");
+    if matches!(mode, RunMode::Offline(_)) {
+        // Do not query a remote profile ACL. Retain the suspended-child access check below.
+        let path = home
+            .as_deref()
+            .ok_or_else(|| SandboxError::invalid("missing user profile"))?;
+        crate::windows_diagnostic::available_bytes(Path::new(path))
+            .map_err(SandboxError::io("inspect local user profile"))?;
+    }
+    if let Some(home) = home {
         if access(Path::new(&home))? & FILE_READ_DATA != 0 {
             return Err(SandboxError::unsupported(
                 "user_directory",
@@ -1220,12 +1411,16 @@ struct Container {
 }
 
 impl Container {
-    fn new(read_only: &[PathBuf]) -> Result<Self> {
+    fn new(read_only: &[PathBuf], mode: RunMode) -> Result<Self> {
         let identity = SandboxError::io("derive container identity");
         let name = format!("pmev.sandbox.{:016x}{:016x}", random_u64(), random_u64());
         let sid = app_container_sid(&name).map_err(identity)?;
-        let mut capabilities =
-            vec![capability_sid(CAS_CAPABILITY).map_err(SandboxError::io("derive capability"))?];
+        let mut capabilities = Vec::new();
+        if mode.needs_cache() {
+            capabilities.push(
+                capability_sid(CAS_CAPABILITY).map_err(SandboxError::io("derive capability"))?,
+            );
+        }
         for path in read_only {
             capabilities.push(path_capability(path)?);
         }
@@ -2056,6 +2251,23 @@ fn last_error(context: &'static str) -> SandboxError {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires a Windows host that supports all job restrictions"]
+    fn empty_job_configuration_only() {
+        let processors = select_processors(
+            &host_processors().unwrap(),
+            &allowed_processors().unwrap(),
+            DEFAULT_CPU_PERCENT,
+        )
+        .unwrap();
+        let job = Job::sample(processors).unwrap();
+        let info = job
+            .query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(JobObjectBasicAccountingInformation)
+            .unwrap();
+        assert_eq!(info.ActiveProcesses, 0);
+        assert_eq!(info.TotalProcesses, 0);
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pmev-{name}-{:016x}", random_u64()));
         fs::create_dir(&dir).unwrap();
@@ -2155,6 +2367,8 @@ mod tests {
     }
 
     const ANY: usize = usize::MAX;
+    const MASK_BITS: usize = usize::BITS as usize;
+    const HALF_MASK: usize = ANY >> (MASK_BITS / 2);
 
     #[test]
     fn processors_come_from_the_fastest_class_only() {
@@ -2179,20 +2393,23 @@ mod tests {
             let host = group(0, vec![0; count]);
             assert_eq!(choose(&host, &[(0, ANY)], 50), Some((0, half)), "{count}");
         }
-        let full = group(0, vec![0; 64]);
-        assert_eq!(choose(&full, &[(0, ANY)], 100), Some((0, usize::MAX)));
-        assert_eq!(choose(&full, &[(0, ANY)], 50), Some((0, 0xffff_ffff)));
+        let full = group(0, [0; MASK_BITS]);
+        assert_eq!(choose(&full, &[(0, ANY)], 100), Some((0, ANY)));
+        assert_eq!(choose(&full, &[(0, ANY)], 50), Some((0, HALF_MASK)));
+        // The first index beyond a native mask cannot represent an allowed processor.
+        let wide = group(0, [0; MASK_BITS + 1]);
+        assert_eq!(choose(&wide[MASK_BITS..], &[(0, ANY)], 100), None);
     }
 
     #[test]
     fn large_machines_use_part_of_one_group() {
         let both = [(0, ANY), (1, ANY)];
-        let even = [group(0, vec![0; 64]), group(1, vec![0; 64])].concat();
-        assert_eq!(choose(&even, &both, 50), Some((1, 0xffff_ffff)));
+        let even = [group(0, [0; MASK_BITS]), group(1, [0; MASK_BITS])].concat();
+        assert_eq!(choose(&even, &both, 50), Some((1, HALF_MASK)));
         // This process belongs to the first group only.
         assert_eq!(choose(&even, &[(0, 0xff)], 50), Some((0, 0x0f)));
-        let uneven = [group(0, vec![0; 64]), group(1, vec![0; 32])].concat();
-        assert_eq!(choose(&uneven, &both, 50), Some((0, 0xffff_ffff)));
+        let uneven = [group(0, [0; MASK_BITS]), group(1, [0; MASK_BITS / 2])].concat();
+        assert_eq!(choose(&uneven, &both, 50), Some((0, HALF_MASK)));
         // The larger group has fewer fast processors.
         let hybrid = [group(0, [[1; 8], [0; 8]].concat()), group(1, vec![1; 12])].concat();
         assert_eq!(choose(&hybrid, &both, 50), Some((1, 0x3f)));
@@ -2223,7 +2440,7 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
-        let container = Container::new(&[]).unwrap();
+        let container = Container::new(&[], RunMode::Ordinary).unwrap();
         // One output pretends to live behind each junction.
         let wanted = ["jump/keep", "out/jump/keep"].map(PathBuf::from);
         let kept = keep_outputs(&scratch, &wanted, &container).unwrap();
@@ -2273,7 +2490,10 @@ mod tests {
     #[test]
     fn container_identities_and_path_capabilities_are_distinct() {
         let sid = |c: &Container| c.sid.to_text().unwrap();
-        let (a, b) = (Container::new(&[]).unwrap(), Container::new(&[]).unwrap());
+        let (a, b) = (
+            Container::new(&[], RunMode::Ordinary).unwrap(),
+            Container::new(&[], RunMode::Ordinary).unwrap(),
+        );
         assert_ne!(sid(&a), sid(&b));
         let capability = |p: &str| path_capability(Path::new(p)).unwrap().to_text().unwrap();
         assert_eq!(capability(r"C:\Job\src"), capability("c:/job/SRC/"));

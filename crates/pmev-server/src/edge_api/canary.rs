@@ -5,10 +5,17 @@
 //! handed out; results are judged after they were recorded. Without a trusted checker
 //! for an environment none of this happens there, and the metrics say so.
 
+pub(super) mod draft;
+mod eligibility;
+mod formal;
 mod judge;
 mod lane_store;
+#[cfg(test)]
+mod shutdown;
 mod stock;
 
+pub(crate) use eligibility::{can_requalify, draft_ready};
+pub(crate) use formal::{formal_ready, formal_scope};
 pub(crate) use judge::{trust_record, write_back};
 
 use super::p2p_directory::P2pDirectory;
@@ -23,8 +30,9 @@ use pmev_scheduler::stealth_canary::{
 };
 use pmev_store::{Store, StoreError, WorkerRecord};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
 // Preserve the canary target for tracing filters.
@@ -57,7 +65,14 @@ fn parse(record: &str) -> Option<CanaryRecord> {
 }
 
 /// The canaries of one lane as the engine sees them.
+struct AuditWindow<'a> {
+    memory_class: Option<pmev_contract::edge_v2::MemoryClass>,
+    pick: Option<&'a crate::scheduling::Pick>,
+    retry_later: bool,
+}
+
 struct LaneCanaries<'a> {
+    restricted: Option<AuditWindow<'a>>,
     store: &'a Store,
     lane_id: &'a str,
     memory_cap_mb: u32,
@@ -77,6 +92,8 @@ struct CheckerEntry {
 }
 
 pub struct CanaryDesk {
+    review: Option<Arc<dyn super::FinalReview>>,
+    draft: Option<draft::Stock>,
     store: Store,
     lanes: Vec<Lane>,
     /// By environment: checker slot and cached fingerprint kept under one lock so
@@ -86,7 +103,10 @@ pub struct CanaryDesk {
     metrics: Arc<Metrics>,
     capacity_reports: CapacityReports,
     stock_poke: Arc<Notify>,
+    formal_needs: Mutex<stock::FormalNeeds>,
     judge_poke: Arc<Notify>,
+    judge_cursor: AtomicU64,
+    last_pending_check: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,7 +139,8 @@ impl CanaryDesk {
                 id: lane.id.clone(),
                 capability: lane.capability.clone(),
                 environment: lane.environment.clone(),
-                // Drafts share these lanes, but neither seed nor receive draft canaries.
+                // Only formal jobs feed the signed-origin stock. L1 draft
+                // exercises have their own independent admission policy.
                 supports_canaries: lane.drafts
                     && matches!(lane.capability.as_str(), "lean4:l1" | "lean4:l1-glue"),
             })
@@ -136,6 +157,8 @@ impl CanaryDesk {
             metrics.canary_stock(&lane.id, status);
         }
         Self {
+            draft: None,
+            review: None,
             store,
             lanes,
             entries: Mutex::new(entries),
@@ -143,12 +166,20 @@ impl CanaryDesk {
             metrics,
             capacity_reports,
             stock_poke: Arc::new(Notify::new()),
+            formal_needs: Mutex::default(),
             judge_poke,
+            judge_cursor: AtomicU64::new(0),
+            last_pending_check: Mutex::default(),
         }
     }
 
     pub(super) fn with_p2p(mut self, p2p: Arc<P2pDirectory>) -> Self {
         self.p2p = Some(p2p);
+        self
+    }
+
+    pub(super) fn with_review(mut self, review: Option<Arc<dyn super::FinalReview>>) -> Self {
+        self.review = review;
         self
     }
 
@@ -163,6 +194,7 @@ impl CanaryDesk {
         {
             let mut entries = lock(&self.entries);
             entries.insert(environment_id.to_owned(), entry);
+            self.publish_scope(&entries);
             for lane in &self.lanes {
                 if lane.supports_canaries && lane.environment == environment_id {
                     self.metrics.canary_stock(&lane.id, CanaryStock::Pending);
@@ -177,6 +209,7 @@ impl CanaryDesk {
     fn fingerprint(&self, environment: &str) -> Option<String> {
         lock(&self.entries)
             .get(environment)
+            .filter(|entry| !entry.fingerprint.trim().is_empty())
             .map(|entry| entry.fingerprint.clone())
     }
 
@@ -225,6 +258,7 @@ impl CanaryDesk {
                 .update_trust(worker_id, |trust| trust.canary_due = true)?;
         }
         let mut canaries = LaneCanaries {
+            restricted: None,
             store: &self.store,
             lane_id,
             memory_cap_mb,
@@ -239,6 +273,7 @@ impl CanaryDesk {
         };
         let Some(canary) = dispatch(&mut canaries, target, &mut random, now_ms(), MAX_AGE_MS)?
         else {
+            self.need_formal_sample(lane_id, &worker, memory_cap_mb);
             return Ok(None);
         };
         if canaries.assigned {
@@ -259,29 +294,52 @@ impl CanaryDesk {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Round {
+    Stock,
+    Judge,
+}
+
 async fn repeat(
     desk: Arc<CanaryDesk>,
-    round: fn(&CanaryDesk),
+    round: Round,
     interval: Duration,
     poke: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let gate = BlockingGate::new(1, Duration::from_secs(5));
     loop {
-        let worker = desk.clone();
-        let work = gate.run(move || {
-            round(&worker);
-            Ok(())
-        });
-        // A kernel run may be long. What it was for is not worth waiting at shutdown.
-        let done: Result<(), ApiError> = tokio::select! {
-            () = stopped(&mut shutdown) => return,
-            done = work => done,
-        };
-        if done.is_err() {
-            tracing::error!("a canary task failed");
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return;
+        }
+        // With no checker, wait for attach to wake stock without queuing a
+        // blocking task that would hold the Store. Judging still withdraws damaged records.
+        let ready = matches!(round, Round::Judge) || !lock(&desk.entries).is_empty();
+        if ready {
+            let worker = desk.clone();
+            let work = gate.run(move || {
+                match round {
+                    Round::Stock => worker.restock_all(),
+                    Round::Judge => worker.judge_all(),
+                }
+                Ok(())
+            });
+            let done: Result<(), ApiError> = match round {
+                // Finish local settlement and release the Store before returning.
+                Round::Judge => work.await,
+                // Stock may be running a long kernel check.
+                Round::Stock => tokio::select! {
+                    biased;
+                    () = stopped(&mut shutdown) => return,
+                    done = work => done,
+                },
+            };
+            if done.is_err() {
+                tracing::error!("a canary task failed");
+            }
         }
         tokio::select! {
+            biased;
             () = stopped(&mut shutdown) => return,
             () = poke.notified() => {}
             () = tokio::time::sleep(interval) => {}
@@ -291,17 +349,10 @@ async fn repeat(
 
 pub async fn run_stock(desk: Arc<CanaryDesk>, shutdown: watch::Receiver<bool>) {
     let poke = desk.stock_poke.clone();
-    repeat(
-        desk,
-        CanaryDesk::restock_all,
-        STOCK_INTERVAL,
-        poke,
-        shutdown,
-    )
-    .await;
+    repeat(desk, Round::Stock, STOCK_INTERVAL, poke, shutdown).await;
 }
 
 /// Judges now and again whenever `poke` fires.
 pub async fn run_judge(desk: Arc<CanaryDesk>, poke: Arc<Notify>, shutdown: watch::Receiver<bool>) {
-    repeat(desk, CanaryDesk::judge_all, JUDGE_INTERVAL, poke, shutdown).await;
+    repeat(desk, Round::Judge, JUDGE_INTERVAL, poke, shutdown).await;
 }

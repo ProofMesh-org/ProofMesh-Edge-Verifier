@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use super::{POOL_END, POOL_HOLE_END, POOL_HOLE_START, POOL_START, REGION_ALIGN};
+use super::{
+    LibraryReservations, POOL_END, POOL_HOLE_END, POOL_HOLE_START, POOL_START, REGION_ALIGN,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SlotError {
@@ -34,19 +36,30 @@ pub struct Slot {
 struct Buddy(BTreeMap<u64, BTreeSet<u64>>);
 
 impl Buddy {
-    fn new() -> Self {
+    fn excluding(libraries: &LibraryReservations) -> Self {
         let mut free = Self(BTreeMap::new());
         for (mut base, end) in [(POOL_START, POOL_HOLE_START), (POOL_HOLE_END, POOL_END)] {
-            while base < end {
-                let mut size = 1 << base.trailing_zeros();
-                while size > end - base {
-                    size /= 2;
+            for &(lo, hi) in &libraries.ranges {
+                if lo >= end {
+                    break;
                 }
-                free.insert(base, size);
-                base += size;
+                free.insert_gap(base, lo);
+                base = base.max(hi);
             }
+            free.insert_gap(base, end);
         }
         free
+    }
+
+    fn insert_gap(&mut self, mut base: u64, end: u64) {
+        while base < end {
+            let mut size = 1 << base.trailing_zeros();
+            while size > end - base {
+                size /= 2;
+            }
+            self.insert(base, size);
+            base += size;
+        }
     }
 
     fn insert(&mut self, base: u64, size: u64) {
@@ -133,6 +146,17 @@ impl SlotTable {
         reserved: &[&SlotTable],
         groups: impl IntoIterator<Item = (String, u64)>,
     ) -> Result<SlotTable, SlotError> {
+        Self::plan_with_libraries(previous, reserved, &LibraryReservations::default(), groups)
+    }
+
+    /// Leave fixed toolchain regions free of pack data. A conflicting old slot
+    /// in the pack being rebuilt can move. Published sibling slots cannot.
+    pub fn plan_with_libraries(
+        previous: &SlotTable,
+        reserved: &[&SlotTable],
+        libraries: &LibraryReservations,
+        groups: impl IntoIterator<Item = (String, u64)>,
+    ) -> Result<SlotTable, SlotError> {
         let mut spans = BTreeMap::new();
         for (name, span) in groups {
             check_name(&name)?;
@@ -140,8 +164,9 @@ impl SlotTable {
                 return Err(SlotError::DuplicateName(name));
             }
         }
-        let mut free = Buddy::new();
+        let mut free = Buddy::excluding(libraries);
         let mut reserved_names = BTreeSet::new();
+        let mut pinned_ranges = BTreeMap::new();
         for table in reserved {
             for (name, slot) in table.iter() {
                 if !reserved_names.insert(name) || spans.contains_key(name) {
@@ -150,29 +175,35 @@ impl SlotTable {
                 if !free.take(slot) {
                     return Err(SlotError::BadSlot(name.to_owned()));
                 }
+                pinned_ranges.insert(slot.base, slot.base + slot.size);
             }
         }
         let mut slots = BTreeMap::new();
         let mut pending = Vec::new();
         for (name, span) in spans {
-            match previous.get(&name) {
-                Some(slot) if span <= slot.size => {
-                    if !free.take(slot) {
-                        return Err(SlotError::BadSlot(name));
-                    }
+            if let Some(slot) = previous.get(&name).filter(|slot| span <= slot.size) {
+                if free.take(slot) {
                     slots.insert(name, slot);
+                    continue;
                 }
-                _ => {
-                    let size = span
-                        .checked_mul(2)
-                        .and_then(u64::checked_next_power_of_two)
-                        .filter(|size| *size <= POOL_END - POOL_START);
-                    match size {
-                        Some(size) => pending.push((size.max(REGION_ALIGN), name)),
-                        None => return Err(SlotError::GroupTooLarge(name)),
-                    }
+                // Only a toolchain conflict can displace a previous slot.
+                // An overlap with a pinned pack remains an error, even if both occur.
+                let end = slot.base + slot.size;
+                if !libraries.overlaps(slot.base, end)
+                    || pinned_ranges
+                        .range(..end)
+                        .next_back()
+                        .is_some_and(|(_, hi)| *hi > slot.base)
+                {
+                    return Err(SlotError::BadSlot(name));
                 }
             }
+            let size = span
+                .checked_mul(2)
+                .and_then(u64::checked_next_power_of_two)
+                .filter(|size| *size <= POOL_END - POOL_START)
+                .ok_or_else(|| SlotError::GroupTooLarge(name.clone()))?;
+            pending.push((size.max(REGION_ALIGN), name));
         }
         // Large blocks first avoids fragmentation; names break ties.
         pending.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -197,7 +228,7 @@ impl SlotTable {
     /// Parses [`SlotTable::to_text`] output, rejecting any non-canonical or overlapping table.
     pub fn from_text(text: &str) -> Result<SlotTable, SlotError> {
         let mut slots = BTreeMap::new();
-        let mut free = Buddy::new();
+        let mut free = Buddy::excluding(&LibraryReservations::default());
         for (index, line) in text.lines().enumerate() {
             let line_error = SlotError::BadTable { line: index + 1 };
             if index == 0 {

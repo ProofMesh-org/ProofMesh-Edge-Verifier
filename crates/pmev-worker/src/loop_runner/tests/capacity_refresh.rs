@@ -10,6 +10,7 @@ enum Case {
     Challenge,
     Drain,
     TrustRoot,
+    Profile,
     Lost,
 }
 
@@ -37,6 +38,11 @@ fn drain_or_stale_trust_root_on_refresh_keeps_claims_closed() {
 #[test]
 fn lost_refresh_observes_backoff_and_needs_a_successful_positive_report() {
     exercise(Case::Lost);
+}
+
+#[test]
+fn a_request_for_the_profile_does_not_acknowledge_a_free_slot() {
+    exercise(Case::Profile);
 }
 
 fn exercise(case: Case) {
@@ -82,7 +88,8 @@ fn exercise(case: Case) {
         let (_stop, _busy, _ready) = (Done(&stop), Done(&busy), Done(&ready));
         wait_until("first execution", WAIT, || engine.executed() == 1);
         center.with(|s| {
-            assert_eq!(s.reports, [None]);
+            assert!(matches!(s.reports.as_slice(), [None, Some(_)]));
+            assert_eq!(s.capacity_at_claim[0], Some(("ok".into(), 1)));
             s.heartbeat_secs = 15;
             s.hold_heartbeat = hold_busy.then(|| Arc::clone(&busy));
             if case == Case::Challenge {
@@ -93,13 +100,14 @@ fn exercise(case: Case) {
                 });
             }
         });
-        center.wait("negotiated busy heartbeat", |s| s.reports.len() >= 2);
+        center.wait("negotiated busy heartbeat", |s| s.reports.len() >= 3);
         center.with(|s| {
-            let report = s.reports[1].as_ref().unwrap();
+            let report = s.reports[2].as_ref().unwrap();
             assert_eq!(report.capacity_reason, "slots_busy");
             assert_eq!((report.active_slots, report.available_slots), (1, 0));
             s.hold_heartbeat = Some(Arc::clone(&ready));
-            if blocked.is_some() {
+            if blocked.is_some() || case == Case::Profile {
+                s.need_profile = case == Case::Profile;
                 s.heartbeat_secs = 1;
                 s.drain = case == Case::Drain;
                 s.min_trust_root_version = (case == Case::TrustRoot).then_some(2);
@@ -113,7 +121,7 @@ fn exercise(case: Case) {
             busy.store(true, Ordering::SeqCst);
         }
         wait_until("refresh before the next 15s heartbeat", WAIT, || {
-            center.with(|s| s.reports.len() >= 3 || s.claims.len() >= 2)
+            center.with(|s| s.reports.len() >= 4 || s.claims.len() >= 2)
         });
         thread::sleep(4 * TICK);
         center.with(|s| {
@@ -124,15 +132,16 @@ fn exercise(case: Case) {
                 s.capacity_at_claim,
                 s.claims.iter().map(|r| r.wait_secs).collect::<Vec<_>>()
             );
-            let report = s.reports[2].as_ref().unwrap();
+            let report = s.reports[3].as_ref().unwrap();
             assert_eq!(report.capacity_reason, "ok");
             assert_eq!((report.active_slots, report.available_slots), (0, 1));
             assert_eq!(
-                s.heartbeats[2].custody_response.is_some(),
+                s.heartbeats[3].custody_response.is_some(),
                 case == Case::Challenge
             );
-            // 第三次回包已生成。第四次允许解除排空或旧根要求。
+            // 刷新回包已生成。下一次允许解除排空或旧根要求。
             s.drain = false;
+            s.need_profile = false;
             s.min_trust_root_version = None;
             if case == Case::Lost {
                 s.lost_replies.insert(PATH_HEARTBEAT, 1);
@@ -142,12 +151,12 @@ fn exercise(case: Case) {
         ready.store(true, Ordering::SeqCst);
         if let Some(reason) = blocked {
             center.wait("zero capacity after rejected refresh", |s| {
-                s.reports.len() >= 4
+                s.reports.len() >= 5
             });
             assert!(released.elapsed() >= Duration::from_millis(500));
             center.with(|s| {
                 assert_eq!(s.claims.len(), 1);
-                let report = s.reports[3].as_ref().unwrap();
+                let report = s.reports[4].as_ref().unwrap();
                 assert_eq!(report.capacity_reason, reason);
                 assert_eq!(report.available_slots, 0);
             });
@@ -158,7 +167,13 @@ fn exercise(case: Case) {
         center.with(|s| {
             assert_eq!(s.capacity_at_claim[1], Some(("ok".into(), 1)));
             assert!((21..=25).contains(&s.claims[1].wait_secs));
-            assert_eq!(s.reports.len(), if blocked.is_some() { 5 } else { 3 });
+            if case == Case::Profile {
+                assert_eq!(s.reports.len(), 5);
+                assert!(s.heartbeats[3].profile.is_none());
+                assert!(s.heartbeats[4].profile.is_some());
+            } else {
+                assert_eq!(s.reports.len(), if blocked.is_some() { 6 } else { 4 });
+            }
             assert_eq!(s.peak_claims, 1);
         });
     });

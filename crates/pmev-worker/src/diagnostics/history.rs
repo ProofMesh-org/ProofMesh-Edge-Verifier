@@ -112,7 +112,7 @@ fn trust_consistency(record: &Value) -> Option<bool> {
     }
 }
 
-pub(super) fn describe(bytes: &[u8], now_ms: u64, files_found: bool) -> String {
+pub(super) fn describe(bytes: &[u8], now_ms: u64, files_found: bool, allow_wait: bool) -> String {
     let Ok(record) = read_record(bytes) else {
         return "记录无效，无法确认当时的接单情况。请核对账号和程序版本。".into();
     };
@@ -197,7 +197,7 @@ pub(super) fn describe(bytes: &[u8], now_ms: u64, files_found: bool) -> String {
     let advice = explain(
         checked,
         drain == Some(true),
-        files_found && ability == Ability::Full && used == Some(0),
+        allow_wait && files_found && ability == Ability::Full && used == Some(0),
     );
     // write_status 在收到心跳回复后重新采样，空位可能尚未上报，不能推断领单已恢复。
     let occupied = used.map_or_else(|| "占用未知".into(), |n| format!("占用 {n} 项"));
@@ -215,6 +215,7 @@ pub(super) fn describe(bytes: &[u8], now_ms: u64, files_found: bool) -> String {
     ];
     if !conflict && complete && age.is_some() && reason != "heartbeat_failed" {
         lines.push("这份记录表明程序曾收到中心回复。".into());
+        lines.push("心跳和本机能力无法确认考核进度、草稿或正式接单资格。".into());
     }
     if !conflict && ability == Ability::Draft {
         lines.push("如需正式验证，请核对证明导出工具和运行账号对工具目录的访问权限。".into());
@@ -240,7 +241,7 @@ mod tests {
     }
 
     fn report(record: &Value) -> String {
-        describe(record.to_string().as_bytes(), 101_000, true)
+        describe(record.to_string().as_bytes(), 101_000, true, true)
     }
 
     #[test]
@@ -251,12 +252,24 @@ mod tests {
             (160_001, "较早记录", false),
             (99_999, "时间未知", false),
         ] {
-            let s = describe(text.as_bytes(), now, true);
+            let s = describe(text.as_bytes(), now, true, true);
             assert!(s.contains(label));
             assert_eq!(s.contains("当时有接单余量"), recent);
             assert_eq!(s.contains("等候"), recent);
         }
-        assert!(!describe(text.as_bytes(), 101_000, false).contains("等候"));
+        assert!(!describe(text.as_bytes(), 101_000, false, true).contains("等候"));
+    }
+
+    #[test]
+    fn failed_isolation_check_only_suppresses_waiting_advice() {
+        let text = sample().to_string();
+        for files_found in [true, false] {
+            let s = describe(text.as_bytes(), 101_000, files_found, false);
+            assert!(!s.contains("等候"));
+            assert_eq!(s.contains("核对下方配置和工具文件"), !files_found);
+            assert!(s.contains("当时有接单余量") && s.contains("可接 2 项"));
+            assert!(s.contains("草稿和正式") && s.contains("曾收到中心回复"));
+        }
     }
 
     #[test]
@@ -358,7 +371,7 @@ mod tests {
             b"[]",
             b"\xff",
         ] {
-            let s = describe(bad, 1, true);
+            let s = describe(bad, 1, true, true);
             assert!(s.contains("记录无效") && !s.contains("private"));
         }
         let mut v = sample();

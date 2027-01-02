@@ -9,7 +9,8 @@ use super::{
 use crate::convert::{after, check, int, small, uint};
 use crate::db::{Durability, Store, WriterCtx};
 use crate::error::{Result, StoreError};
-use pmev_contract::edge_v2::SubmitDisposition;
+use pmev_contract::edge_v2::{LeaseRef, SubmitDisposition};
+use pmev_contract::metrics::StatusMetrics;
 use pmev_contract::pm_v1::{is_valid_sha256_hex, FailureClass, Outcome};
 use pmev_contract::tier::MemoryTier;
 use rusqlite::{params, Connection};
@@ -85,7 +86,37 @@ fn check_report(report: &WorkerReport) -> Result<()> {
     }
 }
 
+impl Held {
+    fn recorded_reply(&self, digest: &str) -> Result<SubmitReply> {
+        let Some((stored, reply)) = &self.submission else {
+            return Err(StoreError::StaleLease("no recorded result"));
+        };
+        if stored != digest {
+            return Err(StoreError::StaleLease("a different result was submitted"));
+        }
+        let outcome = serde_json::from_str(reply)
+            .map_err(|_| StoreError::BadRecord("stored reply is invalid".into()))?;
+        Ok(SubmitReply {
+            outcome,
+            replayed: true,
+        })
+    }
+}
+
 impl Store {
+    /// Repeat an already recorded answer. Never accept a new report on the
+    /// replay path, even if a renewal or clock adjustment makes a lease live.
+    pub fn replay_submission(
+        &self,
+        lease: &LeaseRef,
+        worker_id: &str,
+        digest: &str,
+    ) -> Result<SubmitReply> {
+        check_lease(lease, worker_id)?;
+        check(is_valid_sha256_hex(digest), "invalid submission digest")?;
+        self.read(|conn| Held::fenced(conn, lease, worker_id)?.recorded_reply(digest))
+    }
+
     /// Record what a worker reports for a started lease and move the job on. The same
     /// report sent again, even after the lease ended, gets the same answer; another
     /// report for the same lease is a `StaleLease`.
@@ -103,6 +134,18 @@ impl Store {
         confirm_failure_at_center: bool,
         now_ms: u64,
     ) -> Result<SubmitReply> {
+        self.submit_with_metrics(submission, confirm_failure_at_center, now_ms, None)
+    }
+
+    /// Store the first accepted report's telemetry in the same transaction.
+    /// Replay ignores it, as do older readers of the tagged SubmitOutcome.
+    pub fn submit_with_metrics(
+        &self,
+        submission: Submission,
+        confirm_failure_at_center: bool,
+        now_ms: u64,
+        metrics: Option<StatusMetrics>,
+    ) -> Result<SubmitReply> {
         check_lease(&submission.lease, &submission.worker_id)?;
         check(
             is_valid_sha256_hex(&submission.digest),
@@ -112,21 +155,14 @@ impl Store {
         let now = int(now_ms)?;
         self.write(Durability::Full, move |conn, ctx| {
             let mut held = Held::fenced(conn, &submission.lease, &submission.worker_id)?;
-            if let Some((digest, reply)) = &held.submission {
-                if *digest != submission.digest {
-                    return Err(StoreError::StaleLease("a different result was submitted"));
-                }
-                let outcome = serde_json::from_str(reply)
-                    .map_err(|_| StoreError::BadRecord("stored reply is invalid".into()))?;
-                return Ok(SubmitReply {
-                    outcome,
-                    replayed: true,
-                });
+            if held.submission.is_some() {
+                return held.recorded_reply(&submission.digest);
             }
             held.running(now)?;
             if held.lease_state != LeaseState::Started {
                 return Err(StoreError::NotStarted);
             }
+            crate::formal_repo::check_current(conn, &held, now)?;
             if confirm_failure_at_center
                 && !held.canary
                 && !held.is_draft()
@@ -150,8 +186,18 @@ impl Store {
                     )?;
                 }
             }
-            let reply = serde_json::to_string(&outcome)
-                .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
+            #[derive(serde::Serialize)]
+            struct StoredReply<'a> {
+                #[serde(flatten)]
+                outcome: &'a SubmitOutcome,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                metrics: Option<StatusMetrics>,
+            }
+            let reply = serde_json::to_string(&StoredReply {
+                outcome: &outcome,
+                metrics,
+            })
+            .map_err(|_| StoreError::Invalid("reply is not serializable"))?;
             conn.prepare_cached(
                 "UPDATE job_leases SET submission_sha256 = ?2, submission_reply = ?3
                  WHERE lease_id = ?1",
@@ -172,6 +218,29 @@ pub(super) fn apply_report(
     report: &WorkerReport,
     now: i64,
 ) -> Result<SubmitOutcome> {
+    if held.is_formal() && crate::formal_repo::is_pilot(conn, held.job_id)? {
+        // A restricted worker never gets a vote, even on a retry or when
+        // confirmations == 1. Only its certificate can advance to review.
+        // An independent center run needs no additional edge votes.
+        match (held.trusted, report) {
+            (true, WorkerReport::Failed { detail, .. }) => {
+                let reported = Reported {
+                    outcome: Some(Outcome::Failed),
+                    failure_class: Some(FailureClass::ProofRejected),
+                    detail: Some(detail),
+                };
+                return conclude(conn, ctx, held, &reported, now);
+            }
+            (false, WorkerReport::Failed { detail, .. })
+            | (false, WorkerReport::OomExceededTier { detail, .. }) => {
+                return retry_at_center(conn, held, Some(detail), now);
+            }
+            (false, WorkerReport::InfraFault { detail, .. }) => {
+                return retry_at_center(conn, held, detail.as_deref(), now);
+            }
+            _ => {}
+        }
+    }
     match report {
         WorkerReport::Failed {
             detail,
@@ -183,8 +252,14 @@ pub(super) fn apply_report(
                 detail: Some(detail),
             };
             if held.canary && *confirmations > 1 {
-                conclude(conn, ctx, held, &reported, now)?;
-                return Ok(SubmitOutcome::AwaitingConfirmation);
+                let result = conclude(conn, ctx, held, &reported, now)?;
+                // Internal judging is pending in both cases. Match the response
+                // of a regular job in the same capability.
+                return Ok(if held.is_draft() {
+                    result
+                } else {
+                    SubmitOutcome::AwaitingConfirmation
+                });
             }
             let others: i64 = conn
                 .prepare_cached(
@@ -396,4 +471,32 @@ pub(super) fn apply_report(
             Ok(SubmitOutcome::VerifyingCentral)
         }
     }
+}
+
+/// Keep a diagnostic without recording a failed vote, blaming the reporter,
+/// or letting its resource estimates alter the center's execution budget.
+pub(super) fn retry_at_center(
+    conn: &Connection,
+    held: &Held,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<SubmitOutcome> {
+    let reason = Reported {
+        detail,
+        ..Reported::default()
+    };
+    release_lease(
+        conn,
+        held,
+        LeaseState::Submitted,
+        Bar::Member(super::NEVER),
+        &reason,
+        now,
+    )?;
+    conn.prepare_cached(
+        "UPDATE jobs SET center_only = 1, priority = MAX(priority, ?2) WHERE job_id = ?1",
+    )?
+    .execute(params![held.job_id, PRIORITY_TRUSTED_CONFIRM])?;
+    requeue(conn, held, Charge::GiveBack, RequeueOrder::Preserve, now)?;
+    Ok(SubmitOutcome::AwaitingConfirmation)
 }

@@ -1,5 +1,7 @@
 // ---------------------------------------------------------------- 依赖包
 
+mod phase2_rollback;
+
 #[test]
 fn prewarm_retries_when_unpack_workspace_recovers() {
     let bench = Bench::new();

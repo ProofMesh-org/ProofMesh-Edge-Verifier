@@ -67,6 +67,7 @@ pub struct CentralKernels {
 }
 
 struct Attached {
+    reviewer: Arc<FinalReviewer>,
     // Dropped first, because its threads use the pools.
     service: ReviewService,
     sieve: Option<Arc<KernelPool>>,
@@ -83,6 +84,7 @@ impl Attached {
     }
 }
 
+#[derive(Clone)]
 struct Work {
     lane_id: String,
     environment: String,
@@ -107,6 +109,8 @@ struct State {
     /// By request ID, all that a result tells about its job. An equal ID of another lane
     /// has to wait.
     reviewing: HashMap<String, Work>,
+    /// Already checked. A Host outage must not occupy review slots.
+    deferred: HashMap<String, (Work, Review)>,
     /// Results the store has not taken yet, with the number of tries.
     results: Vec<(Review, u32)>,
     /// Leases to leave alone for now.
@@ -128,6 +132,8 @@ pub struct CentralReview {
     wake: Arc<Notify>,
     inbox: Arc<Inbox>,
     center: OnceLock<Center>,
+    callback: OnceLock<crate::config::CallbackConfig>,
+    decisions_healthy: std::sync::atomic::AtomicBool,
     status_waiters: OnceLock<Arc<StatusWaiters>>,
     /// `None` once closed.
     attached: Mutex<Option<BTreeMap<String, Attached>>>,
@@ -135,6 +141,58 @@ pub struct CentralReview {
 }
 
 impl FinalReview for CentralReview {
+    fn decisions_healthy(&self) -> bool {
+        self.decisions_healthy
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_decisions_healthy(&self, healthy: bool) {
+        self.decisions_healthy
+            .store(healthy, std::sync::atomic::Ordering::Release);
+    }
+
+    fn formal_ready(&self, environment_id: &str) -> bool {
+        self.callback.get().is_some()
+            && self.lanes.values().any(|lane| {
+                lane.environment == environment_id && lane.canonical_worker.is_some() && lane.pilot
+            })
+            && lock(&self.attached)
+                .as_ref()
+                .and_then(|all| all.get(environment_id))
+                .is_some_and(Attached::ready)
+    }
+
+    fn review_probe(
+        &self,
+        payload: pmev_contract::pm_v1::LeanPayload,
+        worker_id: String,
+        sha256: String,
+        size: u64,
+    ) -> Option<bool> {
+        if !pmev_contract::pm_v1::is_valid_sha256_hex(&sha256) || size == 0 {
+            return None;
+        }
+        // Release the pool registry before running the statement compiler
+        // and the configured replay kernels on this blocking judge thread.
+        let reviewer = {
+            let attached = lock(&self.attached);
+            let kernels = attached.as_ref()?.get(&payload.request.environment_id)?;
+            kernels.ready().then(|| kernels.reviewer.clone())?
+        };
+        let path = self.certificates.join(&sha256);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() != size {
+            return None;
+        }
+        let result = reviewer.review(&pmev_arbiter::final_review::ReviewJob {
+            payload,
+            worker_id,
+            kproof_path: path,
+            kproof_sha256: sha256,
+        });
+        (result.passed() || result.certificate_is_invalid()).then(|| result.passed())
+    }
+
     fn notify(&self) {
         self.inbox.news.notify_one();
     }
@@ -190,6 +248,8 @@ impl CentralReview {
             wake: setup.wake,
             inbox: Arc::default(),
             center: OnceLock::new(),
+            callback: OnceLock::new(),
+            decisions_healthy: std::sync::atomic::AtomicBool::new(false),
             status_waiters: OnceLock::new(),
             attached: Mutex::new(Some(BTreeMap::new())),
             state: Mutex::default(),
@@ -199,6 +259,10 @@ impl CentralReview {
     /// Attach targeted `/v1/status` long-poll wakeups for settled formal jobs.
     pub fn attach_status_waiters(&self, waiters: Arc<StatusWaiters>) {
         let _ = self.status_waiters.set(waiters);
+    }
+
+    pub(crate) fn attach_formal_callback(&self, callback: crate::config::CallbackConfig) {
+        let _ = self.callback.set(callback);
     }
 
     /// Start to review the certificates of an environment.
@@ -212,12 +276,17 @@ impl CentralReview {
         }
         let threads = kernels.threads.max(1);
         let inbox = self.inbox.clone();
-        let service =
-            ReviewService::start(kernels.reviewer, threads, threads, move |_, review| {
+        let service = ReviewService::start(
+            kernels.reviewer.clone(),
+            threads,
+            threads,
+            move |_, review| {
                 lock(&inbox.results).push(review);
                 inbox.news.notify_one();
-            })?;
+            },
+        )?;
         let entry = Attached {
+            reviewer: kernels.reviewer,
             service,
             sieve: kernels.sieve,
             official: kernels.official,

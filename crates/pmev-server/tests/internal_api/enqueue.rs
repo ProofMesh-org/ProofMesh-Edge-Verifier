@@ -132,3 +132,49 @@ fn requests_round_trip_through_the_contract() {
     let request: Request = serde_json::from_value(payload("req-1")["request"].clone()).unwrap();
     assert!(request.validate().is_ok());
 }
+
+#[tokio::test]
+async fn standalone_signature_limits_survive_enqueue_storage_and_guard() {
+    use pmev_arbiter::guard_v2::{guard, GuardInput};
+
+    for (lane, capability) in [("L1", "lean4:l1"), ("L1_GLUE", "lean4:l1-glue")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = vars(dir.path());
+        env.insert("PM_VERIFY_CAPABILITY".into(), capability.into());
+        let running = Running::start(config(&env)).await;
+        let host = Host::new(running.address(lane), SUBMIT);
+        for (id, bytes, multi, accepted) in [
+            ("above-16", 16 * 1024 + 1, false, true),
+            ("issue-128", 40 * 1024, false, true),
+            ("at-64", 64 * 1024, false, true),
+            ("above-64", 64 * 1024 + 1, false, false),
+            ("multi-at-16", 16 * 1024, true, true),
+            ("multi-above-16", 16 * 1024 + 1, true, false),
+        ] {
+            let pad = " ".repeat(bytes - "theorem goal : (True)".len());
+            let mut signatures = vec![format!("theorem goal : ({pad}True)")];
+            if multi {
+                signatures.push("theorem other : True".into());
+            }
+            let source = signatures.join(" := trivial\n") + " := trivial\n";
+            let mut body = payload_for(id, capability, "env-v1", &source);
+            body["signatures"] = json!(signatures);
+            let reply = host.enqueue(&body).await;
+            if !accepted {
+                assert_eq!(reply, (400, error("invalid_request")), "{lane} {id}");
+                assert_eq!(host.status(id).await.0, 404);
+                continue;
+            }
+            assert_eq!(reply.0, 200, "{lane} {id}");
+            assert_eq!(reply.1["status"], "enqueued");
+            assert_eq!(host.enqueue(&body).await.1["status"], "replayed");
+            let stored = running.store().load_payload(lane, id).unwrap();
+            assert_eq!(stored.signatures, signatures);
+            let guarded = guard(&GuardInput::from_payload(&stored)).unwrap();
+            let frozen = guarded.frozen_statement().unwrap();
+            assert_eq!(frozen.targets.len(), signatures.len());
+            assert!(frozen.source.contains(&format!("({pad}True)")));
+        }
+        running.stop().await;
+    }
+}

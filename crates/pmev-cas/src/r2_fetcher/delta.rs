@@ -247,7 +247,7 @@ impl HttpFetcher {
         self.check_cancel()?;
         let raw = Unpacker::from_root_with_limits(target.lcas_root, None, self.limits)?
             .extract_group(group.files, &verified)?;
-        let pins = self.publish_group(store, group, raw)?;
+        let pins = self.publish_group(&mut store.writer(), group, raw)?;
         if let Some(cold) = store.cold() {
             let _ = cold.put(
                 crate::cold_tier::key(target, false, group.files),

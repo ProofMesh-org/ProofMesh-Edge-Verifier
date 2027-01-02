@@ -16,6 +16,10 @@ p2p = ["dep:iroh", "dep:tokio"]
 name = "pmev-pack"
 required-features = ["publisher"]
 
+[[bin]]
+name = "pmev-delta-audit"
+required-features = ["publisher"]
+
 [dependencies]
 pmev-contract.workspace = true
 blake3 = "1.8"

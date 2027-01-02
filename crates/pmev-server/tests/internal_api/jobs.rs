@@ -1,5 +1,5 @@
-/// Settle a job as rejected, with a receipt from the signer of the lane.
-fn reject(config: &ServerConfig, store: &Store, lane: &str, job: &ClaimedJob, detail: &str) {
+/// Settle as rejected with a lane receipt and return the recorded completion time.
+fn reject(config: &ServerConfig, store: &Store, lane: &str, job: &ClaimedJob, detail: &str) -> u64 {
     let report = WorkerReport::Failed {
         detail: detail.into(),
         confirmations: 1,
@@ -22,14 +22,16 @@ fn reject(config: &ServerConfig, store: &Store, lane: &str, job: &ClaimedJob, de
         .unwrap()
         .issue(&receipt)
         .unwrap();
+    let settled_at = now_ms();
     store
         .complete(
             &job.lease.lease_ref(),
             &job.lease.worker_id,
             Verdict::Signed(signed),
-            now_ms(),
+            settled_at,
         )
         .unwrap();
+    settled_at
 }
 
 #[tokio::test]
@@ -89,7 +91,7 @@ async fn settled_jobs_are_forgotten_only_after_the_retention_period() {
     }
     register(running.store(), "edge-1");
     let job = run_job(running.store(), "L1", "lean4:l1", "edge-1");
-    reject(&config, running.store(), "L1", &job, "no");
+    let settled_at = reject(&config, running.store(), "L1", &job, "no");
     let receipts = || {
         std::fs::read_dir(dir.path().join("lanes/L1/signed_receipts"))
             .unwrap()
@@ -106,6 +108,16 @@ async fn settled_jobs_are_forgotten_only_after_the_retention_period() {
     assert_eq!(receipts(), kept);
     running.stop().await;
 
+    // The startup sweep compares wall timestamps strictly. After a clock
+    // step backwards the monotonic sleep above need not make the job old
+    // enough. Establish that precondition before the single pruning restart.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while now_ms() <= settled_at {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("wall clock did not pass the job completion time");
     config.retention = Some(Duration::ZERO);
     let running = Running::start(config).await;
     let started = Instant::now();

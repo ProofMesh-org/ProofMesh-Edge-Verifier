@@ -4,6 +4,7 @@ mod host_stats;
 mod registration;
 mod trust;
 
+pub(crate) use host_stats::capacity_workers;
 pub(crate) use trust::{check_order, quarantine};
 
 use crate::{
@@ -68,12 +69,19 @@ pub struct HostStats {
     /// Complete online-worker load used to aggregate leased capacity before
     /// the bounded worker-detail sample is truncated.
     pub capacity_workers: Vec<HostCapacityWorker>,
+    /// Grants verified in this read snapshot, keyed by the same worker ID.
+    /// Reporting only. Every live admission still rechecks its own grant.
+    pub eligible_formal: std::collections::HashMap<String, crate::FormalPermit>,
+    /// In the same read snapshot as the leases, so conversion is counted once.
+    pub reservations: crate::admission::Reservations,
 }
 
 /// Only the owner lane reports the worker's identity and global load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorker {
     pub record: WorkerRecord,
+    /// Effective member restriction, even for offline workers without an offer.
+    pub draft_blocked: bool,
     /// All active leases, including canary and DAG work that stays out of the
     /// public busy-slot total but still consumes a node slot.
     pub active_lease_count: u64,
@@ -84,6 +92,17 @@ pub struct HostWorker {
 pub struct HostCapacityWorker {
     pub worker_id: String,
     pub member_id: String,
+    pub trust_state: TrustState,
+    pub custody_failed: u32,
+    pub spot_audit_failed: u32,
+    pub draft_progress: crate::DraftProgress,
+    pub pending_draft_probe: bool,
+    /// At least one pending certificate or recent negative event. The
+    /// server must apply the actual member limits, including donor caps.
+    pub check_formal_limits: bool,
+    pub memory_tier: MemoryTier,
+    pub total_ram_mb: u32,
+    pub sandbox_cap_ram_mb: u32,
     pub cpu_logical_cores: u16,
     pub active_lease_count: u64,
     pub active_jobs: u64,

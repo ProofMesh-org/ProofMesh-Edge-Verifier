@@ -10,8 +10,14 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 mod capacity_refresh;
+mod chunk_sessions;
 mod http;
+#[cfg(windows)]
+pub(crate) mod order_math;
+#[cfg(windows)]
+mod orders;
 mod r2;
+mod startup;
 
 use http::{header, read_request, serve};
 
@@ -30,6 +36,7 @@ pub(crate) struct Inner {
     match_offers: Option<NodeProfile>,
     pub heartbeats: Vec<HeartbeatRequest>,
     advertise_capacity: bool,
+    need_profile: bool,
     heartbeat_secs: u16,
     hold_heartbeat: Option<Arc<AtomicBool>>,
     reports: Vec<Option<CapacityReport>>,
@@ -42,9 +49,16 @@ pub(crate) struct Inner {
     /// 记下开工之后、答复之前等待的时间。
     pub start_delay: Duration,
     pub renews: Vec<ExecutionPhase>,
+    /// Optional simulation of the center's one attachment per worker limit.
+    upload_probe: Option<UploadProbe>,
+    busy_submits: usize,
+    submit_attempts: Vec<(String, Instant, Vec<u8>)>,
     pub declines: Vec<DeclineReason>,
+    /// 解码后即记录，包含拒绝和重试。
+    submitted_leases: Vec<LeaseRef>,
     /// 原始请求体与解出的元数据。
     pub submissions: Vec<(Vec<u8>, SubmitResultRequest)>,
+    pub compile_headers: Vec<String>,
     /// 断网：不答复就关闭连接，也不处理请求。
     pub offline: bool,
     pub refused_connections: usize,
@@ -60,8 +74,22 @@ pub(crate) struct Inner {
     pub lease_ms: u64,
     pub poll_ms: u64,
     /// 收到的凭证块，以及每次分块请求带的序号。
-    pub chunks: HashMap<u32, Vec<u8>>,
+    pub chunks: HashMap<String, HashMap<u32, Vec<u8>>>,
     pub chunk_requests: Vec<Option<u32>>,
+    /// 包括探测和发生冲突或被拒绝的请求。
+    chunk_leases: Vec<LeaseRef>,
+    chunk_owner: Option<String>,
+    chunk_conflicts: usize,
+    advertise_queued: bool,
+    queued_reports: Vec<(LeaseRef, KproofReport)>,
+    queued_refusal: Option<EdgeErrorCode>,
+    hold_queued_reply: Option<Arc<AtomicBool>>,
+    cancel_queued: bool,
+    hold_first_chunk: Option<Arc<AtomicBool>>,
+    hold_chunk_submit: Option<Arc<AtomicBool>>,
+    /// 分块提交已受理、通道已释放，只扣住回包。
+    hold_chunk_reply: Option<Arc<AtomicBool>>,
+    chunk_finalizing: bool,
     /// 收下块却当作没收到。
     pub drop_chunks: bool,
     /// 声称收齐，提交时却丢了第 0 块，发生这么多次。
@@ -76,9 +104,10 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    fn missing(&self, report: &KproofReport) -> Vec<u32> {
+    fn missing(&self, lease: &str, report: &KproofReport) -> Vec<u32> {
+        let chunks = self.chunks.get(lease);
         (0..report.chunk_count())
-            .filter(|index| !self.chunks.contains_key(index))
+            .filter(|index| !chunks.is_some_and(|parts| parts.contains_key(index)))
             .collect()
     }
 }
@@ -212,6 +241,14 @@ pub(crate) fn job(number: u64) -> ClaimAssignment {
             frozen_type_check_snippet: None,
         },
     }
+}
+
+fn upload_job(number: u64) -> ClaimAssignment {
+    let mut formal = job(number);
+    formal.execution_spec.capability = "lean4:l1".into();
+    formal.execution_spec.delivery_mode = DeliveryMode::KproofUploadUnder16Mb;
+    formal.target_payload.target_constants = vec!["t".into()];
+    formal
 }
 
 // ---------------------------------------------------------------- 替身
@@ -357,6 +394,16 @@ pub(crate) fn drive<E: JobEngine>(
     settings: Settings,
     body: impl FnOnce(&AtomicBool),
 ) {
+    drive_with_client(center, engine, host, settings, |shutdown, _| body(shutdown));
+}
+
+fn drive_with_client<E: JobEngine>(
+    center: &Center,
+    engine: &E,
+    host: &FakeHost,
+    settings: Settings,
+    body: impl FnOnce(&AtomicBool, &EdgeClient),
+) {
     let shutdown = AtomicBool::new(false);
     let runner = Runner::new(
         center.client(),
@@ -369,7 +416,7 @@ pub(crate) fn drive<E: JobEngine>(
     thread::scope(|scope| {
         scope.spawn(|| runner.run());
         let _stop = Done(&shutdown);
-        body(&shutdown);
+        body(&shutdown, &runner.client);
     });
 }
 

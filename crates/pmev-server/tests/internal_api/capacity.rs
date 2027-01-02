@@ -256,6 +256,10 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     );
     let expired = read_stats(&host).await;
     assert_eq!(expired["available_slots"], 0);
+    assert_eq!(expired["total_slots"], 0);
+    assert_eq!(expired["trusted_workers"], 0);
+    assert_eq!(expired["draft_workers"], 0);
+    assert_eq!(expired["workers"][0]["participant_shared_drafts"], false);
     assert_eq!(expired["available_trusted_slots"], 0);
     assert_eq!(expired["available_draft_slots"], 0);
     assert_eq!(expired["capacity_partial"], true);
@@ -275,6 +279,8 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     capacity_reports.set_center_draining("capacity-worker", true);
     let center_draining = read_stats(&host).await;
     assert_eq!(center_draining["available_slots"], 0);
+    assert_eq!(center_draining["trusted_workers"], 0);
+    assert_eq!(center_draining["draft_workers"], 0);
     assert_eq!(center_draining["workers"][0]["capacity_reason"], "draining");
     capacity_reports.set_center_draining("capacity-worker", false);
     assert_capacity(&read_stats(&host).await, 0, 4, 4, 4);
@@ -283,7 +289,9 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
     // available slots, and restoring the same report restores exactly the
     // original four-slot total.
     for reason in ["paused", "draining", "insufficient_memory"] {
-        let mut blocked = small_capacity_report(4, 4, 0, 0, reason);
+        // Even a contradictory nonzero free count must not override the
+        // worker's admission block.
+        let mut blocked = small_capacity_report(4, 4, 0, 4, reason);
         blocked.capabilities = ["lean4:l1".to_owned(), "lean4:l1-draft".to_owned()].into();
         capacity_reports.report(
             "capacity-worker",
@@ -296,6 +304,8 @@ async fn reported_capacity_tracks_center_leases_through_stats_route() {
         assert_eq!(blocked_stats["available_slots"], 0, "{reason}");
         assert_eq!(blocked_stats["available_trusted_slots"], 0, "{reason}");
         assert_eq!(blocked_stats["available_draft_slots"], 0, "{reason}");
+        assert_eq!(blocked_stats["draft_workers"], 0, "{reason}");
+        assert_eq!(blocked_stats["trusted_workers"], 0, "{reason}");
         assert_eq!(blocked_stats["workers"][0]["capacity_reason"], reason);
         capacity_reports.report(
             "capacity-worker",
@@ -404,4 +414,129 @@ fn negotiated_capacity_expires_to_unknown() {
     reports.report("worker", report, vec!["L1".into()], true, 1_000);
     assert!(reports.get("worker", 30_999).is_some());
     assert!(reports.get("worker", 31_000).is_none());
+    assert!(reports.snapshot(30_999)["worker"].expired);
+    assert!(reports.get("worker", 30_999).is_none());
+}
+
+#[tokio::test]
+async fn stats_separate_authorized_probation_and_ignore_invalid_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&vars(dir.path()));
+    let store = Store::open(&dir.path().join("store"), StoreOptions::default()).unwrap();
+    let metrics = Arc::new(Metrics::default());
+    let reports = metrics.capacity_reports();
+    for id in ["candidate", "legacy", "quarantined", "established"] {
+        register(&store, id);
+        if id != "candidate" {
+            store
+                .update_trust(id, |trust| trust.state = TrustState::Active)
+                .unwrap();
+        }
+        if id != "legacy" {
+            let mut report = small_capacity_report(2, 2, 0, 2, "ok");
+            report.capabilities.insert("lean4:l1-draft".into());
+            reports.report(
+                id,
+                report,
+                vec!["L1".into(), "L1_MATHLIB".into()],
+                true,
+                now_ms(),
+            );
+        }
+    }
+    store
+        .quarantine_worker(
+            pmev_store::QuarantineOrder {
+                worker_id: "quarantined".into(),
+                reason: "test".into(),
+                canary_kind: None,
+                sample_request_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+    let lane = LaneState::new(
+        config.lanes.iter().find(|l| l.id == "L1").unwrap(),
+        store.clone(),
+        StoreGates::default(),
+        config.limits.body_timeout,
+        metrics.clone(),
+        Arc::new(Notify::new()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = Host::new(listener.local_addr().unwrap(), SUBMIT);
+    let task = tokio::spawn(async move {
+        axum::serve(listener, internal_router(lane)).await.unwrap();
+    });
+    let stats = read_stats(&host).await;
+    assert_eq!(stats["capacity_partial"], true);
+    assert_eq!(stats["quarantined_workers"], 1);
+    assert_eq!(stats["probation_workers"], 1);
+    assert_eq!(stats["trusted_workers"], 1);
+    assert_eq!(stats["draft_workers"], 1);
+    assert_eq!(stats["available_probation_slots"], 2);
+    assert_eq!(stats["available_trusted_slots"], 2);
+    assert_eq!(stats["available_draft_slots"], 2);
+    assert_eq!(stats["available_slots"], 4);
+    assert_eq!(stats["total_slots"], 4);
+    let row = |id: &str| {
+        stats["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["worker_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(row("legacy")["capacity_reason"], "unreported");
+    assert!(row("legacy").get("available_slots").is_none());
+    assert_eq!(row("quarantined")["capacity_reason"], "quarantined");
+    assert_eq!(row("quarantined")["available_slots"], 0);
+    assert_eq!(row("candidate")["trusted"], true);
+    assert_eq!(row("candidate")["formal_qualified"], false);
+    assert_eq!(row("candidate")["formal_probation"], true);
+    assert_eq!(row("candidate")["available_trusted_slots"], 0);
+    assert_eq!(row("candidate")["available_probation_slots"], 2);
+    metrics.formal_limit(
+        pmev_server::metrics::FormalLimit::Faults,
+        "member-candidate",
+        true,
+    );
+    let limited = read_stats(&host).await;
+    assert_eq!(limited["probation_workers"], 0);
+    assert_eq!(limited["available_probation_slots"], 0);
+    assert_eq!(limited["available_slots"], 2);
+    assert_eq!(limited["available_draft_slots"], 2);
+
+    // After a restart metrics have no record of the cap. The existing
+    // pending certificates must still prevent a fresh formal offer.
+    for i in 0..4 {
+        store
+            .enqueue(
+                NewJob {
+                    lane_id: "L1".into(),
+                    payload: serde_json::from_value(payload(&format!("pending-{i}"))).unwrap(),
+                    request_envelope: None,
+                    schedule: JobSchedule::default(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+        let job = run_job(&store, "L1", "lean4:l1", "established");
+        submit(
+            &store,
+            &job,
+            WorkerReport::KproofUploaded {
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+            },
+        );
+    }
+    assert_eq!(store.pending_certificates("member-established").unwrap(), 4);
+    assert!(!metrics.formal_limited("member-established"));
+    let pending = read_stats(&host).await;
+    assert_eq!(pending["trusted_workers"], 0);
+    assert_eq!(pending["available_trusted_slots"], 0);
+    assert_eq!(pending["available_draft_slots"], 2);
+    assert_eq!(pending["available_slots"], 2);
+    task.abort();
 }

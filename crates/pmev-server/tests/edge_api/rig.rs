@@ -60,6 +60,15 @@ async fn rig_with(hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig
 
 /// On a state directory that may have been used before.
 async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut EdgeConfig)) -> Rig {
+    rig_with_store(dir, hooks, change, |_| {}).await
+}
+
+async fn rig_with_store(
+    dir: Arc<TempDir>,
+    hooks: EdgeHooks,
+    change: impl FnOnce(&mut EdgeConfig),
+    configure: impl FnOnce(&mut StoreOptions),
+) -> Rig {
     let mut tasks = JoinSet::new();
     let (stop, shutdown) = watch::channel(false);
     let members = Arc::new(Members::default());
@@ -93,6 +102,11 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
         extension_packs: vec![],
     };
     let mut edge = EdgeConfig {
+        formal_compute: false,
+        formal_reviewer_worker: None,
+        formal_callback: None,
+        draft_probation: false,
+        draft_probation_percent: 100,
         r2: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         environments: BTreeMap::from([(ENVIRONMENT.to_owned(), environment)]),
@@ -117,11 +131,12 @@ async fn rig_in(dir: Arc<TempDir>, hooks: EdgeHooks, change: impl FnOnce(&mut Ed
     change(&mut edge);
     let lanes = config(&vars(dir.path())).lanes;
     // Members that faulted on a job get it back soon.
-    let options = StoreOptions {
+    let mut options = StoreOptions {
         retry_backoff_ms: 500,
         max_transient_failures: 2,
         ..StoreOptions::default()
     };
+    configure(&mut options);
     let store = Store::open(&dir.path().join("store"), options).unwrap();
     let wake = Arc::new(Notify::new());
     let limits = edge.connection_limits();
@@ -177,9 +192,14 @@ impl Rig {
             while let Some(task) = self.tasks.join_next().await {
                 task.unwrap();
             }
+            // The canary loops can exit on shutdown while a blocking round
+            // still owns the desk and its Store. Drain it before the first reopen.
+            while Arc::get_mut(&mut self.canaries).is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
         .await
-        .expect("edge listener or background task did not stop");
+        .expect("edge listener, background task or canary round did not stop");
     }
 
     fn enqueue(&self, id: &str) {

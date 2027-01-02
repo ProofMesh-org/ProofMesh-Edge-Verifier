@@ -92,6 +92,11 @@ fn delayed_delta_misses_share_one_deadline_across_groups_and_packs() {
     .unwrap();
     let (_dir, cache) = store();
     let trust = fixture.trust();
+    // The simulated lease covers both installs, not building and signing
+    // test data. Both transfers still share the same preparation deadline.
+    let overlay = structured_fixture(PackCompression::OleanzS11, 2400);
+    let (other, second) = pack_server(&overlay);
+    let name = &overlay.pack.manifest.modules[0].name;
     let start = Instant::now();
     let pass = http.for_preparation(cancel.clone());
     std::thread::scope(|scope| {
@@ -114,11 +119,8 @@ fn delayed_delta_misses_share_one_deadline_across_groups_and_packs() {
         assert_eq!(updates.count(), 3);
         assert_eq!(origin.ranges().len(), 1);
         // A second pack on a source clone must not reset the deadline.
-        let overlay = structured_fixture(PackCompression::OleanzS11, 2400);
-        let (other, pack) = pack_server(&overlay);
-        let name = &overlay.pack.manifest.modules[0].name;
         pass.clone()
-            .install_pack(&pack, &manifest.toolchain, &[name], &trust, &cache)
+            .install_pack(&second, &manifest.toolchain, &[name], &trust, &cache)
             .unwrap();
         assert_eq!(other.ranges().len(), 1);
         assert_eq!(updates.count(), 3);

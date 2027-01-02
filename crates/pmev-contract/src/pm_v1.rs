@@ -11,7 +11,7 @@ mod status;
 mod validation;
 
 pub use lean::{needs_mathlib, plan_file_name, LeanPayload, LeanPlan};
-pub use receipt::{FailureClass, Outcome, Receipt, SignedReceipt};
+pub use receipt::{decision_detail, FailureClass, Outcome, Receipt, SignedReceipt};
 pub use request::{ExecutionLease, Request};
 pub use status::{
     DraftResult, EnqueueAck, EnqueueStatus, InternalJobState, JobState, StatusRequest, StatusView,
@@ -47,14 +47,16 @@ pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const LARGE_SINGLE_FILE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const LARGE_SINGLE_FILE_MIN_MEMORY_MB: u32 = 16 * 1024;
 pub const MAX_SIGNATURES: usize = 128;
+/// Per declaration, except for a single standalone formal L1 signature.
 pub const MAX_SIGNATURE_BYTES: usize = 16_384;
+pub const MAX_STANDALONE_L1_SIGNATURE_BYTES: usize = 64 * 1024;
 pub const MAX_ALLOWED_IMPORTS: usize = 256;
 /// Limit of a same-host plan file, including its final newline.
 pub const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
 pub const DRAFT_CAPABILITY: &str = "lean4:l1-draft";
 
 /// Canonical capability matrix aligned with `ProofMesh-Bench-Lean4` and
-/// `ProofMesh-Bench-725`.
+/// `ProofMesh-Bench-LAMPAS`.
 pub const PARITY_CAPABILITIES: [&str; 7] = [
     "lean4:l1",
     "lean4:l1-glue",
@@ -64,6 +66,22 @@ pub const PARITY_CAPABILITIES: [&str; 7] = [
     "lean4:certificate",
     "lab725:holdout-check",
 ];
+
+/// A standalone L1 glue signature can bind all child propositions and the parent.
+/// Count UTF-8 bytes, keeping the 128 × 16 KiB budget for multi-declaration jobs.
+pub fn valid_signature_sizes(
+    signatures: &[String],
+    capability: &str,
+    target_module: Option<&str>,
+) -> bool {
+    let standalone_l1 = is_formal_l1(capability) && target_module.is_none();
+    let max_bytes = if standalone_l1 && signatures.len() == 1 {
+        MAX_STANDALONE_L1_SIGNATURE_BYTES
+    } else {
+        MAX_SIGNATURE_BYTES
+    };
+    signatures.len() <= MAX_SIGNATURES && signatures.iter().all(|sig| sig.len() <= max_bytes)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError {

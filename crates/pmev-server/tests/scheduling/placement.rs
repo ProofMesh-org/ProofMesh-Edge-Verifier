@@ -91,16 +91,25 @@ async fn nobody_verifies_a_job_of_their_own() {
 #[tokio::test(flavor = "multi_thread")]
 async fn jobs_nobody_can_run_starve_no_others() {
     let rig = rig().await;
-    // Older, more urgent, and more than one plan reads.
-    for i in 0..1_500 {
+    // Older, more urgent, and more than one plan reads. Derive every timestamp
+    // from one sample so a wall-clock adjustment cannot reorder the test jobs.
+    const BIG_JOBS: u64 = 1_500;
+    let first = now_ms().saturating_sub(BIG_JOBS);
+    for i in 0..BIG_JOBS {
         let schedule = JobSchedule {
             min_memory_tier: T4,
             priority: 100,
             ..JobSchedule::default()
         };
-        rig.enqueue(&format!("big-{i}"), "member-submitter", schedule);
+        rig.enqueue_at(&format!("big-{i}"), "member-submitter", schedule, first + i);
     }
-    rig.leaf("small");
+    rig.enqueue_at(
+        "small",
+        "member-submitter",
+        JobSchedule::default(),
+        first + BIG_JOBS,
+    );
+    rig.wake.notify_waiters();
     let node = rig.node("node", T1).await;
     assert_eq!(node.takes(15).await.as_deref(), Some("small"));
     let large = rig.node("large", T4).await;

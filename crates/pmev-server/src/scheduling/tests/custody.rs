@@ -15,7 +15,8 @@ fn points_distinguishes_missing_baselines_from_cold_and_failed_custody() {
     assert!(rig.heartbeat(&warm, pending()).need_baseline);
     assert!(rig.heartbeat(&unknown, pending()).need_baseline);
     assert!(!rig.holds(&cold, &[]).need_baseline);
-    rig.scheduler.note_sweep_failure(&failed.worker_id, rig.now());
+    rig.scheduler
+        .note_sweep_failure(&failed.worker_id, rig.now());
 
     rig.wait(15_000);
     // Recreate the scheduler with empty in-memory digests and the same store.
@@ -109,6 +110,8 @@ fn fixed_dispatch_trace_is_unchanged_with_active_or_exhausted_custody() {
                 let advice = rig.holds(n, &[digest_key(&[1; 32])]);
                 assert_eq!(advice.custody_challenge.is_some(), exhausted == Some(false));
                 Demand {
+                    restricted: None,
+                    pilot_reviewer: None,
                     worker_id: n.worker_id.clone(),
                     trusted: false,
                     filters: vec![n.filter()],

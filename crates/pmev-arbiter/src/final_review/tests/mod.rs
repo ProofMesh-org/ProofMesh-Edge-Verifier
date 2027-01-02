@@ -1,3 +1,4 @@
+mod home_orders;
 mod mathlib;
 mod real_kernels;
 
@@ -20,6 +21,7 @@ use crate::test_support::{eventually, limits, sign_tree, FakeKernel, TOOLCHAIN};
 include!("fixtures.rs");
 include!("verdicts.rs");
 include!("statements.rs");
+include!("restricted.rs");
 include!("samples.rs");
 include!("service.rs");
 include!("kernel_modes.rs");

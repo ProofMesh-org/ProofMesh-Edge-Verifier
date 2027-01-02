@@ -9,6 +9,114 @@ use pmev_scheduler::chbl_router::{JobDemand, Offer};
 use pmev_store::{StoreError, WaitingCursor, WaitingJob};
 use std::collections::{HashMap, HashSet};
 
+/// Durable reservations are distinct from the scheduler's in-memory
+/// backfill deadlines. Apply both before planning, then recheck on write.
+pub(super) struct Eligibility<'a> {
+    public: HashSet<i64>,
+    reviewable: HashSet<i64>,
+    reserved: HashMap<i64, String>,
+    slots: HashMap<String, u32>,
+    offers: HashMap<&'a str, &'a Seeker<'a>>,
+    now: u64,
+}
+
+impl<'a> Eligibility<'a> {
+    fn read(
+        scheduler: &Scheduler,
+        seekers: &'a [Seeker<'a>],
+        found: &[(&str, WaitingJob)],
+        now: u64,
+    ) -> Result<Self, StoreError> {
+        let ids = found
+            .iter()
+            .filter(|(lane, job)| *lane == "L1" && job.capability == "lean4:l1")
+            .map(|(_, job)| job.cursor.job_id)
+            .collect::<Vec<_>>();
+        let public = scheduler.store.public_l1_jobs(&ids)?;
+        let reviewer = seekers.iter().find_map(|s| s.demand.reviewer_id());
+        let reviewable = found
+            .iter()
+            .filter(|(_, job)| {
+                public.contains(&job.cursor.job_id)
+                    && scheduler.reviewer_ready(reviewer, job.est_peak_ram_mb)
+            })
+            .map(|(_, job)| job.cursor.job_id)
+            .collect();
+        let reserved = scheduler.store.reservations(now)?;
+        let mut slots = HashMap::new();
+        for worker in reserved.values() {
+            *slots.entry(worker.clone()).or_default() += 1;
+        }
+        let offers = seekers
+            .iter()
+            .map(|s| (s.demand.worker_id.as_str(), s))
+            .collect();
+        Ok(Self {
+            public,
+            reviewable,
+            reserved,
+            slots,
+            offers,
+            now,
+        })
+    }
+
+    pub(super) fn reserved(&self, job: &WaitingJob) -> bool {
+        self.reserved.contains_key(&job.cursor.job_id)
+    }
+
+    pub(super) fn allows(&self, worker: &str, lane: &str, job: &WaitingJob) -> bool {
+        let Some(seeker) = self.offers.get(worker) else {
+            return false;
+        };
+        let id = job.cursor.job_id;
+        if let Some(owner) = self.reserved.get(&id) {
+            if owner != worker {
+                return false;
+            }
+        } else if self
+            .slots
+            .get(worker)
+            .is_some_and(|&reserved| reserved >= seeker.slots.saturating_sub(seeker.active_leases))
+        {
+            return false;
+        }
+        if job.capability == DRAFT_CAPABILITY {
+            return true;
+        }
+        let public = self.public.contains(&id);
+        let Some(permit) = &seeker.demand.restricted else {
+            // Displacing a job for an audit does not immediately send
+            // it to the reviewer. The writer also checks audit status
+            // and durable reservations before a fallback can commit.
+            return !public
+                || (self.reviewable.contains(&id)
+                    && seeker.demand.trusted
+                    && seeker.demand.pilot_reviewer.as_ref().is_some_and(|r| {
+                        r.worker_id == worker
+                            && (job.trusted_only
+                                || r.stopped
+                                || self.now.saturating_sub(job.created_at_ms)
+                                    >= pmev_store::PILOT_FALLBACK_MS)
+                    }));
+        };
+        public
+            && self.reviewable.contains(&id)
+            && lane == "L1"
+            && job.capability == "lean4:l1"
+            && job.min_tier == MemoryTier::T1_16G
+            && !job.trusted_only
+            && !seeker.demand.trusted
+            && permit.worker_id == worker
+            && permit.expires_at_ms > self.now
+            && job.environment_id == permit.environment_id
+            && job
+                .submitter_member_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&permit.member_id))
+    }
+}
+
 /// Waiting jobs read per lane and step of a plan.
 const PAGE: u32 = 256;
 /// Steps of one plan. The first reads the head of the queue, the others go on where the
@@ -102,6 +210,14 @@ impl State {
 }
 
 impl Scheduler {
+    pub(crate) fn reviewer_ready(&self, reviewer: Option<&str>, required_mb: u32) -> bool {
+        reviewer.is_some_and(|worker| {
+            self.metrics
+                .capacity_reports()
+                .reviewer_ready(worker, (self.clock)(), required_mb)
+        })
+    }
+
     /// Only a committed named claim consumes share, never a speculative pick.
     pub(crate) fn dispatched(&self, pick: &Pick, job: &pmev_store::JobRecord) {
         if pick.backfill_until_ms.is_some() {
@@ -151,6 +267,20 @@ impl Scheduler {
         };
         let environment_bit = |id: &str| bit(environments.iter().position(|e| *e == id));
 
+        // A poll can outlive a sibling's judgement. Remove stale draft
+        // offers before making reservations, retaining unrelated skills.
+        let candidates: Vec<_> = seekers
+            .iter()
+            .filter(|s| {
+                s.demand.restricted.is_some()
+                    || s.demand
+                        .filters
+                        .iter()
+                        .any(|f| f.capabilities.iter().any(|c| c == DRAFT_CAPABILITY))
+            })
+            .map(|s| s.demand.worker_id.as_str())
+            .collect();
+        let blocked = self.store.draft_blocked_workers(&candidates)?;
         let mut unknown = Vec::new();
         {
             let state = self.state();
@@ -189,6 +319,11 @@ impl Scheduler {
                         offer.environments |= environment_bit(id);
                     }
                     for capability in &filter.capabilities {
+                        if (capability == DRAFT_CAPABILITY || seeker.demand.restricted.is_some())
+                            && blocked.contains(id)
+                        {
+                            continue;
+                        }
                         offer.classes |= class_bit(&filter.lane_id, capability);
                     }
                 }
@@ -270,8 +405,12 @@ impl Scheduler {
             }
         }
         if found.is_empty() {
+            // Even an empty scan has checked the reserved heads explicitly.
+            // A withdrawn job must not block the next assessment forever.
+            self.state().policy.clear_heads(seekers);
             return Ok(Vec::new());
         }
+        let eligibility = Eligibility::read(self, seekers, &found, now_ms)?;
         let active = self.store.active_allocations(now_ms)?;
         let mut state = self.state();
         let demands = found
@@ -282,7 +421,8 @@ impl Scheduler {
                 ..state.demand(self, lane, job, now_ms)
             })
             .collect();
-        let (picks, reservations) = state.place(seekers, &found, demands, active, now_ms);
+        let (picks, reservations) =
+            state.place(seekers, &found, demands, active, now_ms, &eligibility);
         self.metrics
             .scheduler_backfill_reservations
             .add(reservations);

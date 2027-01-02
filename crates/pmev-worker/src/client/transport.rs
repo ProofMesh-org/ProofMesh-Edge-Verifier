@@ -107,6 +107,12 @@ impl EdgeClient {
             self.accepts_kproof_z2.store(negotiated, Ordering::Relaxed);
         }
         if path == PATH_HEARTBEAT {
+            let queued = status == 200
+                && response
+                    .headers()
+                    .get(HEADER_ACCEPT_QUEUED_KPROOF)
+                    .is_some_and(|v| v == ACCEPT_QUEUED_KPROOF_VALUE);
+            self.accepts_queued_kproof.store(queued, Ordering::Relaxed);
             let negotiated = response
                 .headers()
                 .get(HEADER_ACCEPT_CAPACITY_REPORT)
@@ -117,11 +123,19 @@ impl EdgeClient {
         }
         let server_ms = date_ms(response.headers());
         let retry_after = retry_after(response.headers());
-        let encoding = response
-            .headers()
-            .get(header::CONTENT_ENCODING)
+        let encodings = response.headers().get_all(header::CONTENT_ENCODING);
+        let mut values = encodings.iter();
+        let first = values.next();
+        let encoding = first
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_ascii_lowercase());
+        // A 413 can turn into a resource report. Require an unambiguous encoding.
+        if status == 413
+            && first.is_some()
+            && (values.next().is_some() || encoding.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(refusal(status, &[], retry_after));
+        }
         let is_zstd = match encoding.as_deref() {
             None | Some("") | Some("identity") => false,
             Some("zstd") => true,
@@ -214,25 +228,37 @@ pub(super) fn decode<M: EdgeMessage>(reply: &Reply) -> Result<M, CallError> {
     })
 }
 
+fn error_code(body: &[u8]) -> Option<EdgeErrorCode> {
+    // Both identity and zstd read one extra byte. Never parse a truncated prefix.
+    if body.len() as u64 > MAX_ERROR_BODY {
+        return None;
+    }
+    let code = serde_json::from_slice::<EdgeErrorBody>(body).ok()?.error;
+    if code == EdgeErrorCode::PayloadTooLarge {
+        // Serde also accepts a positional struct array and an externally tagged
+        // unit variant. Only an object with a string error can trigger a fault.
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        value.get("error")?.as_str()?;
+    }
+    Some(code)
+}
+
 /// 错误码与状态码必须相符，否则可能是中间代理的页面，不能据此丢弃任务。
 pub(super) fn refusal(status: u16, body: &[u8], retry_after: Option<Duration>) -> CallError {
     use EdgeErrorCode::*;
-    let code = serde_json::from_slice::<EdgeErrorBody>(body)
-        .ok()
-        .map(|body| body.error)
-        .filter(|code| {
-            let expected = match code {
-                InvalidRequest => 400,
-                Unauthorized => 401,
-                WorkerQuarantined => 403,
-                StaleLease | NotStarted | AlreadyStarted | IncompleteUpload => 409,
-                PayloadTooLarge => 413,
-                UnsupportedVersion => 426,
-                ServerBusy => 503,
-                InternalError => 500,
-            };
-            status == expected
-        });
+    let code = error_code(body).filter(|code| {
+        let expected = match code {
+            InvalidRequest => 400,
+            Unauthorized => 401,
+            WorkerQuarantined => 403,
+            StaleLease | NotStarted | AlreadyStarted | IncompleteUpload => 409,
+            PayloadTooLarge => 413,
+            UnsupportedVersion => 426,
+            ServerBusy => 503,
+            InternalError => 500,
+        };
+        status == expected
+    });
     match code {
         Some(ServerBusy | InternalError) | None
             if matches!(status, 408 | 425 | 429 | 500..=599) =>

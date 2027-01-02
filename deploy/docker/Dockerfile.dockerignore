@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!xtask/
+!preload/
+!deploy/
+deploy/**
+!deploy/docker/
+deploy/docker/**
+!deploy/docker/entry.sh
+!deploy/docker/install-lean.sh

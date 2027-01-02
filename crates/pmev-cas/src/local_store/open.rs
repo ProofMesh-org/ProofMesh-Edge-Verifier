@@ -1,6 +1,18 @@
 use super::filesystem::hash_file;
 use super::*;
 
+pub(super) struct StoreLock {
+    file: File,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file
+        // description. Closing our descriptor alone would leave flock held.
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
 impl LocalStore {
     /// 打开或创建 CAS。同一目录同时只能由一个 `LocalStore`（及其克隆）使用。
     ///
@@ -35,11 +47,11 @@ impl LocalStore {
             .truncate(false)
             .write(true)
             .open(root.join(".lock"))?;
-        match fs4::FileExt::try_lock(&lock) {
-            Ok(()) => {}
+        let lock = match fs4::FileExt::try_lock(&lock) {
+            Ok(()) => StoreLock { file: lock },
             Err(fs4::TryLockError::WouldBlock) => return Err(StoreError::Locked),
             Err(fs4::TryLockError::Error(error)) => return Err(error.into()),
-        }
+        };
         ensure_dir(&root.join(TMP_DIR))?;
         ensure_dir(&root.join(PARTIAL_DIR))?;
         ensure_dir(&root.join(MANIFEST_DIR))?;
@@ -134,4 +146,32 @@ fn scan_objects(root: &Path) -> Result<Vec<(Hash, FileStamp, SystemTime)>, Store
         }
     }
     Ok(found)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inherited_fd_does_not_block_reopen_after_last_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = LocalStore::open_two_tier(root, 1024, 1024).unwrap();
+    // Like fork before exec, dup keeps the same open file description alive.
+    let inherited = store.0._lock.file.try_clone().unwrap();
+    let hash = blake3::hash(b"held");
+    let pin = store.put_bytes(hash, b"held").unwrap();
+    drop(store);
+    assert!(matches!(
+        LocalStore::open(root, 1024),
+        Err(StoreError::Locked)
+    ));
+
+    drop(pin);
+    let reopened = LocalStore::open(root, 1024).unwrap();
+    assert!(reopened.get_verified(&hash).unwrap().is_some());
+    drop(inherited);
+    assert!(matches!(
+        LocalStore::open_two_tier(root, 1024, 1024),
+        Err(StoreError::Locked)
+    ));
+    drop(reopened);
+    LocalStore::open_two_tier(root, 1024, 1024).unwrap();
 }

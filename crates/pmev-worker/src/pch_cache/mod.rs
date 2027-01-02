@@ -26,7 +26,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use pmev_cas::Hash;
 use pmev_sandbox::limits::{GIB, MIB};
@@ -216,14 +216,46 @@ struct CachedEntry {
     last_used: u64,
 }
 
+struct HeaderHistory {
+    /// None 表示已确认固定地址冲突，在本条记录被淘汰前跳过构建。
+    hits: Option<u32>,
+    last_used: u64,
+    /// 即使快照已被挤出，也能核对迟到的报告。弱引用不延迟磁盘文件清理。
+    latest: Weak<SnapHandle>,
+    failed: bool,
+}
+
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<Hash, CachedEntry>,
     total_bytes: u64,
     tick: u64,
     in_flight: HashSet<Hash>,
-    /// `(hit_count, last_tick)`，严格受 `max_tracked_headers` 上限约束。
-    seen_hits: HashMap<Hash, (u32, u64)>,
+    seen_hits: HashMap<Hash, HeaderHistory>,
+}
+
+impl CacheState {
+    /// 命中计数和冲突记录共用同一个有界 LRU。
+    fn track_header(&mut self, key: Hash, capacity: usize) -> &mut HeaderHistory {
+        if !self.seen_hits.contains_key(&key) && self.seen_hits.len() >= capacity {
+            if let Some(oldest_key) = self
+                .seen_hits
+                .iter()
+                .min_by_key(|(_, header)| header.last_used)
+                .map(|(k, _)| *k)
+            {
+                self.seen_hits.remove(&oldest_key);
+            }
+        }
+        let header = self.seen_hits.entry(key).or_insert_with(|| HeaderHistory {
+            hits: Some(0),
+            last_used: self.tick,
+            latest: Weak::new(),
+            failed: false,
+        });
+        header.last_used = self.tick;
+        header
+    }
 }
 
 /// 进程内线程安全的本地只读 PCH 快照缓存。
@@ -302,25 +334,13 @@ impl PchCache {
                 }
             }
 
-            // 有界热度计数：防止唯一头长尾流量撑爆内存。
-            if !state.seen_hits.contains_key(&key)
-                && state.seen_hits.len() >= self.max_tracked_headers
-            {
-                if let Some(oldest_key) = state
-                    .seen_hits
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(k, _)| *k)
-                {
-                    state.seen_hits.remove(&oldest_key);
-                }
-            }
-            let counter = state.seen_hits.entry(key).or_insert((0, now));
-            counter.0 = counter.0.saturating_add(1);
-            counter.1 = now;
-            let hits = counter.0;
+            let header = state.track_header(key, self.max_tracked_headers);
+            let Some(hits) = &mut header.hits else {
+                return PchPlan::Skip;
+            };
+            *hits = hits.saturating_add(1);
 
-            if hits >= self.min_hits_to_build && state.in_flight.insert(key) {
+            if *hits >= self.min_hits_to_build && state.in_flight.insert(key) {
                 PchPlan::Build(BuildGuard {
                     cache: self,
                     key,
@@ -334,18 +354,44 @@ impl PchCache {
         plan
     }
 
-    /// 毒化并摘除指定键对应的快照条目（在锁外释放句柄，触发 Drop-only 删除）。
-    pub fn poison(&self, key: &Hash) {
+    /// 只摘除报错的那一代快照。固定依赖地址不会因重建而改变，避免隔次重建再失败。
+    pub fn poison(&self, snap: &Arc<SnapHandle>, report: &ExecReport) {
+        let key = snap.key();
+        let conflict = snap.has_address_conflict(report);
         let dropped = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.seen_hits.remove(key);
-            state.entries.remove(key).map(|removed| {
+            // 同代普通异常只能清零一次，随后仍可由精确诊断升级为地址冲突。
+            // 热度记录也已淘汰时无法证明代次，保守忽略迟报。
+            let latest = match state.entries.get(&key) {
+                Some(entry) => Arc::ptr_eq(&entry.handle, snap),
+                None => state.seen_hits.get(&key).is_some_and(|header| {
+                    (conflict || !header.failed) && header.latest.ptr_eq(&Arc::downgrade(snap))
+                }),
+            };
+            if !latest || state.in_flight.contains(&key) {
+                return;
+            }
+            state.tick = state.tick.saturating_add(1);
+            let header = state.track_header(key, self.max_tracked_headers);
+            header.hits = (!conflict).then_some(0);
+            header.failed = true;
+            header.latest = if conflict {
+                Weak::new()
+            } else {
+                Arc::downgrade(snap)
+            };
+            state.entries.remove(&key).map(|removed| {
                 state.total_bytes = state.total_bytes.saturating_sub(removed.handle.bytes);
                 removed.handle.mark_evicted();
                 removed.handle
             })
         };
         drop(dropped);
+        if conflict {
+            crate::log!(
+                "PCH dependency base addresses overlap, skipping rebuild for this cache key"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -366,6 +412,10 @@ impl PchCache {
             state.in_flight.remove(&key);
             state.tick = state.tick.saturating_add(1);
             let now = state.tick;
+            if let Some(header) = state.seen_hits.get_mut(&key) {
+                header.latest = Arc::downgrade(&handle);
+                header.failed = false;
+            }
 
             if let Some(prev) = state.entries.remove(&key) {
                 state.total_bytes = state.total_bytes.saturating_sub(prev.handle.bytes);

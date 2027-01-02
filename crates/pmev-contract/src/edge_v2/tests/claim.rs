@@ -70,6 +70,12 @@ fn target_constants_follow_the_capability() {
         assert!(with(capability, &["goal"], None));
         assert!(!with(capability, &[], Some("A.B")));
     }
+    let long = "x".repeat(64 * 1024);
+    assert!(with("lean4:l1-glue", &[&long], None));
+    assert!(!with("lean4:l1", &[&long, "other"], None));
+    assert!(!with("lean4:l1", &[&long], Some("A.B")));
+    assert!(!with(DRAFT_CAPABILITY, &[&long], None));
+    assert!(!with("lean4:l1", &[&format!("{long}x")], None));
     assert!(with(DRAFT_CAPABILITY, &[], None));
     assert!(with(DRAFT_CAPABILITY, &["goal"], None));
     assert!(with(MODULE_BUILD_CAPABILITY, &[], Some("A.B")));

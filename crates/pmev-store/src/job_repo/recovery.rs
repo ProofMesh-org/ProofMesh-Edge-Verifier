@@ -40,20 +40,40 @@ impl Store {
                 }
             };
             if held.lease_state == LeaseState::Declined {
-                return Ok(answer(held.transient_failures));
+                // Later leases can reset the job counter or end the job, and
+                // the isolation threshold itself may change after a restart.
+                let detail: Option<String> = conn
+                    .prepare_cached("SELECT reported_detail FROM job_leases WHERE lease_id = ?1")?
+                    .query_row([&lease.lease_id], |row| row.get(0))?;
+                return match detail.as_deref() {
+                    Some("center_postponed_isolated") => Ok(Postponed::Isolated),
+                    Some(value) => value
+                        .strip_prefix("center_postponed_")
+                        .and_then(|n| n.parse().ok())
+                        .map(|count| Postponed::Again { count })
+                        .ok_or_else(|| StoreError::BadRecord("invalid postponement".into())),
+                    // Legacy leases did not persist a per-lease answer.
+                    None => Ok(answer(held.transient_failures)),
+                };
             }
             held.running(now)?;
             if held.lease_state != LeaseState::Claimed {
                 return Err(StoreError::AlreadyStarted);
             }
-            let none = Reported::default();
-            held.mark_given_back(conn)?;
-            release_lease(conn, &held, LeaseState::Declined, Bar::Nobody, &none, now)?;
             let count = held.transient_failures.saturating_add(1);
             let isolated = answer(count) == Postponed::Isolated;
-            if isolated && held.canary {
-                end_canary(conn, held.job_id, now)?;
+            let detail = if isolated {
+                "center_postponed_isolated".to_owned()
             } else {
+                format!("center_postponed_{count}")
+            };
+            let reason = Reported {
+                detail: Some(&detail),
+                ..Reported::default()
+            };
+            held.mark_given_back(conn)?;
+            release_lease(conn, &held, LeaseState::Declined, Bar::Nobody, &reason, now)?;
+            if !isolated || !held.canary {
                 requeue(conn, &held, Charge::Keep, RequeueOrder::Preserve, now)?;
             }
             conn.prepare_cached(
@@ -66,6 +86,10 @@ impl Store {
                 hold_until,
                 isolated && !held.canary
             ])?;
+            if isolated && held.canary {
+                // A terminal job is immutable. Persist the count first.
+                end_canary(conn, held.job_id, now)?;
+            }
             Ok(answer(count))
         })
     }
@@ -167,15 +191,41 @@ impl Store {
             let mut held = Held::fenced(conn, &lease, &worker_id)?;
             if outcome == Outcome::InfraFault && held.lease_state == LeaseState::Submitted {
                 Held::with_certificate(conn, &lease, &worker_id)?;
+                if crate::formal_repo::frozen(conn, &held)? {
+                    return Err(StoreError::VerdictNotPermitted("formal decision pending"));
+                }
             } else {
                 held.running(now)?;
             }
             if held.canary && outcome != Outcome::InfraFault {
                 return Err(StoreError::VerdictNotPermitted("job is a canary"));
             }
+            if held.canary {
+                // A sample withdrawn by the center carries neither evidence
+                // nor a receipt. A worker that already started is blameless too.
+                if held.lease_state == LeaseState::Claimed {
+                    held.mark_given_back(conn)?;
+                }
+                release_lease(
+                    conn,
+                    &held,
+                    LeaseState::Revoked,
+                    Bar::Nobody,
+                    &Reported::default(),
+                    now,
+                )?;
+                end_canary(conn, held.job_id, now)?;
+                return Ok(SubmitOutcome::DraftCompleted);
+            }
             if held.lease_state == LeaseState::Claimed {
                 // A receipt needs an attempt number of at least one.
                 charge_start(conn, ctx, &mut held, NEVER, now)?;
+            }
+            if outcome == Outcome::Failed
+                && !held.trusted
+                && crate::formal_repo::is_pilot(conn, held.job_id)?
+            {
+                return super::submit::retry_at_center(conn, &held, Some(&detail), now);
             }
             let reported = Reported {
                 outcome: Some(outcome),

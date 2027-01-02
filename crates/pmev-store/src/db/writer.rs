@@ -330,7 +330,7 @@ impl WriterLoop {
             .ok_or_else(|| StoreError::DatabaseCorrupt("lease numbers exhausted".into()))?;
         self.set_durability(Durability::Full)?;
         self.conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'lease_seq_reserved'",
+            "UPDATE meta SET value = ?1 WHERE key IN ('lease_seq_reserved', 'resource_writer')",
             [raised],
         )?;
         self.ctx.lease_seq_reserved = raised.unsigned_abs();

@@ -112,6 +112,14 @@ pub struct StatusView {
     pub signed: Option<SignedReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_result: Option<DraftResult>,
+    /// Optional advisory data, outside the signed receipt. Keep decoding old
+    /// verifier replies independently of their own metrics formats.
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::metrics::serialize_metrics"
+    )]
+    pub metrics: Option<crate::metrics::StatusMetrics>,
 }
 
 impl StatusView {
@@ -123,6 +131,7 @@ impl StatusView {
             attempts,
             signed: None,
             draft_result: None,
+            metrics: None,
         }
     }
 
@@ -133,6 +142,7 @@ impl StatusView {
             attempts,
             signed: None,
             draft_result: Some(result),
+            metrics: None,
         }
     }
 
@@ -142,6 +152,7 @@ impl StatusView {
             state: JobState::Completed,
             attempts,
             signed: Some(signed),
+            metrics: None,
             draft_result: None,
         }
     }
@@ -180,6 +191,11 @@ impl StatusView {
         self.validate()?;
         let bytes = serde_json::to_vec(self)
             .map_err(|_| ProtocolError::new("status is not serializable"))?;
+        if bytes.len() >= MAX_RESPONSE_BYTES && self.metrics.is_some() {
+            let mut required = self.clone();
+            required.metrics = None;
+            return required.encode();
+        }
         if bytes.len() >= MAX_RESPONSE_BYTES {
             return Err(ProtocolError::new("status exceeds the response limit"));
         }
