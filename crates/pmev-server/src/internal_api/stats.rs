@@ -19,12 +19,15 @@ mod pool;
 pub(super) use pool::admission_offer;
 
 #[cfg(test)]
+mod encoding_tests;
+#[cfg(test)]
 mod tests;
 
 const LISTED_WINDOW_MS: u64 = 86_400_000;
 const MAX_LISTED_WORKERS: u32 = 2_000;
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct WorkerRow {
     worker_id: String,
     member_id: String,
@@ -77,6 +80,7 @@ struct WorkerRow {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct StatsAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pool_id: Option<String>,
@@ -118,6 +122,7 @@ struct StatsAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_details_truncation_reason: Option<&'static str>,
     lanes: Vec<LaneSummary>,
+    // Keep the array last so encode_stats can reuse its encoded prefix.
     workers: Vec<WorkerRow>,
 }
 
@@ -565,22 +570,52 @@ fn worker_row(
     }
 }
 
-/// The Host refuses answers over the limit, so worker rows are dropped from the end
-/// until the answer fits. The totals still count them.
+/// Encode the empty array with serde so all metadata, including optional
+/// fields and escaped identifiers, counts towards the exact wire budget.
+fn stats_prefix(answer: &StatsAnswer) -> Result<Vec<u8>, ApiError> {
+    let mut bytes = serde_json::to_vec(answer).map_err(|_| ApiError::INTERNAL)?;
+    if !bytes.ends_with(br#""workers":[]}"#) {
+        return Err(ApiError::INTERNAL);
+    }
+    bytes.truncate(bytes.len() - 2);
+    Ok(bytes)
+}
+
+/// Keep a stable prefix of the ordered details. Totals cover the whole pool.
 fn encode_stats(mut answer: StatsAnswer) -> Result<Vec<u8>, ApiError> {
-    loop {
-        let bytes = serde_json::to_vec(&answer).map_err(|_| ApiError::INTERNAL)?;
-        if bytes.len() < MAX_RESPONSE_BYTES {
-            return Ok(bytes);
+    const END: &[u8] = b"]}";
+    let workers = std::mem::take(&mut answer.workers);
+    let mut bytes = stats_prefix(&answer)?;
+    let start = bytes.len();
+    let mut ends = vec![start];
+    for (i, worker) in workers.iter().enumerate() {
+        if i != 0 {
+            bytes.push(b',');
         }
-        if answer.workers.is_empty() {
-            return Err(ApiError::INTERNAL);
+        serde_json::to_writer(&mut bytes, worker).map_err(|_| ApiError::INTERNAL)?;
+        // Even the first overflowing row may fit once the count shrinks.
+        ends.push(bytes.len());
+        if bytes.len() + END.len() < MAX_RESPONSE_BYTES {
+            continue;
         }
+        // Truncation changes the metadata size. Re-encode just the header,
+        // never the worker rows, and account for changes in the count width.
         answer.workers_truncated = true;
         answer.worker_details_truncated = true;
         answer.worker_details_truncation_reason = Some("byte_limit");
-        let keep = answer.workers.len() * (MAX_RESPONSE_BYTES - 1) / bytes.len();
-        answer.workers.truncate(keep.min(answer.workers.len() - 1));
-        answer.worker_details_returned = answer.workers.len() as u64;
+        for (count, end) in ends.into_iter().enumerate().rev() {
+            answer.worker_details_returned = count as u64;
+            let mut prefix = stats_prefix(&answer)?;
+            if prefix.len() + (end - start) + END.len() < MAX_RESPONSE_BYTES {
+                prefix.extend_from_slice(&bytes[start..end]);
+                prefix.extend_from_slice(END);
+                return Ok(prefix);
+            }
+        }
+        return Err(ApiError::INTERNAL);
     }
+    bytes.extend_from_slice(END);
+    (bytes.len() < MAX_RESPONSE_BYTES)
+        .then_some(bytes)
+        .ok_or(ApiError::INTERNAL)
 }
