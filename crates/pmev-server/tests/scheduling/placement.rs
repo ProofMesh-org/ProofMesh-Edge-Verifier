@@ -128,3 +128,72 @@ async fn a_node_with_another_toolchain_gets_nothing() {
     let current = rig.node("current", T1).await;
     assert_eq!(current.takes(10).await.as_deref(), Some("r1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grayscale_6_mib_single_file_skips_low_memory_workers_and_dispatches_to_16_gib_worker() {
+    let rig = rig().await;
+    let head = "theorem Demo.ok : True := trivial\n";
+    let source_6m = format!("{head}{}", " ".repeat(6 * 1024 * 1024 - head.len()));
+    let source_2m = format!("{head}{}", " ".repeat(2 * 1024 * 1024 - head.len()));
+
+    for (id, capability, source) in [
+        ("gray-6m-formal", "lean4:l1", source_6m.as_str()),
+        ("gray-6m-draft", "lean4:l1-draft", source_6m.as_str()),
+        ("ordinary-2m", "lean4:l1", source_2m.as_str()),
+    ] {
+        let mut payload = payload_for(id, capability, "env-v1", source);
+        payload["submitter_member_id"] = "member-submitter".into();
+        let job = NewJob {
+            lane_id: "L1".into(),
+            payload: serde_json::from_value(payload).unwrap(),
+            request_envelope: None,
+            schedule: JobSchedule::default(),
+        };
+        rig.store.enqueue(job, now_ms()).unwrap();
+    }
+    rig.wake.notify_waiters();
+
+    // 1) Low-memory T1 worker (8 GiB sandbox budget < 16 GiB) skips both 6 MiB jobs
+    //    and immediately claims the <= 2 MiB ordinary job.
+    let small_t1 = rig.node("small-t1", T1).await;
+    assert_eq!(small_t1.takes(5).await.as_deref(), Some("ordinary-2m"));
+    // With only the 6 MiB jobs left, the T1 worker claims nothing.
+    assert_eq!(small_t1.takes(1).await, None);
+
+    // 2) Even a T2 worker whose live available budget is only 12 GiB (12_288 MiB < 16_384 MiB)
+    //    is refused the 6 MiB job.
+    let constrained_t2 = rig.node("tight-t2", T2).await;
+    assert!(constrained_t2.offer(MemoryClass::Whole, 12_288).await.is_none());
+
+    // 3) High-memory T2/T3 workers offering >= 16 GiB (16_384 MiB) claim both 6 MiB jobs
+    //    (formal and draft) and receive valid compressed 6 MiB assignments.
+    let high_t2 = rig.node("high-t2", T2).await;
+    let (lease_formal, assignment_formal) = high_t2
+        .offer(MemoryClass::Whole, 16_384)
+        .await
+        .expect("16 GiB slot claims 6 MiB formal job");
+    assert_eq!(lease_formal.request_id, "gray-6m-formal");
+    let decoded = zstd::bulk::decompress(
+        &STANDARD
+            .decode(&assignment_formal.target_payload.assembled_lean_source_zst_b64)
+            .unwrap(),
+        pmev_contract::edge_v2::MAX_EDGE_SOURCE_BYTES,
+    )
+    .unwrap();
+    assert!(decoded.len() > 6 * 1024 * 1024);
+
+    let mut draft_req = common::claim_request(&high_t2.worker_id, "lean4:l1-draft", 5);
+    draft_req.memory_tier = T2;
+    draft_req.free_ram_mb = high_t2.ram_mb();
+    draft_req.toolchains = [TOOLCHAIN.to_owned()].into();
+    let (status, body) = high_t2.json(PATH_CLAIM, &draft_req).await;
+    assert_eq!(status, 200);
+    let draft_assignment = ClaimAssignment::decode(&body).unwrap();
+    let draft_held = rig
+        .store
+        .find_lease(&draft_assignment.lease.lease_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft_held.lease.request_id, "gray-6m-draft");
+    assert_eq!(draft_held.memory_cap_mb, 16_384);
+}

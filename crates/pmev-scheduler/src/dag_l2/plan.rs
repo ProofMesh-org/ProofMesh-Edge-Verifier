@@ -1,6 +1,7 @@
 use super::{
-    put, sha256_hex, Manifest, ManifestError, Module, Plan, Role, KERNEL_AXIOMS, MAX_EDGES,
-    MAX_MANIFEST_BYTES, MAX_MODULES, MAX_THEOREMS, MAX_TOTAL_SOURCE_BYTES, SCHEMA_VERSION,
+    put, sha256_hex, Manifest, ManifestError, Module, Plan, Role, KERNEL_AXIOMS,
+    MAX_DAG_MODULE_SOURCE_BYTES, MAX_DEFINITIONS_SOURCE_BYTES, MAX_EDGES, MAX_MANIFEST_BYTES,
+    MAX_MODULES, MAX_THEOREMS, MAX_TOTAL_SOURCE_BYTES, SCHEMA_VERSION,
 };
 use pmev_contract::{
     lane::valid_module_name,
@@ -225,21 +226,37 @@ impl Plan {
 
     /// 源码以 SHA-256 为键。每份都要被用到，且内容与键相符。
     pub fn check_sources(&self, sources: &BTreeMap<String, String>) -> Result<(), ManifestError> {
-        let total = sources
+        let unique_total = sources
             .values()
             .fold(0usize, |sum, s| sum.saturating_add(s.len()));
-        if total > MAX_TOTAL_SOURCE_BYTES {
+        if unique_total > MAX_TOTAL_SOURCE_BYTES {
             return Err(ManifestError::SourceTooLarge);
         }
         let mut used = HashSet::new();
+        let mut total_bytes = 0usize;
+        let mut definitions_bytes = 0usize;
         for module in &self.manifest.modules {
             let name = || module.module_name.clone();
             let source = sources
                 .get(&module.source_sha256)
                 .ok_or_else(|| ManifestError::MissingSource(name()))?;
-            let size = module.header().len() + source.len();
-            if source.is_empty() || size > MAX_SOURCE_BYTES || source.contains('\0') {
+            let assembled_size = module.header().len().saturating_add(source.len());
+            if source.is_empty()
+                || source.len() > MAX_DAG_MODULE_SOURCE_BYTES
+                || assembled_size > MAX_SOURCE_BYTES
+                || source.contains('\0')
+            {
                 return Err(ManifestError::SourceTooLarge);
+            }
+            total_bytes = total_bytes.saturating_add(source.len());
+            if total_bytes > MAX_TOTAL_SOURCE_BYTES {
+                return Err(ManifestError::SourceTooLarge);
+            }
+            if module.role == Role::Definitions {
+                definitions_bytes = definitions_bytes.saturating_add(source.len());
+                if definitions_bytes > MAX_DEFINITIONS_SOURCE_BYTES {
+                    return Err(ManifestError::DefinitionsBudgetExceeded);
+                }
             }
             if used.insert(&module.source_sha256) {
                 if sha256_hex(source.as_bytes()) != module.source_sha256 {

@@ -170,7 +170,7 @@ pub(super) fn check_import_header(
     }
     if source.len() > MAX_SOURCE_BYTES {
         errors.push(format!(
-            "proof file exceeds {MAX_SOURCE_BYTES} bytes (2 MiB)"
+            "proof file exceeds {MAX_SOURCE_BYTES} bytes (8 MiB)"
         ));
         return header;
     }

@@ -70,8 +70,8 @@ async fn bad_submissions_are_refused_and_not_stored() {
             "module Big.A is listed twice",
         ),
         (
-            |m, _| m["modules"] = json!(vec![m["modules"][0].clone(); 1_025]),
-            "a manifest holds 1 to 1024 modules",
+            |m, _| m["modules"] = json!(vec![m["modules"][0].clone(); 66]),
+            "a manifest holds 1 to 65 modules",
         ),
         (|m, _| m["extra"] = json!(1), "the manifest is malformed"),
         (
@@ -190,4 +190,181 @@ async fn mode_m_rejects_untrusted_commands_before_any_job_is_written() {
     assert_eq!(answer.1["detail"], "module Big.A is outside Mode-M");
     assert_eq!(rig.host.status("mode-m").await.0, 404);
     assert!(rig.store.open_dags(LANE, 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn grayscale_dag_enforces_64_modules_16_mib_definitions_2_mib_and_module_4_mib_limits() {
+    use pmev_scheduler::dag_l2::{
+        MAX_DAG_MODULE_SOURCE_BYTES, MAX_DEFINITIONS_SOURCE_BYTES, MAX_HOST_ANCHOR_HEADROOM_BYTES,
+        MAX_MODULES, MAX_TOTAL_SOURCE_BYTES, MAX_USER_MODULES, MAX_USER_TOTAL_SOURCE_BYTES,
+    };
+
+    assert_eq!(MAX_BODY_BYTES, 32 * 1024 * 1024);
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path()).await;
+
+    // 1) Definitions > 2 MiB is immediately rejected with error == "definitions_budget_exceeded".
+    let defs_head = "def Big.two : Nat := 2\n";
+    let over_defs = format!(
+        "{defs_head}{}",
+        " ".repeat(MAX_DEFINITIONS_SOURCE_BYTES + 1 - defs_head.len())
+    );
+    let (mut bad_defs_manifest, mut bad_defs_sources) = manifest();
+    bad_defs_sources[0] = over_defs;
+    bad_defs_manifest["modules"][0]["source_sha256"] = json!(sha(&bad_defs_sources[0]));
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-defs-over", &bad_defs_manifest, &bad_defs_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "definitions_budget_exceeded");
+
+    // 2) Single proof module > 4 MiB is rejected before persistence.
+    let proof_head = "theorem Big.A.main : Big.two = 2 := rfl\n";
+    let over_mod = format!(
+        "{proof_head}{}",
+        " ".repeat(MAX_DAG_MODULE_SOURCE_BYTES + 1 - proof_head.len())
+    );
+    let (mut bad_mod_manifest, mut bad_mod_sources) = manifest();
+    bad_mod_sources[1] = over_mod;
+    bad_mod_manifest["modules"][1]["source_sha256"] = json!(sha(&bad_mod_sources[1]));
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-mod-over", &bad_mod_manifest, &bad_mod_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "manifest_rejected");
+
+    // 3) 64 user modules (exact 16 MiB user sources) + 1 Host `PmSeal.Anchor` seal root module
+    //    (= 65 modules, exact 16 MiB + 64 KiB total source) is 100% admitted!
+    let mut modules = Vec::with_capacity(MAX_MODULES);
+    let mut sources = Vec::with_capacity(MAX_MODULES);
+    modules.push(json!({
+        "module_name": "Big.Defs",
+        "role": "definitions",
+        "source_sha256": sha(DEFS),
+        "imports": ["Init"],
+    }));
+    sources.push(DEFS.to_owned());
+    let remaining_user = MAX_USER_TOTAL_SOURCE_BYTES - DEFS.len();
+    let user_proof_count = MAX_USER_MODULES - 1;
+    for idx in 0..user_proof_count {
+        let target_len =
+            remaining_user / user_proof_count + usize::from(idx < remaining_user % user_proof_count);
+        let name = format!("Big.P{idx}");
+        let sig = format!("theorem {name}.main : Big.two = 2");
+        let head = format!("{sig} := rfl\n");
+        let code = format!("{head}{}", " ".repeat(target_len - head.len()));
+        let deps = if idx == 0 {
+            json!(["Big.Defs"])
+        } else {
+            json!(["Big.Defs", format!("Big.P{}", idx - 1)])
+        };
+        modules.push(json!({
+            "module_name": name,
+            "role": "proof",
+            "source_sha256": sha(&code),
+            "deps": deps,
+            "imports": ["Init"],
+            "signatures": [sig],
+        }));
+        sources.push(code);
+    }
+    assert_eq!(modules.len(), MAX_USER_MODULES);
+    assert_eq!(
+        sources.iter().map(String::len).sum::<usize>(),
+        MAX_USER_TOTAL_SOURCE_BYTES
+    );
+
+    let anchor_sig = "theorem PmSeal.Anchor.goal : Big.two = 2";
+    let anchor_head = format!(
+        "{anchor_sig} := Big.P{}.main\n",
+        user_proof_count - 1
+    );
+    let anchor_code = format!(
+        "{anchor_head}{}",
+        " ".repeat(MAX_HOST_ANCHOR_HEADROOM_BYTES - anchor_head.len())
+    );
+    modules.push(json!({
+        "module_name": "PmSeal.Anchor",
+        "role": "proof",
+        "source_sha256": sha(&anchor_code),
+        "deps": ["Big.Defs", format!("Big.P{}", user_proof_count - 1)],
+        "imports": ["Init"],
+        "signatures": [anchor_sig],
+    }));
+    sources.push(anchor_code);
+    assert_eq!(modules.len(), MAX_MODULES);
+    assert_eq!(
+        sources.iter().map(String::len).sum::<usize>(),
+        MAX_TOTAL_SOURCE_BYTES
+    );
+
+    let ok_manifest = json!({
+        "schema_version": 1,
+        "root": "PmSeal.Anchor",
+        "modules": modules,
+    });
+    let (code, ack) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-65-16m-anchor", &ok_manifest, &sources),
+        )
+        .await;
+    assert_eq!((code, &ack["status"]), (200, &json!("enqueued")), "{ack}");
+    assert_eq!(
+        rig.store.open_dags(LANE, 10).unwrap(),
+        ["dag-65-16m-anchor"]
+    );
+
+    // 4) > 16 MiB + 64 KiB total source (422) and 66 modules (422) are rejected.
+    let mut over_total_sources = sources.clone();
+    over_total_sources.last_mut().unwrap().push(' ');
+    let mut over_total_manifest = ok_manifest.clone();
+    over_total_manifest["modules"][MAX_MODULES - 1]["source_sha256"] =
+        json!(sha(over_total_sources.last().unwrap()));
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-over-16m64k", &over_total_manifest, &over_total_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "manifest_rejected");
+
+    let mut over_66_sources = sources;
+    let extra_code = "theorem PmSeal.Extra.goal : Big.two = 2 := PmSeal.Anchor.goal\n".to_owned();
+    let mut over_66_manifest = ok_manifest;
+    over_66_manifest["modules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "module_name": "PmSeal.Extra",
+            "role": "proof",
+            "source_sha256": sha(&extra_code),
+            "deps": ["Big.Defs", "PmSeal.Anchor"],
+            "imports": ["Init"],
+            "signatures": ["theorem PmSeal.Extra.goal : Big.two = 2"],
+        }));
+    over_66_manifest["root"] = json!("PmSeal.Extra");
+    over_66_sources.push(extra_code);
+    let (code, answer) = rig
+        .host
+        .post(
+            "/v1/enqueue-dag",
+            &body_of("dag-66-over", &over_66_manifest, &over_66_sources),
+        )
+        .await;
+    assert_eq!(code, 422, "{answer}");
+    assert_eq!(answer["error"], "manifest_rejected");
+    assert_eq!(answer["detail"], "a manifest holds 1 to 65 modules");
 }

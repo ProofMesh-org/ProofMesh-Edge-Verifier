@@ -161,7 +161,7 @@ fn central_attempts_are_limited_across_restarts() {
 
 #[test]
 fn failure_details_are_bounded() {
-    let names: Vec<String> = (0..200).map(|i| format!("Big.M{i}")).collect();
+    let names: Vec<String> = (0..MAX_MODULES - 1).map(|i| format!("Big.M{i}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut modules = vec![proof("Big.Root", &names)];
     modules.extend(names.iter().map(|name| proof(name, &[])));
@@ -185,7 +185,7 @@ fn failure_details_are_bounded() {
         .iter()
         .filter_map(|name| progress.detail(&plan, name))
         .collect();
-    assert_eq!(kept.len(), 64);
+    assert_eq!(kept.len(), MAX_MODULES - 1);
     assert!(kept
         .iter()
         .all(|d| d.len() == 256 && d.starts_with(" 坏 坏")));

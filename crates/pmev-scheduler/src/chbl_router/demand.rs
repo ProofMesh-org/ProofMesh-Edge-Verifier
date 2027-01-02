@@ -88,6 +88,23 @@ impl JobDemand {
             queued_at_ms: 0,
         }
     }
+
+    /// Enforce grayscale high-memory slot protection (`>= 16 GiB` / `16_384 MiB`,
+    /// `T2_32G+`) for single-file `lean4:l1` and `lean4:l1-draft` tasks exceeding `2 MiB`.
+    pub fn apply_grayscale_single_file_guard(&mut self, capability: &str, source_bytes: usize) {
+        if matches!(
+            capability,
+            "lean4:l1" | pmev_contract::pm_v1::DRAFT_CAPABILITY
+        ) && source_bytes > pmev_contract::pm_v1::LARGE_SINGLE_FILE_SOURCE_BYTES
+        {
+            self.min_tier = self.min_tier.max(MemoryTier::T2_32G);
+            self.preferred_tier = self.preferred_tier.max(self.min_tier);
+            self.peak_ram_mb = self
+                .peak_ram_mb
+                .max(pmev_contract::pm_v1::LARGE_SINGLE_FILE_MIN_MEMORY_MB);
+            self.memory_class = MemoryClass::Whole;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

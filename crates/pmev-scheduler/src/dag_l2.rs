@@ -22,7 +22,7 @@ pub use certificate::{Certificate, ClosureCertificate};
 pub use manifest::{Manifest, ManifestError, Module, Role};
 pub use task::{module_payload, module_task_id};
 
-use pmev_contract::pm_v1::{FailureClass, MAX_SOURCE_BYTES};
+use pmev_contract::pm_v1::FailureClass;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,13 +34,28 @@ pub const DAG_CAPABILITY: &str = "lean4:dag-l2";
 /// 单个模块的内部任务。它的回执只在上游封口成立的前提下有效。
 pub const MODULE_CAPABILITY: &str = "lean4:dag-module";
 
-/// 清单以 `LeanPayload.source` 入库，沿用其上限。
-pub const MAX_MANIFEST_BYTES: usize = MAX_SOURCE_BYTES;
-pub const MAX_MODULES: usize = 1_024;
+/// 清单原文大小上限保持 `2 MiB`。
+pub const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// 用户可见单次多文件最大模块数（`64` 个用户模块）。
+pub const MAX_USER_MODULES: usize = 64;
+/// 为 `pm-host` 追加的中心封口根模块 `PmSeal.Anchor` 预留的受控模块槽位（`+1`）。
+pub const MAX_HOST_ANCHOR_MODULES: usize = 1;
+/// 灰测多文件清单最大总模块数（`64 + 1 = 65`）。
+pub const MAX_MODULES: usize = MAX_USER_MODULES + MAX_HOST_ANCHOR_MODULES;
+/// 灰测多文件单个模块源码大小上限（`4 MiB`，倒逼模块化并行并匹配 `.kproof` 免分片快车道）。
+pub const MAX_DAG_MODULE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+/// 灰测多文件 `Role::Definitions` 定义模块源码总预算上限（`2 MiB`，保护中心 `SandboxDagCompiler`）。
+pub const MAX_DEFINITIONS_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_EDGES: usize = 8_192;
 /// 整份清单的定理数。进度要为每个定理存类型摘要，由此保证它不超过 2 MiB。
 pub const MAX_THEOREMS: usize = 4_096;
-pub const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1_024 * 1_024;
+/// 用户可见多文件总源码大小上限（`16 MiB`）。
+pub const MAX_USER_TOTAL_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// 为 `pm-host` 追加的中心封口根模块 `PmSeal.Anchor` 预留的源码字节余量（`+64 KiB`）。
+pub const MAX_HOST_ANCHOR_HEADROOM_BYTES: usize = 64 * 1024;
+/// 灰测多文件所有模块总源码大小上限（`16 MiB + 64 KiB`）。
+pub const MAX_TOTAL_SOURCE_BYTES: usize =
+    MAX_USER_TOTAL_SOURCE_BYTES + MAX_HOST_ANCHOR_HEADROOM_BYTES;
 
 const SCHEMA_VERSION: u32 = 1;
 const KERNEL_AXIOMS: [&str; 3] = ["Classical.choice", "Quot.sound", "propext"];
